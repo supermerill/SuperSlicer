@@ -6,9 +6,11 @@ Every input is validated before an atomic manifest publication; no plugin code
 is imported or loaded.
 
     main()
-        read_binary_abi() / read_binary_contracts() inspect native records
-        read_ini_abi() / read_ini_contracts() merge Python requirements
-        ConfigParser.write() publishes [abi] and [contracts] together
+        --binary: read_binary_abi() and read_binary_contracts() call parse_binary_*()
+        --abi: read_ini_contracts() (base, then analyzer) and read_ini_abi() call parse_ini_*()
+        ConfigParser.write() writes [abi] and [contracts] to a temporary file.
+        main() closes the temporary file and replaces the output with it.
+    assemble_plugin.py calls the parse_*() functions on in-memory data.
 """
 from __future__ import annotations
 import argparse
@@ -24,7 +26,10 @@ MAX_RECORD = 1024 * 1024
 
 def read_binary_contracts(path: Path) -> dict[str, int]:
     """Read the optional guarded contract record without executing package code."""
-    data = path.read_bytes()
+    return parse_binary_contracts(path.read_bytes())
+
+def parse_binary_contracts(data: bytes) -> dict[str, int]:
+    """Return shared interface versions, or {} without a record; reject bad or repeated records."""
     if CONTRACT_BEGIN not in data:
         return {}
     if data.count(CONTRACT_BEGIN) != 1:
@@ -42,19 +47,27 @@ def read_binary_contracts(path: Path) -> dict[str, int]:
     return result
 
 def read_ini_contracts(path: Path) -> dict[str, int]:
-    """Read selected Python shared contracts from the ABI analyzer output."""
+    """Read [contracts] from a manifest or analyzer file, returning {} if unreadable or absent."""
     config = configparser.ConfigParser(interpolation=None)
     config.optionxform = str
     config.read(path, encoding="utf-8")
+    return parse_ini_contracts(dict(config.items("contracts")) if config.has_section("contracts") else {})
+
+def parse_ini_contracts(section: dict[str, str]) -> dict[str, int]:
+    """Validate shared interface names and parse ASCII-digit versions in 1..4294967295."""
     result = {}
-    for name, value in config.items("contracts") if config.has_section("contracts") else ():
-        if not re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+", name) or not value.isdecimal() or not 0 < int(value) <= 0xffffffff:
+    for name, value in section.items():
+        if not re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+", name) or not re.fullmatch(r"[0-9]+", value) or not 0 < int(value) <= 0xffffffff:
             raise ValueError(f"Invalid contract entry: {name}={value}")
         result[name] = int(value)
     return result
 
 def read_binary_abi(path: Path) -> dict[str, tuple[int, int]]:
-    data = path.read_bytes()
+    """Read the header versions required by a single native image."""
+    return parse_binary_abi(path.read_bytes())
+
+def parse_binary_abi(data: bytes) -> dict[str, tuple[int, int]]:
+    """Return the header versions from exactly one well-formed native record."""
     if data.count(BEGIN) != 1:
         raise ValueError("Expected exactly one ABI metadata record")
     start = data.index(BEGIN) + len(BEGIN)
@@ -73,12 +86,17 @@ def read_binary_abi(path: Path) -> dict[str, tuple[int, int]]:
     return result
 
 def read_ini_abi(path: Path) -> dict[str, tuple[int, int]]:
+    """Read the header versions selected by the Python analyzer."""
     config = configparser.ConfigParser(interpolation=None)
     config.optionxform = str
     with path.open(encoding="utf-8") as stream:
         config.read_file(stream)
+    return parse_ini_abi(dict(config["abi"]))
+
+def parse_ini_abi(section: dict[str, str]) -> dict[str, tuple[int, int]]:
+    """Validate and convert each header version value to a pair of unsigned 16-bit integers."""
     result = {}
-    for name, value in config["abi"].items():
+    for name, value in section.items():
         if not re.fullmatch(r"[0-9]+\.[0-9]+", value):
             raise ValueError(f"Invalid ABI version: {name}")
         version = tuple(map(int, value.split(".")))

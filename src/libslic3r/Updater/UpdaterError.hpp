@@ -27,6 +27,12 @@ struct UpdaterError {
         Cache,
         InvalidRepositoryMetadata,
         InvalidArchive,
+        // Downloaded plugin ZIP lacks a variant for the running platform.
+        // Allows fallback to an older release, unlike ArchiveUnavailable or InvalidArchive.
+        MissingPluginTarget,
+        // Cached plugin has an incompatible ABI. Plugin files stay cached.
+        // Allows fallback to an older release. Unreadable version.ini reports Cache.
+        IncompatiblePlugin,
         Filesystem,
         PreparationRejected,
         Unexpected

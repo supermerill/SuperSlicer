@@ -15,6 +15,11 @@ Representative direct calls in the generated mesh-query declaration test:
         |-- exec() [evaluate generated Python declarations only]
         `-- generator.generate_abi_catalog()
 
+Host export list check:
+
+    test_host_exports() compares generate_slic3r_api.py --host-export-names
+    output against SLIC3R_HOST_API names matched directly in the public headers.
+
 The generated callbacks are exercised with controlled Python functions; their
 execution is not a call into the native host. Header-requirement tests also check
 that surface edits, flow wrappers and model instance numbering declare their data-tree
@@ -46,6 +51,18 @@ def load_python_module(name, path):
 
 
 class AbiPackagingTests(unittest.TestCase):
+    def test_host_exports(self):
+        """Compare --host-export-names output with SLIC3R_HOST_API names in public headers."""
+        expected = []
+        for path in self.generator.HEADER_ROOT.rglob("*.h"):
+            # Read names directly, independently of the generator's type parser.
+            text = re.sub(r"/\*.*?\*/|//[^\n]*|^\s*#.*?$", " ", path.read_text(encoding="utf-8"), flags=re.S | re.M)
+            expected.extend(re.findall(r"\bSLIC3R_HOST_API\b[^;()]*?\b([A-Za-z_]\w*)\s*\(", text))
+        names = subprocess.check_output([sys.executable, "-B", self.generator.__file__, "--host-export-names"],
+                                        text=True, timeout=30)
+        self.assertTrue(expected)
+        self.assertEqual(names.splitlines(), sorted(expected))
+
     def test_shared_contracts_follow_python_header_selection(self):
         namespace = {}
         exec(self.generator.generate(), namespace)

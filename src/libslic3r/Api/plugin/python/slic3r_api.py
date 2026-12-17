@@ -43,8 +43,9 @@ Using the shared runtime
 ------------------------
 
 The native Python loader imports bundled scripts from its python/plugins
-directory and Python-only sibling packages installed in plugins/<package-id>. It
-builds the C ABI function table; Python code does not construct C callbacks.
+directory and Python-only sibling packages installed in plugins/<target>/<package-id>.
+The target names the operating system and CPU of the host executable.
+The loader builds the C ABI function table; Python code does not construct C callbacks.
 The loader adds the shared runtime directory and the current package root to
 sys.path before importing scripts. Import the common helpers from that runtime:
 
@@ -99,7 +100,7 @@ generate_slic3r_api.py generates slic3r_api_generated.py from Api/plugin/c heade
 The build copies it beside this module in the loader's Python runtime directory.
 Regenerate and copy the matching definitions with:
 
-    cmake --build build --config Debug --target python_plugin_loader -- /m:8
+    cmake --build build --config Debug --target python_plugin_runtime -- /m:8
 
 To check imports without running the slicer, use that generated runtime directory.
 It is the python directory beside the loader library; in a default Debug build:
@@ -111,6 +112,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 from collections.abc import Mapping
 from typing import Iterable, Optional
 
@@ -122,8 +124,8 @@ except ModuleNotFoundError as exc:
         raise
     raise ModuleNotFoundError(
         "slic3r_api_generated.py is a build artifact generated from the C plugin ABI headers. "
-        "Import slic3r_api from the Python runtime root prepared by python_plugin_loader "
-        "(for example build/src/<Config>/plugins/python in a development build), or run "
+        "Import slic3r_api from the Python runtime root prepared by python_plugin_runtime "
+        "(for example build/src/plugins_python/<Config>/python in a development build), or run "
         "generate_slic3r_api.py with an output path next to this file for local experiments."
     ) from exc
 
@@ -345,14 +347,16 @@ class Slic3rAPI:
     """
     Thin wrapper around exported host C functions.
 
-    host_library_path is usually the Slic3r.dll path provided by the Python
-    loader. The wrapper keeps the ctypes.CDLL object alive, so C calls remain
+    Windows uses the loader's path to Slic3r.dll or the test executable.
+    Unix looks up exports in the running process instead of loading the
+    executable again. The wrapper keeps the ctypes.CDLL object alive, so C calls remain
     valid after register_plugin() returns.
     """
 
     def __init__(self, orchestrator_address: int, host_library_path: str) -> None:
+        """Bind the host functions before retaining the API for plugin callbacks."""
         self.orchestrator = ctypes.c_void_p(orchestrator_address)
-        self.host = ctypes.CDLL(host_library_path)
+        self.host = ctypes.CDLL(host_library_path if os.name == "nt" else None)
         self._bind_host_functions()
         _registered_apis.append(self)
 

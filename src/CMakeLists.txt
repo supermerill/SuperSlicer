@@ -129,10 +129,6 @@ if (WIN32)
 endif ()
 if (APPLE)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/osx/Info.plist.in ${CMAKE_CURRENT_BINARY_DIR}/Info.plist @ONLY)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/osx/BuildMacOSImage.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildMacOSImage.sh @ONLY)
-endif ()
-if (NOT WIN32 AND NOT APPLE)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildLinuxImage.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildLinuxImage.sh @ONLY)
 endif ()
 
 if (WIN32)
@@ -151,7 +147,11 @@ if (NOT WIN32)
     # Binary name on unix like systems (Linux, Unix)
     set_target_properties(Slic3r PROPERTIES OUTPUT_NAME "${SLIC3R_APP_CMD}")
     # move the exe so it won't collide with a dir (like Slic3r)
-    set_target_properties(Slic3r PROPERTIES RUNTIME_OUTPUT_DIRECTORY  "${CMAKE_BINARY_DIR}/bin")
+    if (CMAKE_CONFIGURATION_TYPES)
+        set_target_properties(Slic3r PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/bin")
+    else()
+        set_target_properties(Slic3r PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    endif()
 endif ()
 
 target_link_libraries(Slic3r PRIVATE libslic3r libcereal)
@@ -160,12 +160,68 @@ set(SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE
     "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/plugins/default_activated.ini")
 
 add_subdirectory(plugins_cpp)
-add_subdirectory(plugins_python)
+if(NOT (APPLE AND SLIC3R_MACOS_DISTRIBUTION))
+    add_subdirectory(plugins_python)
+endif()
+get_property(_plugin_targets GLOBAL PROPERTY SLIC3R_PLUGIN_PACKAGE_TARGETS)
+add_custom_target(plugin_packages)
+add_dependencies(plugin_packages ${_plugin_targets})
+
+# Windows exports these same functions from Slic3r.dll through SLIC3R_HOST_API.
+if (NOT WIN32)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_host_api_root "${CMAKE_CURRENT_SOURCE_DIR}/libslic3r/Api/plugin")
+    set(_host_api_generator "${_host_api_root}/python/generate_slic3r_api.py")
+    file(GLOB_RECURSE _host_api_headers CONFIGURE_DEPENDS "${_host_api_root}/c/*.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${_host_api_generator}" ${_host_api_headers})
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${_host_api_generator}" --host-export-names
+        COMMAND_ERROR_IS_FATAL ANY
+        OUTPUT_VARIABLE _host_api_names OUTPUT_STRIP_TRAILING_WHITESPACE)
+    string(REPLACE "\n" ";" _host_api_symbols "${_host_api_names}")
+
+    # Make the executable's C entry points available to plugin packages.
+    set(_host_api_link_options)
+    if (APPLE)
+        set(_host_api_file "${CMAKE_CURRENT_BINARY_DIR}/plugin-host-exports.txt")
+        set(_host_api_contents "")
+        list(APPEND _host_api_link_options "LINKER:-exported_symbols_list,${_host_api_file}")
+        # Mach-O spells C symbols with a leading underscore.
+        foreach(_symbol IN LISTS _host_api_symbols)
+            string(APPEND _host_api_contents "_${_symbol}\n")
+            # Pull the definition from the static library even if the executable does not call it.
+            list(APPEND _host_api_link_options "LINKER:-u,_${_symbol}")
+        endforeach()
+    else ()
+        include(CheckLinkerFlag)
+        check_linker_flag(CXX "LINKER:--require-defined=main" _host_has_require_defined)
+        if (NOT _host_has_require_defined)
+            message(FATAL_ERROR "The C plugin host API requires --require-defined; use GNU ld or another linker that supports --require-defined.")
+        endif ()
+        set(_host_api_file "${CMAKE_CURRENT_BINARY_DIR}/plugin-host-exports.list")
+        set(_host_api_contents "{\n")
+        # --dynamic-list adds these symbols to the dynamic symbol table without hiding others.
+        list(APPEND _host_api_link_options "LINKER:--dynamic-list=${_host_api_file}")
+        # Pull definitions from the static library as needed and fail the link if one is missing.
+        foreach(_symbol IN LISTS _host_api_symbols)
+            string(APPEND _host_api_contents "    ${_symbol};\n")
+            list(APPEND _host_api_link_options "LINKER:--require-defined=${_symbol}")
+        endforeach()
+        string(APPEND _host_api_contents "};\n")
+    endif ()
+    # Leave an unchanged list untouched so the list alone does not trigger a relink.
+    file(CONFIGURE OUTPUT "${_host_api_file}" CONTENT "${_host_api_contents}" @ONLY)
+    target_link_options(Slic3r PRIVATE ${_host_api_link_options})
+    set_property(TARGET Slic3r APPEND PROPERTY LINK_DEPENDS "${_host_api_file}")
+endif ()
 
 # A new data directory copies this file before the plugin loader runs. Build
 # its [installed] section from the actual external package list while keeping
 # the independently maintained [activated] plugin ids in the template.
 get_property(_default_plugin_packages GLOBAL PROPERTY SLIC3R_DEFAULT_PLUGIN_PACKAGES)
+list(JOIN _default_plugin_packages "\n" _package_manifest)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/plugin-packages-$<CONFIG>.txt"
+    CONTENT "${_package_manifest}\n")
 set(SLIC3R_DEFAULT_INSTALLED_PLUGIN_ENTRIES "")
 foreach(_default_plugin_package IN LISTS _default_plugin_packages)
     string(REPLACE "|" ";" _default_plugin_fields "${_default_plugin_package}")
@@ -190,6 +246,22 @@ endforeach()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/plugins")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/plugins/default_activated.ini.in"
                "${SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE}" @ONLY)
+
+if(NOT WIN32)
+    set(_version_input "version.inc")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/version.date.inc")
+        set(_version_input "version.date.inc")
+    endif()
+    file(SHA256 "${CMAKE_SOURCE_DIR}/${_version_input}" _version_hash)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/version-input"
+         CONTENT "@_version_input@ @_version_hash@\n" @ONLY)
+    string(REPLACE "$<CONFIG>" "\${config}" _image_resources "${SLIC3R_BUILD_RESOURCES_DIR}")
+    if(APPLE)
+        configure_file(platform/osx/BuildMacOSImage.sh.in BuildMacOSImage.sh @ONLY NEWLINE_STYLE UNIX)
+    else()
+        configure_file(platform/unix/BuildLinuxImage.sh.in BuildLinuxImage.sh @ONLY NEWLINE_STYLE UNIX)
+    endif()
+endif()
 
 if (SLIC3R_BUILD_REST_SERVER)
     add_subdirectory(rest_server)
@@ -253,7 +325,7 @@ if (WIN32)
         add_executable(Slic3r_app_gui WIN32 PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
         target_include_directories(Slic3r_app_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
         target_compile_definitions(Slic3r_app_gui PRIVATE -DSLIC3R_WRAPPER_NOCONSOLE)
-        add_dependencies(Slic3r_app_gui Slic3r)
+        add_dependencies(Slic3r_app_gui Slic3r ${_plugin_targets})
         set_target_properties(Slic3r_app_gui PROPERTIES
             OUTPUT_NAME ${SLIC3R_APP_CMD}
             PDB_NAME "${SLIC3R_APP_CMD}_app_gui"
@@ -264,7 +336,7 @@ if (WIN32)
     add_executable(Slic3r_app_console PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
     target_include_directories(Slic3r_app_console PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
     target_compile_definitions(Slic3r_app_console PRIVATE -DSLIC3R_WRAPPER_CONSOLE)
-    add_dependencies(Slic3r_app_console Slic3r)
+    add_dependencies(Slic3r_app_console Slic3r ${_plugin_targets})
     set_target_properties(Slic3r_app_console PROPERTIES
         OUTPUT_NAME "${SLIC3R_APP_CMD}_console"
         ARCHIVE_OUTPUT_NAME "${SLIC3R_APP_CMD}_console_app")

@@ -116,6 +116,7 @@ jobs:
       shell: cmd
       run: |
         xcopy /RCYIE ..\resources package\resources
+        xcopy /RYIE src\Release\resources\plugins package\resources\plugins
         del /S /Q package\resources\localization\*.so
     - name: copy profiles from registered github repositories
       working-directory: ./build

@@ -24,6 +24,7 @@ REQUIRED_DEV_PACKAGES=(
 #    libwebkit2gtk-4.0-dev
 #    ninja-build
     m4
+    python3-dev
     texinfo
     wget
 )
@@ -73,7 +74,7 @@ else
             echo  "   ${PKG}"
         done
         echo -e "\n ... or run sudo BuildLinux -u\n"
-        exit 0
+        exit 1
     fi
     echo -e "\n ... done"
 fi

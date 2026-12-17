@@ -4,8 +4,12 @@
 
 // RepositoryUpdater is the facade shared by preset and plugin updaters. It
 // coordinates one logical synchronization, owns the GitHub request budget and
-// handles single-resource downloads. Stateful tag pagination and changelog
-// processing live in dedicated services and report through this facade.
+// handles single-resource downloads. Separate services read preset tags, plugin
+// releases and changelogs. The updater must survive until the last page completes.
+//   begin_repository_refresh() returns a callback that keeps shutdown waiting across all pages.
+//     on completion (or inline on refusal): finish_repository_refresh() publishes once and calls
+//     finish_sync().
+//       complete_sync() notifies subscribers after the last repository part finishes.
 
 #include "libslic3r/Updater/RepositoryUpdater.hpp"
 
@@ -198,12 +202,8 @@ bool RepositoryUpdater::has_api_request_slot(const std::string &url)
     return --m_max_api_requests > 0;
 }
 
-void RepositoryUpdater::refresh_repository_tags(const std::string &repository_id,
-                                                const std::string &rest_url,
-                                                const boost::filesystem::path &cache_file,
-                                                bool force,
-                                                ParseRepositoryTagsFn parse_tags,
-                                                RepositoryRefreshFinishedFn finished)
+RepositoryUpdater::RepositoryRefreshFinishedFn RepositoryUpdater::begin_repository_refresh(
+    RepositoryRefreshFinishedFn finished)
 {
     const UpdaterOperationExecutor::AsyncOperation pending_operation =
         m_operation_executor.retain_async_operation();
@@ -212,22 +212,32 @@ void RepositoryUpdater::refresh_repository_tags(const std::string &repository_id
             make_updater_error(UpdaterError::Code::PreparationRejected,
                                "The updater is shutting down."),
             finished);
-        return;
+        return {};
     }
 
     // Every cache, startup and transport path converges on this guard. The
     // enclosing synchronization is released exactly once even if a transport
     // reports twice or throws while unwinding a callback.
     const std::shared_ptr<std::atomic_bool> terminal = std::make_shared<std::atomic_bool>(false);
-    const RepositoryRefreshFinishedFn complete =
-        [this, pending_operation, terminal, finished](UpdaterError error) mutable {
+    return [this, pending_operation, terminal, finished](UpdaterError error) {
         pending_operation->run_callback(
             [this, terminal, finished, error = std::move(error)]() mutable {
                 if (!terminal->exchange(true))
                     finish_repository_refresh(std::move(error), finished);
             });
     };
+}
 
+void RepositoryUpdater::refresh_repository_tags(const std::string &repository_id,
+                                                const std::string &rest_url,
+                                                const boost::filesystem::path &cache_file,
+                                                bool force,
+                                                ParseRepositoryTagsFn parse_tags,
+                                                RepositoryRefreshFinishedFn finished)
+{
+    const RepositoryRefreshFinishedFn complete = begin_repository_refresh(std::move(finished));
+    if (!complete)
+        return;
     const std::string repository_url = normalize_repository_rest_url(rest_url);
     if (repository_url.empty()) {
         complete(make_updater_error(UpdaterError::Code::RepositoryNotFound,

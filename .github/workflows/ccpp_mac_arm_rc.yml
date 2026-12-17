@@ -7,10 +7,10 @@ on:
 
 jobs:
   build_dep:
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: New cmake
       run: cmake --version
     - name: Setup cmake
@@ -38,20 +38,20 @@ jobs:
       run: mkdir deps/build
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
-        key: macos_arm_2.7.63
+        key: macos-15.0-arm64-Release-3.0.0
         path: deps/build/destdir
     - if: steps.cache-action.outputs.cache-hit != 'true'
       name: build deps if new cache
       run: ./BuildMacOS.sh -ad
 
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: build_dep
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: New cmake
       run: cmake --version
     - name: Setup cmake
@@ -62,9 +62,9 @@ jobs:
       run: cmake --version
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
-        key: macos_arm_2.7.63
+        key: macos-15.0-arm64-Release-3.0.0
         path: deps/build/destdir
     - name: build slicer
       run: ./BuildMacOS.sh -asi
@@ -72,9 +72,9 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: rc_${{ github.event.repository.name }}-macOS-arm.dmg
-        path: build/${{ github.event.repository.name }}-macOS-arm.dmg
+        path: build/Slic3r-macOS-arm.dmg
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: rc_${{ github.event.repository.name }}-macOS-arm.tgz
-        path: build/${{ github.event.repository.name }}-macOS-arm.tgz
+        path: build/Slic3r-macOS-arm.tgz

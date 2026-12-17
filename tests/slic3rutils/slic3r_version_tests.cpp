@@ -6,6 +6,97 @@
 #include "libslic3r/Semver.hpp"
 #include "slic3r/Config/Version.hpp"
 
+// These tests cover version parsing and configuration compatibility:
+//   Numeric groups: accept 2 to 4 groups in 0..INT_MAX, reject overflow or malformed numbers,
+//     and keep previous counters on failure.
+//   C version lifecycle: preserve empty or filled results on failure, reuse for counters and
+//     full versions, and allow repeated semver_free calls.
+//   C++ wrapper: round-trip project versions through Semver::parse and to_string, reject
+//     embedded NULs, and throw on invalid syntax in the constructor.
+//   Configuration compatibility: check which releases Version::is_slic3r_supported accepts.
+
+// Accept two to four numbers from zero through INT_MAX; reject INT_MAX + 1 to prevent overflow.
+TEST_CASE("Semver validates decimal counters before replacing them", "[Version][Semver]")
+{
+    const int maximum = std::numeric_limits<int>::max();
+    const std::string upper = "0.1.2." + std::to_string(maximum);
+    const std::string overflow = "1." + std::to_string(static_cast<unsigned>(maximum) + 1);
+    semver_t version{};
+    CHECK(semver_count_version("0.1") == 2);
+    CHECK(semver_count_version("0.1.2") == 3);
+    CHECK(semver_count_version(upper.c_str()) == 4);
+    REQUIRE(semver_parse_version(upper.c_str(), &version) == 0);
+    REQUIRE(version.counter_size == 4);
+    REQUIRE(version.counters != nullptr);
+    CHECK(version.counters[0] == 0);
+    CHECK(version.counters[1] == 1);
+    CHECK(version.counters[2] == 2);
+    CHECK(version.counters[3] == maximum);
+    const int *original = version.counters;
+    for (const char *text : {"", "1", "1.x", ".2", "1.", "1..2", "1.2.3.4.5", "1-beta+build",
+                             "-1.2", "1.+2", "1. 2", overflow.c_str()}) {
+        CAPTURE(text);
+        CHECK(semver_count_version(text) == -1);
+        CHECK(semver_parse_version(text, &version) == -1);
+        CHECK(version.counters == original);
+        CHECK(version.counter_size == 4);
+        CHECK_FALSE(Slic3r::Semver::parse(text));
+    }
+    semver_free(&version);
+}
+
+// A failed parse must leave an empty or previously filled version unchanged.
+// Reuse the same version to replace only the numbers, then the whole version, and free twice.
+TEST_CASE("Semver preserves owned fields when parsing fails", "[Version][Semver]")
+{
+    semver_t version{};
+    CHECK(semver_is_valid("1.x") == 1);
+    CHECK(semver_parse("1-beta+build", &version) == -1);
+    CHECK(version.counters == nullptr);
+    CHECK(version.counter_size == 0);
+    CHECK(version.metadata == nullptr);
+    CHECK(version.prerelease == nullptr);
+    REQUIRE(semver_parse("1.2-beta+build", &version) == 0);
+    const semver_t original = version;
+    for (const char *text : {"1.x-beta+build", "1.2-", "1.2+", "1.2-+build", "1.2-a..b", "1.2-.a",
+                             "1.2-a.+build", "1.2+build.", "1.2+.build", "1.2+a..b", "1.2+a+b"}) {
+        CAPTURE(text);
+        CHECK(semver_parse(text, &version) == -1);
+        CHECK(version.counters == original.counters);
+        CHECK(version.counter_size == 2);
+        CHECK(version.metadata == original.metadata);
+        CHECK(version.prerelease == original.prerelease);
+    }
+    REQUIRE(semver_parse_version("3.4.5", &version) == 0);
+    REQUIRE(version.counter_size == 3);
+    CHECK(version.counters[2] == 5);
+    REQUIRE(version.metadata != nullptr);
+    REQUIRE(version.prerelease != nullptr);
+    CHECK(std::string(version.metadata) == "build");
+    CHECK(std::string(version.prerelease) == "beta");
+    REQUIRE(semver_parse("4.5", &version) == 0);
+    CHECK(version.metadata == nullptr);
+    CHECK(version.prerelease == nullptr);
+    semver_free(&version);
+    semver_free(&version);
+    CHECK(version.counters == nullptr);
+    CHECK(version.counter_size == 0);
+}
+
+// Check that project version strings parse and format back unchanged, and reject invalid input.
+TEST_CASE("Semver round trips complete project versions", "[Version][Semver]")
+{
+    for (const char *text : {"1.2", "3.0.0.0-alpha+UNKNOWN", "2.0.1-susi3",
+                             "2.7.63.4-beta-2026-08-19+build.19", "1.2+build-19"}) {
+        CAPTURE(text);
+        const std::optional<Slic3r::Semver> parsed = Slic3r::Semver::parse(text);
+        REQUIRE(parsed);
+        CHECK(parsed->to_string() == text);
+    }
+    // The C parser would stop at the NUL byte and miss the trailing x.
+    CHECK_FALSE(Slic3r::Semver::parse(std::string("1.2\0x", 5)));
+    CHECK_THROWS_AS(Slic3r::Semver("1..2"), std::runtime_error);
+}
 
 TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     using namespace Slic3r;

@@ -695,6 +695,7 @@ void AppConfig::init_ui_layout() {
         throw new RuntimeError("error, can't find datadir '" + resources_dir_path.string() + "'");
     }
 
+    // Skip a layout if the handlers below catch an error reading or parsing its version.ini.
     auto get_versions = [](boost::filesystem::path& root_path, std::map<std::string, LayoutEntry>& name_2_version_description_path) {
 
         for (const boost::filesystem::directory_entry& entry : boost::filesystem::directory_iterator(root_path)) {
@@ -708,8 +709,7 @@ void AppConfig::init_ui_layout() {
                         ifs.open(version_path.string());
                         boost::property_tree::read_ini(ifs, tree_ini);
                         std::string name = tree_ini.get<std::string>("name");
-                        assert(Semver::parse(tree_ini.get<std::string>("version")));
-                        Semver version = *Semver::parse(tree_ini.get<std::string>("version"));
+                        const Semver version(tree_ini.get<std::string>("version"));
                         std::string description = tree_ini.get<std::string>("description");
                         name_2_version_description_path[name] = LayoutEntry(name, description, entry.path(), version);
                     }

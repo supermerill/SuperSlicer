@@ -23,6 +23,8 @@ std::string updater_error_short_label(const UpdaterError &error)
     case UpdaterError::Code::Cache:                     return _u8L("Cache error");
     case UpdaterError::Code::InvalidRepositoryMetadata: return _u8L("Invalid repository data");
     case UpdaterError::Code::InvalidArchive:            return _u8L("Invalid archive");
+    case UpdaterError::Code::MissingPluginTarget:       return _u8L("Platform not included");
+    case UpdaterError::Code::IncompatiblePlugin:        return _u8L("Incompatible plugin ABI");
     case UpdaterError::Code::Filesystem:                return _u8L("Filesystem error");
     case UpdaterError::Code::PreparationRejected:       return _u8L("Update cancelled");
     case UpdaterError::Code::Unexpected:                return _u8L("Unexpected updater error");
@@ -44,6 +46,8 @@ std::string format_updater_error(const UpdaterError &error)
         message = _u8L("The repository returned invalid update metadata.");
         break;
     case UpdaterError::Code::InvalidArchive:        message = _u8L("The package archive is invalid."); break;
+    case UpdaterError::Code::MissingPluginTarget:   message = _u8L("The plugin archive does not include this platform."); break;
+    case UpdaterError::Code::IncompatiblePlugin:    message = _u8L("The plugin was cached but its ABI is incompatible."); break;
     case UpdaterError::Code::Filesystem:            message = _u8L("The update could not be written to disk."); break;
     case UpdaterError::Code::PreparationRejected:   message = _u8L("The update was cancelled before files were changed."); break;
     case UpdaterError::Code::Unexpected:            message = _u8L("The updater encountered an unexpected error."); break;

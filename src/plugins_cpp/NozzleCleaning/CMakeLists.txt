@@ -16,7 +16,10 @@ target_include_directories(nozzle_cleaning_plugin PRIVATE
 if (WIN32)
     target_link_libraries(nozzle_cleaning_plugin PRIVATE Slic3r)
 else()
-    target_link_libraries(nozzle_cleaning_plugin PRIVATE libslic3r)
+    target_link_libraries(nozzle_cleaning_plugin PRIVATE slic3r::plugin_sdk_cpp)
+    if(APPLE)
+        target_link_options(nozzle_cleaning_plugin PRIVATE "LINKER:-undefined,dynamic_lookup")
+    endif()
 endif()
 
 set_target_properties(nozzle_cleaning_plugin PROPERTIES

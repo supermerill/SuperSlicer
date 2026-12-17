@@ -12,6 +12,7 @@
 #include <boost/nowide/fstream.hpp>
 #include <boost/property_tree/ini_parser.hpp>
 
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginRepository.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 
@@ -145,7 +146,7 @@ TEST_CASE("CLI slices and exports with the packaged Snapmaker providers",
     const SnapmakerScratch scratch;
     const fs::path data = scratch.path / "data";
     import_snapmaker(data);
-    fs::create_directories(data / "plugins");
+    fs::create_directories(Slic3r::live_plugin_root(data));
     {
         const ptree defaults = read_ini(SLIC3R_TEST_SNAPMAKER_DEFAULT_ACTIVATED_INI);
         ptree activation;
@@ -162,7 +163,7 @@ TEST_CASE("CLI slices and exports with the packaged Snapmaker providers",
             active.put(ptree::path_type(id, separator), 1);
             packages.put(ptree::path_type(id, separator), "snapmaker");
         }
-        boost::nowide::ofstream out((data / "plugins/activated.ini").string());
+        boost::nowide::ofstream out(Slic3r::plugin_activation_config_path(data).string());
         boost::property_tree::write_ini(out, activation);
         out.close();
         REQUIRE(out.good());
@@ -212,7 +213,7 @@ TEST_CASE("CLI slices and exports with the packaged Snapmaker providers",
                             "is listed in activated.ini but is not loaded"})
         CHECK(log.find(bad) == std::string::npos);
     // Require the DLL from the package installed under the child's Windows working directory.
-    CHECK(log.find("Loaded plugin DLL 'data\\plugins\\snapmaker\\") != std::string::npos);
+    CHECK(log.find("Loaded plugin DLL '" + (Slic3r::live_plugin_root("data") / "snapmaker").string() + "\\") != std::string::npos);
     for (const std::string id : {"gcode.reader.snapmaker", "snapmaker", "gcode.exporter.snapmaker"}) {
         CHECK(log.find("Registered plugin '" + id + "'") != std::string::npos);
         CHECK(log.find("Activated plugin '" + id + "'.") != std::string::npos);

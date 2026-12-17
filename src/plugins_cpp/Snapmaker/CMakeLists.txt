@@ -22,8 +22,8 @@ target_include_directories(snapmaker_plugin PRIVATE
 target_link_libraries(snapmaker_plugin PRIVATE slic3r::plugin_sdk_cpp)
 if (WIN32)
     target_link_libraries(snapmaker_plugin PRIVATE Slic3r)
-else()
-    target_link_libraries(snapmaker_plugin PRIVATE libslic3r)
+elseif(APPLE)
+    target_link_options(snapmaker_plugin PRIVATE "LINKER:-undefined,dynamic_lookup")
 endif()
 
 set_target_properties(snapmaker_plugin PROPERTIES FOLDER "plugins")

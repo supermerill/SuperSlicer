@@ -14,24 +14,22 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v1.13
+      uses: jwlawson/actions-setup-cmake@v2
       with:
-        cmake-version: '3.16.x'
-    - name: update clock
-      run: sudo hwclock -s
+        cmake-version: '3.31.x'
     - name: update apt
       run: sudo apt update
     - name: install gtk2
       run: sudo apt install libgtk2.0-dev
     - name: install libs
-      run: sudo ./BuildLinux.sh -u
+      run: sudo ./BuildLinux.sh -gu
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
-        key: ubu_gtk2_2.7.63
+        key: ubu_gtk2_3.0.0-gtk-record-v1
         path: deps/build/destdir
     - if: steps.cache-action.outputs.cache-hit != 'true'
       name: build deps if new cache
@@ -42,9 +40,9 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: nightly_${{ github.event.repository.name }}-linux-x64-GTK2.tgz
-        path: build/${{ github.event.repository.name }}-linux-x64-GTK2.tgz
+        path: build/Slic3r-linux-x64-GTK2.tgz
     - name: Upload appimage
       uses: actions/upload-artifact@v4
       with:
         name: nightly_${{ github.event.repository.name }}-linux-x64-GTK2.AppImage
-        path: build/${{ github.event.repository.name }}-linux-x64-GTK2.AppImage
+        path: build/Slic3r-linux-x64-GTK2.AppImage

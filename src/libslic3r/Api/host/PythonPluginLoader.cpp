@@ -142,6 +142,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/PluginPackageEntry.hpp"
 
 namespace {
 
@@ -1947,38 +1948,6 @@ void load_python_plugin_from_path(const boost::filesystem::path &plugin_path,
     Py_DECREF(module);
 }
 
-std::string native_plugin_filename()
-{
-#ifdef _WIN32
-    return "plugin.dll";
-#elif defined(__APPLE__)
-    return "plugin.dylib";
-#else
-    return "plugin.so";
-#endif
-}
-
-boost::filesystem::path external_python_entry(const boost::filesystem::path &package_root)
-{
-    const std::string package_id = package_root.filename().string();
-    const boost::filesystem::path named_entry = package_root / (package_id + ".py");
-    if (boost::filesystem::is_regular_file(named_entry))
-        return named_entry;
-    const boost::filesystem::path conventional_entry = package_root / "plugin.py";
-    if (boost::filesystem::is_regular_file(conventional_entry))
-        return conventional_entry;
-
-    boost::filesystem::path unique_entry;
-    for (boost::filesystem::directory_iterator it(package_root), end; it != end; ++it) {
-        if (!boost::filesystem::is_regular_file(it->path()) || it->path().extension() != ".py")
-            continue;
-        if (!unique_entry.empty())
-            return {};
-        unique_entry = it->path();
-    }
-    return unique_entry;
-}
-
 void load_python_plugins(orchestrator_handle *orchestrator)
 {
     s_log_orchestrator = orchestrator;
@@ -2028,10 +1997,10 @@ void load_python_plugins(orchestrator_handle *orchestrator)
             const std::string package_name = package_root.filename().string();
             if (package_name.empty() || package_name.front() == '.' ||
                 !boost::filesystem::is_directory(package_root) || package_root == plugin_repository ||
-                boost::filesystem::is_regular_file(package_root / native_plugin_filename()) ||
+                boost::filesystem::is_regular_file(package_root / Slic3r::plugin_package_library_filename()) ||
                 !boost::filesystem::is_regular_file(package_root / "description.ini"))
                 continue;
-            const boost::filesystem::path plugin_path = external_python_entry(package_root);
+            const boost::filesystem::path plugin_path = Slic3r::find_plugin_python_entry(package_root, package_name);
             if (plugin_path.empty())
                 continue;
             const PythonPackageLoadScope package_load(functions, orchestrator, package_root.string());

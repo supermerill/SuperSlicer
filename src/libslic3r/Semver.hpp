@@ -72,8 +72,13 @@ public:
 		parsed->ver = semver_zero();
 	}
 
+	// Parse the entire string into a Semver that owns its fields, or return std::nullopt on failure
+	// (including any embedded NUL).
 	static std::optional<Semver> parse(const std::string &str)
 	{
+		// The C parser would accept a valid prefix ending at an embedded NUL.
+		if (str.find('\0') != std::string::npos)
+			return std::nullopt;
 		semver_t ver = semver_zero();
 		if (::semver_parse(str.c_str(), &ver) == 0) {
 			return Semver(ver);

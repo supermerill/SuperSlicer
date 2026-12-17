@@ -10,7 +10,8 @@ Plugin repository and package transactions
 This file implements the durable on-disk protocol used to cache, validate,
 install, and remove plugin packages. A package is never copied directly into
 the live plugin directory from an unvalidated archive or cache entry.
-The live repository is `data_directory/plugins`; a live package is a
+The target names the operating system and CPU of the executable.
+The live repository is `data_directory/plugins/<target>`; a live package is a
 directory under it. PluginLoader.cpp loads native packages; PythonPluginLoader.cpp
 loads Python packages. Neither loads directories with names starting with `.`.
 A selected package is an entry in `config.installed`. Cache preparation uses
@@ -22,19 +23,21 @@ can publish it in one operation.
 The normal execution flows are:
 
     cache_plugin_package_archive()
-    |-- prepare the cache layout
-    |-- extract_repository_archive(): check all names and formats before creating any directory or file
-    |   `-- is_safe_archive_entry(): reject traversal and Windows device names on every platform
-    `-- validate its description, versions and entry point
+    |-- prepare_layout(): prepare the cache layout
+    `-- RepositoryPackageCache::cache_archive(): verify the asset name and target
+        |-- extract_plugin_archive(): flatten only the selected platform
+        |-- inspect_extracted_plugin(): check description, versions and entry point
+        `-- publish(): commit the validated files to the versioned cache
 
     prepare_plugin_bundle_cache()
     |-- prepare the cache layout and publish embedded archives by package and version
     `-- after a cache purge, recover entries from live packages in the selection received
 
     reconcile_bundled_exact_plugin_packages()
-    |-- find and validate the exact cached versions specified by the shipped configuration
-    |-- stage validated copies or schedule removal if a supplied version cannot be validated or staged
-    `-- publish these changes in a transaction separate from general reconciliation
+    |-- skip reserved ids not published from this startup's ZIPs
+    |-- validate the cached exact version, copy it to staging and validate the copy
+    |-- commit all replacements in a transaction separate from general reconciliation
+    `-- keep only committed ids in published_exact
 
     reconcile_installed_plugin_packages()
     |-- build_plugin_package_transaction(): validate cache entries, then match selected names to live directories
@@ -67,15 +70,27 @@ The package name in the restored manifest may retain its previous casing, so
 the loader can reject the package until a later reconciliation replaces it.
 Cleanup failures are logged separately from publication failures.
 
+The separate extract_plugin_archive() operation prepares one platform without
+publishing the package. The caller supplies and cleans up the temporary
+directory.
+
+    extract_plugin_archive()
+    |-- read_archive(): retain complete names, including those of other platforms
+    |-- select_plugin_files(): index ZIP names, check recognized variants, then index kept outputs
+    |   `-- add_path(): check original ZIP names and stripped output paths in separate indexes
+    `-- write_archive(): create kept common and selected files and directories without replacing
+
 The cache separates downloaded content from executable content. Only startup
 republishes embedded bundles into it. Startup merges valid exact system
 packages (`bundled_exact`) into the installed set and synchronizes them
-separately. This phase does not validate the contents of the live package and
-can remove it if the supplied version fails validation or staging. If cache preparation
-fails or the user configuration is unusable, startup skips general
-reconciliation. Otherwise, general reconciliation removes unselected live
-directories unless their paths are ambiguous. PluginActivationConfig manages
-the activation file.
+separately. Only committed replacements can load as native libraries; a skipped
+package leaves its previous directory on disk without loading it. A failed
+transaction rolls back, or throws to stop loading if rollback is incomplete. If
+cache preparation fails or the user configuration is unusable, startup skips
+general reconciliation. Otherwise, general reconciliation removes unselected
+ordinary directories unless their paths are ambiguous, and never removes
+reserved ids or dot-prefixed directories. PluginActivationConfig manages the
+activation file.
 */
 
 #include "PluginRepository.hpp"
@@ -87,6 +102,7 @@ the activation file.
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -107,12 +123,26 @@ the activation file.
 
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/FilesystemTransaction.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
+#include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "libslic3r/Utils.hpp"
 
 namespace Slic3r {
+
+// Fail with error_message on layout, enumeration or activation read errors;
+// bad packages are logged without blocking others. Null resources_directory
+// skips bundled ZIPs; null activation_config reads activated.ini after a purge
+// if it is a regular file. published_exact is cleared on entry and records
+// reserved ids published from ZIPs.
+static bool prepare_plugin_cache_impl(const boost::filesystem::path *resources_directory,
+                                      const boost::filesystem::path &data_directory,
+                                      const PluginActivationConfig *activation_config,
+                                      std::string &error_message,
+                                      std::set<std::string> *published_exact = nullptr);
+
 namespace {
 
 const char *const PLUGIN_DIRECTORY = "plugins";
@@ -139,21 +169,76 @@ struct PluginPackageTransactionEntry {
 PluginPackageTransactionTestHook g_plugin_package_transaction_test_hook;
 #endif
 
-const char *plugin_package_library_filename();
 bool parse_repository_enabled_value(const std::string &value, bool &enabled);
 bool is_valid_repository_id(const std::string &repository_id);
-bool parse_bundle_filename(const boost::filesystem::path &archive_path,
-                           std::string &package_name,
-                           PluginInstalledVersion &version);
 // Return true for a relative ZIP name with no colons, NUL bytes, empty interior components,
 // "." or ".." components, or Windows device names. Treat both slash types as separators.
 // For device names, Windows ignores extensions and trailing spaces before the first dot.
 bool is_safe_archive_entry(const std::string &entry_name);
+
+// Position in the vector is the miniz index. name holds the original ZIP name,
+// output holds the relative destination path (empty skips the entry), and
+// directory and attributes come from miniz (ZIP external attributes).
+struct ArchiveEntry {
+    std::string name;
+    boost::filesystem::path output;
+    bool directory;
+    mz_uint32 attributes;
+};
+
+// Read every supported entry and decode its relative path before any writes.
+// entries must be empty on entry; one element is appended per entry in
+// central-directory order. Return true on success. On an unreadable ZIP,
+// unsupported entry or unsafe name, set error_message and return false;
+// entries may retain elements appended before the failure.
+bool read_archive(ZipReader &archive, const std::string &archive_name,
+                  std::vector<ArchiveEntry> &entries, std::string &error_message);
+
+// Unpack checked relative paths under destination, skipping empty outputs.
+// entries must come from read_archive() on the same ZipReader in the same
+// order. When exclusive is true (used only by extract_plugin_archive()), refuse
+// to create a file that already exists at the resolved path, which also catches
+// filesystem-equivalent names; when false, overwrite existing files. Return
+// false and set error_message on the first error; the caller owns destination
+// and removes partial output. If failure is non-null, set it to Write for a
+// destination error and leave it unchanged for a corrupt ZIP entry.
+bool write_archive(ZipReader &archive, const std::string &archive_name,
+                   const boost::filesystem::path &destination, const std::vector<ArchiveEntry> &entries,
+                   bool exclusive, std::string &error_message, PluginArchiveError *failure = nullptr);
+
+// Validate entries from read_archive() and rewrite entries[i].output in place:
+// clear skipped entries and strip bin/<target>/ from kept native paths without
+// removing vector elements. Before returning MissingTarget, check all original
+// names and entry types, require description.ini and version.ini at the root,
+// and require at least one recognized variant with its expected library for
+// every recognized variant present. Return Extracted, MissingTarget or Failed;
+// on Failed, outputs may be partly modified.
+PluginExtraction select_plugin_files(std::vector<ArchiveEntry> &entries,
+                                     const PluginPackage::ArchiveName &name, PluginPackage::Target target);
+
+// Index each component by parent number (0 is the root) and ASCII lowercase
+// spelling. number identifies the node for its children, and spelling keeps
+// the original case. Storing components rather than full prefixes keeps space
+// linear in the stored components.
+struct PathNode {
+    size_t number;
+    std::string spelling;
+    bool directory;
+};
+using PathIndex = std::map<std::pair<size_t, std::string>, PathNode>;
+
+// Register a '/'-separated relative path (no trailing slash) and its implicit
+// parents. Return false for an empty component, a component ending with '.' or
+// ' ', or a conflict (repeated file, file/directory clash, or same directory
+// spelled differently); return true otherwise. Components added before a
+// failure remain in the index.
+bool add_path(PathIndex &paths, const std::string &path, bool directory);
+
+// Fold ASCII letters only so non-ASCII names retain their bytes on every host.
+std::string ascii_lower(std::string text);
 bool copy_directory_tree(const boost::filesystem::path &source,
                          const boost::filesystem::path &destination,
                          std::string &error_message);
-boost::filesystem::path find_plugin_python_entry(const boost::filesystem::path &package_root,
-                                                 const std::string &package_name);
 bool read_plugin_version(const boost::filesystem::path &package_root,
                          PluginInstalledVersion &version,
                          std::string &error_message);
@@ -206,17 +291,6 @@ void invoke_plugin_package_transaction_test_hook(PluginPackageTransactionTestPoi
 }
 #endif
 
-const char *plugin_package_library_filename()
-{
-#ifdef _WIN32
-    return "plugin.dll";
-#elif defined(__APPLE__)
-    return "plugin.dylib";
-#else
-    return "plugin.so";
-#endif
-}
-
 bool parse_repository_enabled_value(const std::string &value, bool &enabled)
 {
     if (boost::algorithm::iequals(value, "1") || boost::algorithm::iequals(value, "true") ||
@@ -245,29 +319,6 @@ bool is_valid_repository_id(const std::string &repository_id)
             character == '>' || character == '|')
             return false;
     return true;
-}
-
-bool parse_bundle_filename(const boost::filesystem::path &archive_path,
-                           std::string &package_name,
-                           PluginInstalledVersion &version)
-{
-    if (!boost::algorithm::iequals(archive_path.extension().string(), ".zip"))
-        return false;
-
-    const std::string stem = archive_path.stem().string();
-    const size_t slicer_separator = stem.rfind('_');
-    if (slicer_separator == std::string::npos || slicer_separator == 0 || slicer_separator + 1 == stem.size())
-        return false;
-    const size_t package_separator = stem.rfind('_', slicer_separator - 1);
-    if (package_separator == std::string::npos || package_separator == 0 || package_separator + 1 == slicer_separator)
-        return false;
-
-    package_name = stem.substr(0, package_separator);
-    version.package_version = stem.substr(package_separator + 1, slicer_separator - package_separator - 1);
-    version.slicer_version = stem.substr(slicer_separator + 1);
-    return is_valid_plugin_package_name(package_name) &&
-           is_valid_plugin_package_version(version.package_version) &&
-           is_valid_plugin_package_version(version.slicer_version);
 }
 
 bool is_safe_archive_entry(const std::string &entry_name)
@@ -335,29 +386,6 @@ bool copy_directory_tree(const boost::filesystem::path &source,
         return false;
     }
     return true;
-}
-
-// Python packages use one predictable root entry so both validation and the
-// runtime loader agree on exactly which script owns plugin registration.
-boost::filesystem::path find_plugin_python_entry(const boost::filesystem::path &package_root,
-                                                 const std::string &package_name)
-{
-    const boost::filesystem::path named_entry = package_root / (package_name + ".py");
-    if (boost::filesystem::is_regular_file(named_entry))
-        return named_entry;
-    const boost::filesystem::path conventional_entry = package_root / "plugin.py";
-    if (boost::filesystem::is_regular_file(conventional_entry))
-        return conventional_entry;
-
-    boost::filesystem::path unique_entry;
-    for (boost::filesystem::directory_iterator it(package_root), end; it != end; ++it) {
-        if (!boost::filesystem::is_regular_file(it->path()) || it->path().extension() != ".py")
-            continue;
-        if (!unique_entry.empty())
-            return {};
-        unique_entry = it->path();
-    }
-    return unique_entry;
 }
 
 bool read_plugin_version(const boost::filesystem::path &package_root,
@@ -476,6 +504,8 @@ bool build_plugin_package_transaction(const boost::filesystem::path &data_direct
     // Two selected names with the same normalized key are ambiguous. Ambiguous names,
     // Windows-invalid names, cache failures and exceptions skip only the affected entries.
     for (const auto &[package_name, version] : config.installed) {
+        if (is_reserved_plugin_id(config.bundled_exact, package_name))
+            continue;
         const std::string key = plugin_package_path_key(package_name);
         if (selected_keys.at(key) > 1) {
             diagnostics.emplace_back("Cannot install plugin package '" + package_name +
@@ -510,7 +540,7 @@ bool build_plugin_package_transaction(const boost::filesystem::path &data_direct
         report_install_error(package_name, version, package_error);
     }
 
-    const boost::filesystem::path plugin_directory = data_directory / PLUGIN_DIRECTORY;
+    const boost::filesystem::path plugin_directory = live_plugin_root(data_directory);
     std::map<std::string, boost::filesystem::path> selected_live;
     std::map<std::string, boost::filesystem::path> removal_candidates;
     std::set<std::string> ambiguous_live_keys;
@@ -519,7 +549,7 @@ bool build_plugin_package_transaction(const boost::filesystem::path &data_direct
         for (boost::filesystem::directory_iterator it(plugin_directory), end; it != end; ++it) {
             const boost::filesystem::path &live_path = it->path();
             const std::string name = live_path.filename().string();
-            if (name.empty() || name.front() == '.')
+            if (name.empty() || name.front() == '.' || is_reserved_plugin_id(config.bundled_exact, name))
                 continue;
             const std::string key = plugin_package_path_key(name);
             // Keep selected paths out of removals even if the casing differs.
@@ -826,14 +856,53 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
     const std::string &archive_name = archive_path.native();
 #endif
     ZipReader archive(archive_name);
+    std::vector<ArchiveEntry> entries;
+    return read_archive(archive, archive_name, entries, error_message) &&
+           write_archive(archive, archive_name, destination, entries, false, error_message);
+}
+
+PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_path,
+                                        const boost::filesystem::path &destination,
+                                        const PluginPackage::ArchiveName &name,
+                                        PluginPackage::Target target, std::string &error_message,
+                                        PluginArchiveError *failure)
+{
+    if (failure)
+        *failure = PluginArchiveError::Invalid;
+#ifdef _WIN32
+    const std::string archive_name = boost::nowide::narrow(archive_path.native());
+#else
+    const std::string &archive_name = archive_path.native();
+#endif
+    ZipReader archive(archive_name);
+    std::vector<ArchiveEntry> entries;
+    if (!read_archive(archive, archive_name, entries, error_message))
+        return PluginExtraction::Failed;
+    const PluginExtraction result = select_plugin_files(entries, name, target);
+    if (result != PluginExtraction::Extracted) {
+        if (failure && result == PluginExtraction::MissingTarget)
+            *failure = PluginArchiveError::MissingTarget;
+        error_message = result == PluginExtraction::MissingTarget ?
+            "Plugin archive lacks the requested platform: " + archive_name :
+            "Invalid plugin archive layout: " + archive_name;
+        return result;
+    }
+    return write_archive(archive, archive_name, destination, entries, true, error_message, failure) ?
+        PluginExtraction::Extracted : PluginExtraction::Failed;
+}
+
+namespace {
+
+bool read_archive(ZipReader &archive, const std::string &archive_name,
+                  std::vector<ArchiveEntry> &entries, std::string &error_message)
+{
     if (!archive.success()) {
         error_message = "Cannot open package archive '" + archive_name + "'.";
         return false;
     }
 
     const mz_uint entry_count = mz_zip_reader_get_num_files(&archive.archive);
-    std::vector<boost::filesystem::path> outputs;
-    outputs.reserve(entry_count);
+    entries.reserve(entry_count);
     for (mz_uint index = 0; index < entry_count; ++index) {
         // mz_zip_archive_file_stat::m_filename holds only 511 bytes of a name.
         // Query the full size, which includes one final NUL byte.
@@ -853,22 +922,150 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
             error_message = "Package archive '" + archive_name + "' contains an unsupported entry.";
             return false;
         }
+        boost::filesystem::path output;
 #ifdef _WIN32
         // Skipping malformed UTF-8 bytes could turn a checked name into a different path.
         try {
-            outputs.push_back(destination / boost::locale::conv::utf_to_utf<wchar_t>(name, boost::locale::conv::stop));
+            output = boost::locale::conv::utf_to_utf<wchar_t>(name, boost::locale::conv::stop);
         } catch (const boost::locale::conv::conversion_error &) {
             error_message = "Package archive '" + archive_name + "' contains an invalid UTF-8 entry name.";
             return false;
         }
 #else
-        outputs.push_back(destination / name);
+        output = name;
 #endif
+        entries.push_back({std::move(name), std::move(output), entry.m_is_directory != 0, entry.m_external_attr});
     }
+    return true;
+}
 
+PluginExtraction select_plugin_files(std::vector<ArchiveEntry> &entries,
+                                     const PluginPackage::ArchiveName &name, PluginPackage::Target target)
+{
+    using PluginPackage::Target;
+    PathIndex source, projected;
+    std::map<Target, bool> libraries;
+    bool description = false, version = false, script = false, bin = false;
+    for (ArchiveEntry &entry : entries) {
+        // Read the Unix file mode in the high half of external attributes to
+        // reject special file types (anything other than a regular file, or a
+        // directory matching miniz's directory flag), even for ignored entries.
+        const unsigned type = (entry.attributes >> 16) & 0170000;
+        if ((type && type != (entry.directory ? 0040000u : 0100000u)) ||
+            entry.name.find('\\') != std::string::npos)
+            return PluginExtraction::Failed;
+        std::string path = entry.name;
+        if (path.back() == '/')
+            path.pop_back();
+        if (!add_path(source, path, entry.directory))
+            return PluginExtraction::Failed;
+
+        const std::string root = path.substr(0, path.find('/'));
+        const std::string lower = ascii_lower(root);
+        if (lower == "bin") {
+            bin = true;
+            if (root != "bin" || (path == "bin" && !entry.directory))
+                return PluginExtraction::Failed;
+            if (path == "bin") {
+                entry.output.clear();
+                continue;
+            }
+            // Any path under bin/<dir>/ marks that directory present even without
+            // an explicit directory entry; only exact recognized names are recorded.
+            const size_t slash = path.find('/', 4);
+            const std::string folder = path.substr(4, slash - 4);
+            if ((slash == std::string::npos && !entry.directory) || ascii_lower(folder) == "universal")
+                return PluginExtraction::Failed;
+            const std::optional<PluginPackage::NativeVariant> variant = PluginPackage::native_variant(folder);
+            if (name.target && (!variant || variant->target != *name.target))
+                return PluginExtraction::Failed;
+            if (!variant) {
+                entry.output.clear();
+                continue;
+            }
+            bool &found = libraries[variant->target];
+            if (slash == std::string::npos) {
+                entry.output.clear();
+                continue;
+            }
+            path.erase(0, slash + 1);
+            const std::string first = ascii_lower(path.substr(0, path.find('/')));
+            if (first == "description.ini" || first == "version.ini" || first == "changelog.json" || first == "plugin.py")
+                return PluginExtraction::Failed;
+            if (first == "plugin.dll" || first == "plugin.so" || first == "plugin.dylib") {
+                if (entry.directory || path != variant->library)
+                    return PluginExtraction::Failed;
+                found = true;
+            }
+            if (variant->target != target) {
+                entry.output.clear();
+                continue;
+            }
+            // The removed prefix is ASCII, so it has the same length in native path units.
+            entry.output = entry.output.native().substr(slash + 1);
+        } else {
+            if (lower == "plugin.dll" || lower == "plugin.so" || lower == "plugin.dylib")
+                return PluginExtraction::Failed;
+            if (lower == "description.ini" || lower == "version.ini" || lower == "changelog.json" || lower == "plugin.py") {
+                if (entry.directory || path != lower)
+                    return PluginExtraction::Failed;
+                description |= path == "description.ini";
+                version |= path == "version.ini";
+                script |= path == "plugin.py";
+            }
+        }
+        if (!add_path(projected, path, entry.directory))
+            return PluginExtraction::Failed;
+    }
+    if (!description || !version)
+        return PluginExtraction::Failed;
+    if (script)
+        return !bin && !name.target ? PluginExtraction::Extracted : PluginExtraction::Failed;
+    if (libraries.empty())
+        return PluginExtraction::Failed;
+    for (const auto &[platform, found] : libraries)
+        if (!found)
+            return PluginExtraction::Failed;
+    return libraries.count(target) ? PluginExtraction::Extracted : PluginExtraction::MissingTarget;
+}
+
+bool add_path(PathIndex &paths, const std::string &path, bool directory)
+{
+    size_t parent = 0;
+    for (size_t start = 0;;) {
+        const size_t slash = path.find('/', start);
+        const std::string part = path.substr(start, slash - start);
+        if (part.empty() || part.back() == '.' || part.back() == ' ')
+            return false;
+        const bool folder = directory || slash != std::string::npos;
+        const auto [it, inserted] = paths.emplace(std::make_pair(parent, ascii_lower(part)),
+                                                  PathNode{paths.size() + 1, part, folder});
+        if (!inserted && (!folder || !it->second.directory || it->second.spelling != part))
+            return false;
+        if (slash == std::string::npos)
+            return true;
+        parent = it->second.number;
+        start = slash + 1;
+    }
+}
+
+std::string ascii_lower(std::string text)
+{
+    for (char &c : text)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    return text;
+}
+
+bool write_archive(ZipReader &archive, const std::string &archive_name,
+                   const boost::filesystem::path &destination, const std::vector<ArchiveEntry> &entries,
+                   bool exclusive, std::string &error_message, PluginArchiveError *failure)
+{
     // Keep the validated paths in ZIP order so extraction never has to decode a name again.
-    for (mz_uint index = 0; index < entry_count; ++index) {
-        const boost::filesystem::path &output_path = outputs[index];
+    for (mz_uint index = 0; index < entries.size(); ++index) {
+        if (entries[index].output.empty())
+            continue;
+        const boost::filesystem::path output_path = destination / entries[index].output;
         mz_zip_archive_file_stat entry = {};
         if (!mz_zip_reader_file_stat(&archive.archive, index, &entry)) {
             error_message = "Cannot read entry metadata in package archive '" + archive_name + "'.";
@@ -877,6 +1074,8 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
         boost::system::error_code ec;
         boost::filesystem::create_directories(entry.m_is_directory ? output_path : output_path.parent_path(), ec);
         if (ec) {
+            if (failure)
+                *failure = PluginArchiveError::Write;
             error_message = "Cannot create a directory for package archive '" + archive_name + "': " + ec.message();
             return false;
         }
@@ -885,39 +1084,55 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
 #ifdef _WIN32
         // miniz opens narrow paths through the system code page. Give it an open native file instead.
         std::FILE *file = nullptr;
-        if (_wfopen_s(&file, output_path.c_str(), L"wb") != 0) {
-            error_message = "Cannot open '" + boost::nowide::narrow(output_path.native()) + "' for extraction.";
+        const std::string output_name = boost::nowide::narrow(output_path.native());
+        _wfopen_s(&file, output_path.c_str(), exclusive ? L"wbx" : L"wb");
+#else
+        const std::string &output_name = output_path.native();
+        if (!exclusive) {
+            if (!mz_zip_reader_extract_to_file(&archive.archive, index, output_path.c_str(), 0)) {
+                error_message = "Cannot extract '" + output_name + "' from package archive '" + archive_name + "'.";
+                return false;
+            }
+            continue;
+        }
+        std::FILE *file = std::fopen(output_path.c_str(), "wbx");
+#endif
+        if (!file) {
+            if (failure)
+                *failure = PluginArchiveError::Write;
+            error_message = "Cannot open '" + output_name + "' for extraction.";
             return false;
         }
         const bool extracted = mz_zip_reader_extract_to_cfile(&archive.archive, index, file, 0);
+        const bool write_error = std::ferror(file) != 0;
         const bool closed = std::fclose(file) == 0;
-        if (!extracted || !closed) {
-            error_message = "Cannot extract '" + boost::nowide::narrow(output_path.native()) +
+        if (!extracted || write_error || !closed) {
+            if (failure && (write_error || !closed))
+                *failure = PluginArchiveError::Write;
+            error_message = "Cannot extract '" + output_name +
                             "' from package archive '" + archive_name + "'.";
             return false;
         }
-#ifndef MINIZ_NO_TIME
+#if defined(_WIN32) && !defined(MINIZ_NO_TIME)
         // Match miniz's best-effort restoration of access and modification times.
         struct _utimbuf times = {entry.m_time, entry.m_time};
         _wutime(output_path.c_str(), &times);
-#endif
-#else
-        if (!mz_zip_reader_extract_to_file(&archive.archive, index, output_path.c_str(), 0)) {
-            error_message = "Cannot extract '" + output_path.native() + "' from package archive '" + archive_name + "'.";
-            return false;
-        }
 #endif
     }
     return true;
 }
 
+} // namespace
+
 bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
                                   const boost::filesystem::path &archive_path,
+                                  const std::string &asset_name,
                                   const std::string &package_name,
                                   const std::string &package_version,
                                   const std::string &slicer_version,
-                                  std::string &error_message)
+                                  std::string &error_message, PluginArchiveError &failure)
 {
+    failure = PluginArchiveError::Write;
     RepositoryPackageCache cache(data_directory, plugin_repository_cache_adapter());
     bool purged = false;
     if (!cache.prepare_layout(purged, error_message))
@@ -926,10 +1141,11 @@ bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
     RepositoryPackageExpectation expected;
     expected.type = RepositoryPackageType::Plugin;
     expected.id = package_name;
+    expected.asset_name = asset_name;
     expected.version.package_version = package_version;
     expected.version.slicer_version = slicer_version;
     RepositoryCachedVersion cached;
-    if (!cache.cache_archive(archive_path, expected, cached, error_message))
+    if (!cache.cache_archive(archive_path, expected, cached, error_message, &failure))
         return false;
 
     BOOST_LOG_TRIVIAL(info) << "Cached plugin package '" << package_name << "' version '" << package_version
@@ -952,43 +1168,85 @@ bool plugin_package_cache_is_valid(const boost::filesystem::path &data_directory
     return validate_plugin_package(package_root, package_name, version, error_message);
 }
 
+bool is_reserved_plugin_id(const std::map<std::string, PluginInstalledVersion> &reserved,
+                           const std::string &id)
+{
+    for (const auto &[name, version] : reserved)
+#ifdef __APPLE__
+        // Protect system directories on case-insensitive volumes without changing ordinary package matching.
+        if (ascii_lower(name) == ascii_lower(id))
+#else
+        if (plugin_package_path_key(name) == plugin_package_path_key(id))
+#endif
+            return true;
+    return false;
+}
+
 static bool prepare_plugin_cache_impl(const boost::filesystem::path *resources_directory,
                                       const boost::filesystem::path &data_directory,
                                       const PluginActivationConfig *activation_config,
-                                      std::string &error_message)
+                                      std::string &error_message,
+                                      std::set<std::string> *published_exact)
 {
+    if (published_exact)
+        published_exact->clear();
     RepositoryPackageCache cache(data_directory, plugin_repository_cache_adapter());
     bool purged = false;
     if (!cache.prepare_layout(purged, error_message))
         return false;
 
     try {
+        using Identity = std::tuple<std::string, std::string, std::string>;
+        std::set<Identity> published;
         // Only application startup republishes embedded bundles. Runtime cache
         // operations deliberately omit this source so Clear cache remains
         // effective for the rest of the current process.
         if (resources_directory != nullptr) {
             const boost::filesystem::path bundles_directory = *resources_directory / PLUGIN_DIRECTORY;
             if (boost::filesystem::is_directory(bundles_directory)) {
+                std::map<Identity, std::vector<std::string>> groups;
+                const PluginPackage::Target target = PluginPackage::process_target();
                 for (boost::filesystem::directory_iterator it(bundles_directory), end; it != end; ++it) {
                     if (!boost::filesystem::is_regular_file(it->path()))
                         continue;
-                    std::string package_name;
-                    PluginInstalledVersion version;
-                    if (!parse_bundle_filename(it->path(), package_name, version)) {
+                    const std::string filename = it->path().filename().string();
+                    const auto name = PluginPackage::parse_archive_name(filename);
+                    if (!name) {
                         if (boost::algorithm::iequals(it->path().extension().string(), ".zip"))
                             BOOST_LOG_TRIVIAL(warning) << "Ignoring invalid plugin archive name '"
                                                        << it->path().filename().string() << "'.";
                         continue;
                     }
 
-                    if (!cache_plugin_package_archive(data_directory, it->path(), package_name,
-                                                       version.package_version, version.slicer_version,
-                                                       error_message))
-                        return false;
+                    if (!name->target || name->target == target)
+                        groups[{name->id, name->version.package_version, name->version.slicer_version}].push_back(filename);
+                }
+                // Select once before opening any ZIP. A damaged exact match still wins over universal.
+                for (const auto &[identity, names] : groups) {
+                    const auto &[id, package, slicer] = identity;
+                    const PluginPackage::Selection choice = PluginPackage::select_archive(id, {package, slicer}, target, names);
+                    if (!choice.index)
+                        continue;
+                    const std::string &filename = names[*choice.index];
+                    std::string failure;
+                    try {
+                        RepositoryCachedVersion cached;
+                        if (cache.cache_archive(bundles_directory / filename, std::nullopt, cached, failure)) {
+                            published.insert(identity);
+                            continue;
+                        }
+                    } catch (const std::exception &error) {
+                        failure = error.what();
+                    }
+                    BOOST_LOG_TRIVIAL(error) << "Cannot cache bundled plugin " << filename << ": " << failure;
                 }
             }
         }
 
+        if (published_exact && activation_config)
+            for (const auto &[id, version] : activation_config->bundled_exact)
+                if (published.count({id, version.package_version, version.slicer_version}))
+                    published_exact->insert(id);
         if (!purged)
             return true;
 
@@ -1003,15 +1261,16 @@ static bool prepare_plugin_cache_impl(const boost::filesystem::path *resources_d
             config = &loaded_config;
         }
 
-        // Only packages selected in [installed] are durable live sources. Any
-        // other live directory is outside the desired package set and will be
-        // removed by startup reconciliation instead of being imported again.
-        const boost::filesystem::path live_plugins = data_directory / PLUGIN_DIRECTORY;
+        // After a purge, recache only ordinary selected live packages not
+        // already supplied by a ZIP. General reconciliation removes other
+        // ordinary live directories, never reserved ids or dot-prefixed ones.
+        const boost::filesystem::path live_plugins = live_plugin_root(data_directory);
         if (boost::filesystem::is_directory(live_plugins))
             for (const auto &[package_name, version] : config->installed) {
-                const boost::filesystem::path live_package = live_plugins / package_name;
-                if (!boost::filesystem::is_directory(live_package))
+                if (is_reserved_plugin_id(config->bundled_exact, package_name) ||
+                    published.count({package_name, version.package_version, version.slicer_version}))
                     continue;
+                const boost::filesystem::path live_package = live_plugins / package_name;
                 RepositoryPackageExpectation expected;
                 expected.type = RepositoryPackageType::Plugin;
                 expected.id = package_name;
@@ -1019,9 +1278,15 @@ static bool prepare_plugin_cache_impl(const boost::filesystem::path *resources_d
                 expected.version.slicer_version = version.slicer_version;
                 RepositoryCachedVersion cached;
                 std::string cache_error;
-                if (!cache.cache_package_directory(live_package, expected, cached, cache_error))
-                    BOOST_LOG_TRIVIAL(warning) << "Cannot restore live plugin package '" << package_name
-                                               << "': " << cache_error;
+                try {
+                    if (!boost::filesystem::is_directory(live_package) ||
+                        cache.cache_package_directory(live_package, expected, cached, cache_error))
+                        continue;
+                } catch (const std::exception &error) {
+                    cache_error = error.what();
+                }
+                BOOST_LOG_TRIVIAL(warning) << "Cannot restore live plugin package '" << package_name
+                                           << "': " << cache_error;
             }
     } catch (const boost::filesystem::filesystem_error &error) {
         error_message = "Cannot prepare plugin bundle cache: " + std::string(error.what());
@@ -1046,9 +1311,10 @@ bool prepare_plugin_bundle_cache(const boost::filesystem::path &resources_direct
 bool prepare_plugin_bundle_cache(const boost::filesystem::path &resources_directory,
                                  const boost::filesystem::path &data_directory,
                                  const PluginActivationConfig &activation_config,
-                                 std::string &error_message)
+                                 std::string &error_message,
+                                 std::set<std::string> *published_exact)
 {
-    return prepare_plugin_cache_impl(&resources_directory, data_directory, &activation_config, error_message);
+    return prepare_plugin_cache_impl(&resources_directory, data_directory, &activation_config, error_message, published_exact);
 }
 
 bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_directory,
@@ -1104,7 +1370,7 @@ bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_dir
 
     // Keep old hidden transaction directories if any package has a diagnostic: one may be its last live copy.
     if (diagnostics.empty())
-        cleanup_stale_plugin_transaction_directories(data_directory / PLUGIN_DIRECTORY);
+        cleanup_stale_plugin_transaction_directories(live_plugin_root(data_directory));
     append_diagnostics();
     return diagnostics.empty();
 }
@@ -1152,24 +1418,30 @@ bool bundled_exact_plugin_package_is_valid(const boost::filesystem::path &data_d
 bool reconcile_bundled_exact_plugin_packages(
     const boost::filesystem::path &data_directory,
     const std::map<std::string, PluginInstalledVersion> &packages,
+    std::set<std::string> &published_exact,
     std::vector<std::string> &diagnostics,
     std::string &error_message)
 {
     diagnostics.clear();
     error_message.clear();
     FilesystemTransaction transaction;
-    const boost::filesystem::path live_root = data_directory / PLUGIN_DIRECTORY;
+    const boost::filesystem::path live_root = live_plugin_root(data_directory);
 
-    // Each managed destination is independent of the user-selected package
-    // set. Invalid shipped content removes only its own stale live runtime.
+    // Move the published ids out so no system package is ready until the commit succeeds.
+    std::set<std::string> supplied;
+    supplied.swap(published_exact);
+    std::set<std::string> staged;
     for (const auto &[package_name, version] : packages) {
+        if (!supplied.count(package_name)) {
+            diagnostics.emplace_back("No bundled ZIP published for system package '" + package_name + "'.");
+            continue;
+        }
         const boost::filesystem::path destination = live_root / package_name;
         std::string validation_error;
         if (!bundled_exact_plugin_package_is_valid(
                 data_directory, package_name, version, validation_error)) {
             diagnostics.emplace_back("Cannot use exact bundled package '" + package_name + "': " +
                                      validation_error);
-            transaction.add_removal(destination);
             continue;
         }
 
@@ -1185,9 +1457,9 @@ bool reconcile_bundled_exact_plugin_packages(
             boost::filesystem::remove_all(staging, cleanup_error);
             diagnostics.emplace_back("Cannot stage exact bundled package '" + package_name + "': " +
                                      validation_error);
-            transaction.add_removal(destination);
         } else {
             transaction.add_replacement(staging, destination);
+            staged.insert(package_name);
         }
     }
 
@@ -1201,14 +1473,17 @@ bool reconcile_bundled_exact_plugin_packages(
                         format_filesystem_transaction_error(result);
         return false;
     }
+    published_exact.swap(staged);
     return diagnostics.empty();
 }
 
 bool request_plugin_install(const std::string &package_name,
                             const std::string &package_version,
                             const std::string &slicer_version,
-                            std::string &error_message)
+                            std::string &error_message, bool *write_failed)
 {
+    if (write_failed)
+        *write_failed = false;
     if (!has_data_dir()) {
         error_message = "Cannot schedule a plugin installation before data_dir is available.";
         return false;
@@ -1231,7 +1506,10 @@ bool request_plugin_install(const std::string &package_name,
             RepositoryPackageType::Plugin, package_name, package_version, slicer_version), error_message))
         return false;
     config.installed[package_name] = version;
-    return write_plugin_activation_config(plugin_activation_config_path(data_directory), config, error_message);
+    const bool saved = write_plugin_activation_config(plugin_activation_config_path(data_directory), config, error_message);
+    if (write_failed)
+        *write_failed = !saved;
+    return saved;
 }
 
 bool request_plugin_uninstall(const std::string &package_name, std::string &error_message)

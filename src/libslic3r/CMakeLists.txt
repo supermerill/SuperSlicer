@@ -598,8 +598,12 @@ set(SLIC3R_SOURCES
 	Plugins/PluginBinaryMetadata.hpp
 	Plugins/PluginLoader.cpp
 	Plugins/PluginLoader.hpp
+	Plugins/PluginPackageBinary.cpp
+	Plugins/PluginPackageBinary.hpp
 	Plugins/PluginPackageChangelog.cpp
 	Plugins/PluginPackageChangelog.hpp
+	Plugins/PluginPackageName.cpp
+	Plugins/PluginPackageName.hpp
 	Plugins/PluginRepository.cpp
 	Plugins/PluginRepository.hpp
 	Plugins/Surface/BridgeGeometry.cpp
@@ -776,6 +780,8 @@ set(SLIC3R_SOURCES
 	Steps/SupportPatternCallbacks.hpp
 	Updater/Http.cpp
 	Updater/Http.hpp
+	Updater/PluginReleaseService.cpp
+	Updater/PluginReleaseService.hpp
 	Updater/PluginUpdater.cpp
 	Updater/PluginUpdater.hpp
 	Updater/PresetUpdater.cpp

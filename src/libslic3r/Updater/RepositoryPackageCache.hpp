@@ -13,6 +13,8 @@
 // local input or cache_archive() for a complete package. scan() returns only
 // validated versions, so updater models never need to inspect directories or
 // parse package manifests themselves.
+// For a plugin ZIP, inspect_extracted_plugin() checks the caller's temporary
+// directory after extract_plugin_archive() without publishing the package.
 
 #ifndef slic3r_Updater_RepositoryPackageCache_hpp_
 #define slic3r_Updater_RepositoryPackageCache_hpp_
@@ -27,18 +29,36 @@
 
 namespace Slic3r {
 
+// Pass a directory from a successful extract_plugin_archive() with the same
+// parsed archive name and target. The id in description.ini and both versions
+// in version.ini must match the name exactly. Embedded versions are optional
+// but must match version.ini. Inspect only the script chosen by the Python
+// loader or the target library, ignoring scripts shipped with a native library.
+// On failure, including a wrong CPU or format, return no value and set
+// error_message. Otherwise return the binary interface (ABI) status declared in
+// version.ini without clearing error_message.
+// Exceptions propagate. The caller must clean up the temporary directory even
+// if inspection throws. When checked is non-null, move the parsed description into it whenever
+// an inspection result is returned (even incompatible), but not on nullopt.
+std::optional<PluginApiCompatibility> inspect_extracted_plugin(
+    const boost::filesystem::path &root, const PluginPackage::ArchiveName &name,
+    PluginPackage::Target target, std::string &error_message, RepositoryDescription *checked = nullptr);
+
 enum class RepositoryPackageSource {
     Simple,
     Package
 };
 
 // A download expectation is intentionally smaller than a repository
-// description. It identifies the package selected by a repository tag without
+// description. It identifies the selected release, profile or live package without
 // pretending that description.ini owns version information.
 struct RepositoryPackageExpectation {
     RepositoryPackageType type = RepositoryPackageType::Plugin;
     std::string id;
     RepositoryPackageVersion version;
+    // Original attachment name; required for a plugin ZIP with an expectation (empty does not
+    // fall back to the local name), and unused for vendor ZIPs and folders.
+    std::string asset_name;
 };
 
 struct RepositoryCachedVersion {
@@ -62,9 +82,8 @@ public:
 
     virtual RepositoryPackageType package_type() const = 0;
 
-    // Read generic identity and the independently stored package version.
-    // expected is present for a remote archive whose repository tag already
-    // declares both. Conflicting sources must be rejected.
+    // Read generic identity and package version into the outputs, checking any expectation.
+    // Return false and set the error on contradictory identity or versions.
     virtual bool inspect(const boost::filesystem::path &source,
                          RepositoryPackageSource source_type,
                          const std::optional<RepositoryPackageExpectation> &expected,
@@ -91,8 +110,11 @@ public:
 
 class RepositoryPackageCache {
 public:
+    // Supply reserved ids for manual imports so publish() and save_repository_description() refuse
+    // them (prepare_layout() is not protected). The adapter is borrowed and must outlive the cache.
     RepositoryPackageCache(boost::filesystem::path data_directory,
-                           const RepositoryPackageCacheAdapter &adapter);
+                           const RepositoryPackageCacheAdapter &adapter,
+                           std::map<std::string, PluginInstalledVersion> reserved = {});
 
     // Create the current schema marker. If an older unmarked layout exists,
     // its type root is deleted once and purged is set to true so the caller can
@@ -118,13 +140,13 @@ public:
                       RepositoryCachedVersion &cached,
                       std::string &error_message) const;
 
-    // Import an archive; expected gives the type, ID and versions from a download's repository tag
-    // or a bundled archive's name. Manual imports omit it. A flat local plugin without
-    // description.ini uses the sanitized archive stem as its package ID.
+    // For plugin ZIPs, check that root INIs match the archive name and the variant suits the
+    // target. For vendor ZIPs, try a single wrapping directory only if the root is not a package.
+    // On plugin failure, a non-null failure is set to Invalid, MissingTarget or Write.
     bool cache_archive(const boost::filesystem::path &archive_path,
                        const std::optional<RepositoryPackageExpectation> &expected,
                        RepositoryCachedVersion &cached,
-                       std::string &error_message) const;
+                       std::string &error_message, PluginArchiveError *failure = nullptr) const;
 
     // Import an already unpacked package, for example a live plugin copied back
     // into a freshly purged cache.
@@ -147,6 +169,8 @@ private:
                       const std::optional<RepositoryPackageExpectation> &expected,
                       RepositoryCachedVersion &cached,
                       std::string &error_message) const;
+    // Refuse reserved ids, then stage, validate and publish one version with its repository
+    // descriptor and fill cached.
     bool publish(const boost::filesystem::path &source,
                  RepositoryPackageSource source_type,
                  const RepositoryDescription &description,
@@ -161,6 +185,7 @@ private:
 
     boost::filesystem::path m_data_directory;
     const RepositoryPackageCacheAdapter &m_adapter;
+    std::map<std::string, PluginInstalledVersion> m_reserved;
 };
 
 // The process-wide adapters are stateless and may be shared by updaters,

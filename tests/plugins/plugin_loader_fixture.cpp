@@ -34,6 +34,8 @@
      slic3r_plugin_abi_version
      slic3r_plugin_contract_versions, if exported, to read the contract name and version
      register_plugin, only after compatibility checks
+       For SLIC3R_TEST_PRIVATE_DEPENDENCY:
+         Call private_plugin_value from a separate test DLL without registering a provider.
        For SLIC3R_TEST_CONTRACT_VERSION variants only:
          Look up orchestrator_register_plugin, or throw if it is unavailable.
          Pass the callback table to that function.
@@ -326,9 +328,17 @@ extern "C" SLIC3R_PLUGIN_API void register_deferred_infill_fixture(
 }
 #endif
 
+#ifdef SLIC3R_TEST_PRIVATE_DEPENDENCY
+// The loader must resolve this import from a separate DLL before invoking registration.
+extern "C" __declspec(dllimport) int private_plugin_value() noexcept;
+#endif
+
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_REGISTER
 extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
 {
+#ifdef SLIC3R_TEST_PRIVATE_DEPENDENCY
+    (void)private_plugin_value();
+#endif
 #ifdef SLIC3R_TEST_CONTRACT_VERSION
     // The descriptor and callbacks remain valid while the module is loaded.
     static const raw_plugin_descriptor descriptor = [] {

@@ -44,6 +44,7 @@ public:
 
 private:
     void rebuild();
+    // Show the selected or available build and its package actions.
     void add_plugin_row(const PluginSync &plugin, wxFlexGridSizer &grid);
     void add_repository();
     // Ask for a local plugin folder and submit it to the updater for import.
@@ -52,6 +53,7 @@ private:
     void load_package_archive();
     void check_updates();
     void choose_version(const std::string &plugin_id);
+    // Schedule the newest verified compatible version for startup.
     void install_latest(const std::string &plugin_id);
     void uninstall(const std::string &plugin_id);
     void clear_cache(const std::string &plugin_id);
@@ -79,9 +81,9 @@ private:
     std::vector<std::pair<wxWindow *, wxColour>> m_version_colours;
 };
 
-// Lists every package version after its changelog has been loaded. Selecting a
-// row downloads and validates that package immediately, but only records the
-// requested version for installation during the next application startup.
+// List package builds with any available release notes. Selection uses a valid
+// cached copy or downloads the chosen build. Only a compatible package can be
+// scheduled for installation at the next startup.
 class ChoosePluginVersionDialog : public RepositoryUpdatesDialogBase {
 public:
     ChoosePluginVersionDialog(wxWindow *parent,
@@ -91,7 +93,9 @@ public:
     ~ChoosePluginVersionDialog() override;
 
 private:
+    // List each build with its ABI status or the reason it cannot be selected.
     void build();
+    // Ask the updater to install only the selected package and slicer versions.
     void schedule_version(const PluginAvailable &version);
 
     PluginUpdater &m_updater;

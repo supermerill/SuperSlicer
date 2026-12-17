@@ -37,7 +37,8 @@ namespace Config {
 //		sla_material
 //		printer/
 // 		physical_printer/
-//      plugins/activated.ini
+//      plugins/<target>/ for the executable's operating system and CPU.
+// Keep this directory even when empty: it records that activated.ini was absent.
 class Snapshot
 {
 public:

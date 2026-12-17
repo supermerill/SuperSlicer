@@ -1,10 +1,14 @@
 """Bounded production-host regression for perimeter-based retraction filtering.
 
-    main -> write_slab -> export: private profile, activation and G-code
-         -> compare retraction counts with the interior filter and exceptions
+    main -> probe_plugin_target: discover the host's plugin directory name
+         -> export: private profile, activation and G-code
+              -> write_slab: generate the input STL
+              -> run host process
+              -> read_deposition: count negative-E retractions and positive-E XY moves
+         -> compare initial results, then run and check each exception variant in turn
 
-The gate preserves every host failure and checks deposited XY geometry separately
-from E-only retraction events. It uses a small generated STL, not a prebuilt plan.
+The gate preserves every host failure and checks deposited XY moves separately from
+negative-E retractions. It uses a small generated STL, not a prebuilt plan.
 """
 import argparse
 import json
@@ -13,6 +17,8 @@ from pathlib import Path
 import re
 import subprocess
 import time
+
+from plugin_export_target import probe_plugin_target
 
 BASE = {
     "layer_height": "0.2", "first_layer_height": "0.2", "seam_visibility": "0",
@@ -81,8 +87,9 @@ def main():
     def export(name, changes):
         """Use the real production registry without isolating other NematX providers."""
         case = root / name
-        (case / "data/plugins").mkdir(parents=True)
-        (case / "data/plugins/activated.ini").write_bytes(args.defaults.read_bytes())
+        plugins = case / "data/plugins" / target
+        plugins.mkdir(parents=True)
+        (plugins / "activated.ini").write_bytes(args.defaults.read_bytes())
         profile = case / "profile.ini"
         profile.write_text("".join(f"{k} = {v}\n" for k, v in (BASE | changes).items()), encoding="utf-8")
         write_slab(case / "slab.stl")
@@ -101,6 +108,7 @@ def main():
         return retracts, deposits
 
     try:
+        target = probe_plugin_target(args.host, root, environment)
         unrestricted = export("unrestricted", {"only_retract_when_crossing_perimeters": "0"})
         filtered = export("filtered", {})
         assert filtered[0] < unrestricted[0], "Interior filtering did not suppress retractions"

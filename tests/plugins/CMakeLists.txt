@@ -65,6 +65,8 @@ add_executable(${_TEST_NAME}_tests
     test_plugin_config.cpp
     test_plugin_e2e_matrix.cpp
     test_plugin_loader_diagnostics.cpp
+    test_plugin_package_binary.cpp
+    test_plugin_package_name.cpp
     test_plugin_property.cpp
     test_print_records.cpp
     test_printing_entity_property_traversal.cpp
@@ -309,6 +311,20 @@ target_compile_definitions(plugin_loader_long_api_table_fixture PRIVATE
 target_include_directories(plugin_loader_long_api_table_fixture PRIVATE ../..)
 set_target_properties(plugin_loader_long_api_table_fixture PROPERTIES FOLDER "tests/plugins")
 
+if (WIN32)
+    add_library(plugin_private_dependency SHARED plugin_private_dependency.cpp)
+    set_target_properties(plugin_private_dependency PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+        "${CMAKE_CURRENT_BINARY_DIR}/private_dependency")
+    add_library(plugin_private_consumer SHARED plugin_loader_fixture.cpp)
+    target_compile_definitions(plugin_private_consumer PRIVATE SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_PRIVATE_DEPENDENCY)
+    target_include_directories(plugin_private_consumer PRIVATE ../..)
+    target_link_libraries(plugin_private_consumer PRIVATE plugin_private_dependency)
+    add_dependencies(${_TEST_NAME}_tests plugin_private_consumer)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+        SLIC3R_PRIVATE_CONSUMER=R"\($<TARGET_FILE:plugin_private_consumer>\)"
+        SLIC3R_PRIVATE_DEPENDENCY=R"\($<TARGET_FILE:plugin_private_dependency>\)")
+endif()
+
 add_library(plugin_loader_throw_register_fixture SHARED plugin_loader_fixture.cpp)
 target_compile_definitions(plugin_loader_throw_register_fixture PRIVATE
     SLIC3R_PLUGIN_EXPORTS
@@ -426,7 +442,7 @@ endif()
 
 # Only this test target needs the real package and application.
 if (TARGET polyholes_plugin)
-    add_dependencies(plugins_external_tests polyholes_plugin)
+    add_dependencies(plugins_external_tests polyholes_plugin_package)
     get_target_property(_polyholes_package_version
         polyholes_plugin SLIC3R_PLUGIN_PACKAGE_VERSION)
     get_target_property(_polyholes_slicer_version
@@ -440,14 +456,15 @@ if (TARGET polyholes_plugin)
 endif()
 
 if (TARGET snapmaker_plugin)
-    add_dependencies(plugins_external_tests snapmaker_plugin)
+    add_dependencies(plugins_external_tests snapmaker_plugin_package)
+    get_target_property(_snapmaker_archive snapmaker_plugin SLIC3R_PLUGIN_ARCHIVE)
     get_target_property(_snapmaker_package_version snapmaker_plugin SLIC3R_PLUGIN_PACKAGE_VERSION)
     get_target_property(_snapmaker_slicer_version snapmaker_plugin SLIC3R_PLUGIN_SLICER_VERSION)
     target_compile_definitions(plugins_external_tests PRIVATE
         SLIC3R_TEST_SNAPMAKER_PLUGIN_DLL=R"\($<TARGET_FILE:snapmaker_plugin>\)"
         SLIC3R_TEST_SNAPMAKER_PACKAGE_VERSION=R"\(${_snapmaker_package_version}\)"
         SLIC3R_TEST_SNAPMAKER_SLICER_VERSION=R"\(${_snapmaker_slicer_version}\)"
-        SLIC3R_TEST_SNAPMAKER_ARCHIVE=R"\(${SLIC3R_BUILD_RESOURCES_DIR}/plugins/snapmaker_${_snapmaker_package_version}_${_snapmaker_slicer_version}.zip\)")
+        SLIC3R_TEST_SNAPMAKER_ARCHIVE=R"\(${_snapmaker_archive}\)")
     add_test(NAME plugins_external_snapmaker_repository
         COMMAND plugins_external_tests "[plugins][external][repository][snapmaker]" ${CATCH_EXTRA_ARGS})
     set_tests_properties(plugins_external_snapmaker_repository PROPERTIES
@@ -525,6 +542,10 @@ if (TARGET python_plugin_loader)
         python_simple_perimeter_generator_package
     )
     target_compile_definitions(${_TEST_NAME}_tests PRIVATE SLIC3R_TEST_PYTHON_PLUGINS)
+    get_target_property(_bridge_archive python_plugin_loader SLIC3R_PLUGIN_ARCHIVE)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+        SLIC3R_TEST_BRIDGE_ARCHIVE=R"\(${_bridge_archive}\)"
+        SLIC3R_TEST_BRIDGE_API=R"\(${CMAKE_SOURCE_DIR}/src/libslic3r/Api/plugin/python/slic3r_api.py\)")
 
     # The production loader discovers pure Python packages as siblings of its
     # own package. Recreate that installed layout around the test executable so
@@ -557,7 +578,7 @@ if (TARGET python_plugin_loader)
     endforeach()
 
     # The neutral Python packages follow the public plugin table version.
-    set(_plugin_types_header "${CMAKE_CURRENT_SOURCE_DIR}/../../src/libslic3r/Api/plugin/c/slic3r_plugin_types.h")
+    set(_plugin_types_header "${CMAKE_SOURCE_DIR}/src/libslic3r/Api/plugin/c/slic3r_plugin_types.h")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_plugin_types_header}")
     file(STRINGS "${_plugin_types_header}" _plugin_types_major REGEX "^#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR ")
     file(STRINGS "${_plugin_types_header}" _plugin_types_minor REGEX "^#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR ")
@@ -664,7 +685,7 @@ steps/slic3r_step_wipe_tower_wipe.h = 3.0
         COMMENT "Copy Python plugin runtime to plugin tests"
         VERBATIM
     )
-    add_dependencies(${_TEST_NAME}_python_runtime python_plugin_loader ${_python_plugin_package_targets})
+    add_dependencies(${_TEST_NAME}_python_runtime python_plugin_loader_package ${_python_plugin_package_targets})
     add_dependencies(${_TEST_NAME}_tests ${_TEST_NAME}_python_runtime)
 
     # The test executable exports the host ABI itself. Remove the application
@@ -697,12 +718,22 @@ add_test(NAME plugins_inactive_builder_settings
 set_tests_properties(plugins_inactive_builder_settings PROPERTIES
     ENVIRONMENT "SLIC3R_TEST_WITHOUT_BY_OBJECT=1")
 
-# Hidden probes intentionally stop their process, so a separate driver checks
-# the guard's status and diagnostic without aborting the ordinary plugin suite.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(WIN32 AND TARGET python_plugin_loader)
+    set(_assembler_bridge "${_bridge_archive}")
+endif()
+add_test(NAME plugins_image
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_image.py")
+set_tests_properties(plugins_image PROPERTIES TIMEOUT 60 LABELS "plugins")
+add_test(NAME plugins_assembler
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_assembler.py"
+        "$<TARGET_FILE:${_TEST_NAME}_tests>" ${_assembler_bridge})
+set_tests_properties(plugins_assembler PROPERTIES TIMEOUT 60 LABELS "plugins")
 add_test(NAME plugins_contract_generator
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_contract_generator.py")
 set_tests_properties(plugins_contract_generator PROPERTIES TIMEOUT 60 LABELS "plugins;contracts")
+# Hidden probes intentionally stop their process, so a separate driver checks
+# the guard's status and diagnostic without aborting the ordinary plugin suite.
 add_test(NAME plugins_seam_visibility_guard
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_seam_visibility_guard.py"
         "$<TARGET_FILE:${_TEST_NAME}_tests>")

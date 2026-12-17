@@ -27,6 +27,7 @@
 #include <boost/property_tree/ini_parser.hpp>
 
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginRepository.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 
@@ -287,8 +288,8 @@ HoleContour slice_case(const fs::path &directory, const fs::path &mesh, const ch
     const fs::path saved = directory / "saved.ini";
     const fs::path gcode = directory / "output.gcode";
     const fs::path log_path = directory / "host.log";
-    fs::create_directories(data / "plugins");
-    write_activation(data / "plugins/activated.ini");
+    fs::create_directories(Slic3r::live_plugin_root(data));
+    write_activation(Slic3r::plugin_activation_config_path(data));
     const std::string selection = std::string("exclusive_group_300_polyholes_plugin = ") + plugin;
     {
         boost::nowide::ofstream out(profile.string());
@@ -336,7 +337,7 @@ HoleContour slice_case(const fs::path &directory, const fs::path &mesh, const ch
         CHECK(log.find("Activated plugin 'polyholes'.") != std::string::npos);
         CHECK(log.find("Activated plugin 'python.polyholes'.") != std::string::npos);
         // The plugin must load from the package installed under this child's working directory.
-        CHECK(log.find("Loaded plugin DLL 'data\\plugins\\polyholes\\") != std::string::npos);
+        CHECK(log.find("Loaded plugin DLL '" + (Slic3r::live_plugin_root("data") / "polyholes").string() + "\\") != std::string::npos);
     }
     // Both the saved settings and the exported G-code must record the selection.
     CHECK(read_text(saved).find("\n" + selection + "\n") != std::string::npos);

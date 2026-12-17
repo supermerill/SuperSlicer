@@ -4,10 +4,12 @@
 ///|/
 
 // This updater is the plugin counterpart to PresetUpdater. It reuses the
-// repository description, tag and archive protocol from libslic3r. Its
+// repository descriptions and changelog downloads but selects ZIPs attached to releases. Its
 // callbacks expose transport-neutral results so GUI code can localize them.
 // Read PluginSync snapshots from PluginUpdater::plugins() or PluginUpdater::plugin()
 // to detect incompatible installations and find compatible replacement versions.
+// PluginReleaseService.hpp builds rows for published releases. Each row records
+// asset selection for one package and slicer version pair.
 
 #ifndef slic3r_Updater_PluginUpdater_hpp_
 #define slic3r_Updater_PluginUpdater_hpp_
@@ -28,6 +30,15 @@ namespace Slic3r {
 
 enum class PluginChangelogSource { None, Package, Repository };
 
+// NotRelease marks local-only rows, which do not come from a release; a release
+// row merged with a local package keeps its release status.
+// Available means a unique preferred ZIP for the target has an HTTPS link
+// accepted by cURL. Missing means no ZIP name matched, Ambiguous means the
+// preferred name occurred more than once, and InvalidUrl means the chosen ZIP
+// has an unusable link. Conflict means releases with the same tag disagree on
+// their name and URL pairs, ignoring order while counting repetitions.
+enum class PluginReleaseStatus { NotRelease, Available, Missing, Ambiguous, InvalidUrl, Conflict };
+
 struct PluginAvailable : public RepositoryPackageVersion {
     // NotChecked until a local version.ini has actually been read.
     PluginPackageMetadata metadata;
@@ -38,6 +49,10 @@ struct PluginAvailable : public RepositoryPackageVersion {
     PluginChangelogSource notes_source = PluginChangelogSource::None;
     // Optional-file errors are displayed independently of ABI/install errors.
     std::string notes_error;
+    // Repository-side asset selection result, independent of local compatibility.
+    PluginReleaseStatus release_status = PluginReleaseStatus::NotRelease;
+    // The unique matching filename, even if its link is invalid. Empty without a selection.
+    std::string asset_name;
     // Refresh local notes without replacing repository notes when no entry exists.
     void load_package_changelog();
 };
@@ -71,8 +86,14 @@ struct PluginSync {
     bool can_upgrade = false;
     std::vector<PluginAvailable> available_packages;
 
-    UpdaterError parse_tags(const std::string &json);
-    void sort_available();
+    // Refresh local notes and ABI, clear ABI on rows without a local path, sort Semver versions
+    // newest first (then tag), and recompute can_upgrade.
+    // Pass the address of a row in this vector whose manifest was just read (even if reading
+    // failed) to skip re-reading its metadata; its notes are still reloaded.
+    void sort_available(const PluginAvailable *already_read = nullptr);
+    // Recompute can_upgrade from the best compatible version and the selected one without reading
+    // disk; always false for system packages.
+    void update_upgrade_status();
 
     // Return the first verified ABI-compatible entry from the sorted list.
     // The pointer refers to this snapshot rather than to updater-owned data.
@@ -129,11 +150,16 @@ public:
     // activation-only diagnostics. Create a missing user activation file from
     // defaults without rewriting an existing file or contacting the network.
     void reload_all_plugins();
+    // Refresh releases for each managed repository (force ignores fresh caches) and pass the
+    // available-update count to the callback, which may run inline or on the transport thread.
     void sync_async(std::function<void(int)> callback_result, bool force = false);
 
-    // Force-refresh repository tags and cache the newest ABI-compatible update
-    // for each installed package. With network disabled this only inspects the
-    // already validated cache and completes synchronously.
+    // With network enabled, request a forced refresh. Packages whose sync failed record their
+    // error and skip downloads. For other eligible packages, download newer releases newest
+    // first; try an older one only after a missing platform or an incompatible ABI. A transfer
+    // error, invalid archive or local error stops that package. Incompatible files may stay
+    // cached. Without network, count offers already in the model and complete inline without
+    // reading disk.
     void prepare_updates(bool allow_network,
                          std::function<void(PluginUpdatePreparationResult)> callback_result);
 
@@ -147,27 +173,36 @@ public:
     void load_changelogs(const std::string &plugin_id,
                              std::function<void(bool)> callback_result,
                              bool force = false);
+    // Download and save a repository description unless its id is in the shipped [bundled_exact].
+    // Does not rebuild the model; the callback runs on the transport thread or inline on refusal.
     void download_new_repo(const std::string &rest_url, std::function<void(UpdaterError)> callback_result);
 
-    // Import an unpacked package directory on the serialized worker and reload
-    // the detached model after publication. Generic description.ini and
-    // version.ini files are generated when metadata can be derived from the
-    // payload or defaults. The callback runs on an updater/HTTP worker; GUI
-    // callers must marshal it to their owner thread.
+    // Import an unpacked package directory on the serialized worker and rebuild
+    // the shared model after publication without scheduling installation. Generic
+    // description.ini and version.ini files are generated when metadata can be
+    // derived from the payload or defaults. Accepted imports complete on the
+    // worker. If busy or stopping, rejection is reported inline on the calling
+    // thread. GUI callers must dispatch completion to their owner thread.
     void cache_plugin_directory(const boost::filesystem::path &package_directory,
                                 std::function<void(UpdaterError)> callback_result);
-    // Cache a flat or single-root plugin ZIP with normalized metadata.
-    // Then try to refresh the version list.
-    // Completion runs on the worker for accepted work or immediately on the calling thread if busy
-    // or stopping; GUI callers must dispatch it to the GUI thread.
+    // Verify the ZIP root INIs match its filename, refuse shipped [bundled_exact] ids, cache only
+    // common files and this target's variant without scheduling installation, then rebuild the
+    // model. Completion runs on the worker for accepted work or inline on the calling thread if
+    // busy or stopping; GUI callers must dispatch it to the GUI thread.
     void cache_plugin_archive(const boost::filesystem::path &package_archive,
                               std::function<void(UpdaterError)> callback_result);
+    // Select a version for the next startup after an ABI check; system packages are refused.
+    // Reuse a valid local copy first (refusing ABI errors without downloading); otherwise download
+    // only a matching id and version pair from the current catalogue. The callback may run inline
+    // or off the GUI thread.
     void install_plugin(const std::string &plugin_id,
                         const PluginAvailable &version,
                         std::function<void(UpdaterError)> callback_result);
     // Record a package removal for the next startup without unloading the DLL
     // currently used by this process.
     void uninstall_plugin(const std::string &plugin_id, std::function<void(UpdaterError)> callback_result);
+    // Purge the package's cache. If the live version is identifiable and still in [installed],
+    // recache it and keep remote rows in memory; otherwise remove the row and clear any selection.
     void clear_cache_plugin(const std::string &plugin_id, std::function<void(UpdaterError)> callback_result);
 
     size_t count_available() const;
@@ -190,28 +225,51 @@ private:
     bool start_plugin_change(const char *context,
                              std::function<void(UpdaterError)> callback_result,
                              std::function<void(UpdaterError)> &complete);
+    // Import a local folder only if its inspected id is not reserved by the application.
     UpdaterError cache_plugin_directory_files(const boost::filesystem::path &package_directory);
     // Import a plugin ZIP into the version cache after extraction and validation.
     UpdaterError cache_plugin_archive_files(const boost::filesystem::path &package_archive);
     void schedule_cached_plugin_install_async(const std::string &plugin_id,
                                               const PluginAvailable &version,
                                               std::function<void(UpdaterError)> callback_result);
+    // For eligible installed packages, queue Available releases without a local copy that are
+    // newer than both the installed version and the best compatible local copy.
     void begin_update_preparation(
         std::function<void(PluginUpdatePreparationResult)> callback_result);
+    // Try the next older candidate only after MissingPluginTarget or IncompatiblePlugin; move to
+    // the next package after success or any other error. Success clears the package error;
+    // otherwise the last error stays. After the last package, release the repository-change
+    // reservation, count updates, and call the callback once outside the lock.
     void prepare_next_update_candidate(
         std::shared_ptr<UpdatePreparationState> state);
-    void cache_update_candidate(
+    // Download one asset into a reserved directory. On the worker, cache it, then schedule it
+    // when install is true or publish it as an update candidate otherwise. Try to remove the
+    // directory before calling callback_result; log any removal failure without replacing the
+    // result.
+    void download_plugin_package(
         const std::string &plugin_id,
         const PluginAvailable &version,
+        bool install,
         std::function<void(UpdaterError)> callback_result);
-    void publish_cached_update_candidate(
+    // Re-read the cached version.ini, update the matching row on a copy outside the lock,
+    // re-sort, and publish the version list, can_upgrade and has_cache under m_model_mutex.
+    // Publish even on a read error (returns Cache) or ABI mismatch (returns IncompatiblePlugin);
+    // return ArchiveUnavailable without publishing if the package is gone. If selected is
+    // non-null, copy the read manifest into it even when reading fails.
+    UpdaterError publish_cached_update_candidate(
         const std::string &plugin_id,
-        const PluginAvailable &version);
+        const PluginAvailable &version, PluginPackageMetadata *selected = nullptr);
+    // Refresh one repository (force ignores a fresh cache) and complete its part of the sync even
+    // after an error; absent, system and local packages complete without a request.
     void update_plugin(const std::string &plugin_id, bool force);
     PluginSync *find_plugin_unlocked(const std::string &id);
     const PluginSync *find_plugin_unlocked(const std::string &id) const;
+    // Publish the cached row's ABI result first, then write the startup selection and update the
+    // model selection only if scheduling succeeds and the row still exists.
     UpdaterError schedule_cached_plugin_install(const std::string &plugin_id, const PluginAvailable &version);
     UpdaterError uninstall_plugin_files(const std::string &plugin_id);
+    // Recache the live version after purge if it is identifiable and still in [installed];
+    // otherwise remove the row.
     UpdaterError clear_cache_plugin_files(const std::string &plugin_id);
     int update_count() override;
 

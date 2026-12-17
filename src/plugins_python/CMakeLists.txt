@@ -35,6 +35,16 @@ if (TARGET Python3::Python)
         "${SLIC3R_PYTHON_API_DIR}/*.py"
     )
     list(FILTER SLIC3R_PYTHON_RUNTIME_SOURCES EXCLUDE REGEX "/generate_[^/]+\\.py$")
+    # Visual Studio and Xcode ignore LINK_DEPENDS. Change the bridge's compile
+    # command when the API's tracked Python source files change.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SLIC3R_PYTHON_RUNTIME_SOURCES})
+    set(_runtime_inputs "")
+    foreach(_source IN LISTS SLIC3R_PYTHON_RUNTIME_SOURCES)
+        file(SHA256 "${_source}" _sha)
+        string(APPEND _runtime_inputs "${_source}:${_sha}\n")
+    endforeach()
+    string(SHA256 _runtime_hash "${_runtime_inputs}")
+    target_compile_definitions(python_plugin_loader PRIVATE SLIC3R_RUNTIME_HASH=${_runtime_hash})
     set_property(TARGET python_plugin_loader APPEND PROPERTY LINK_DEPENDS
         ${SLIC3R_PYTHON_RUNTIME_SOURCES}
     )
@@ -57,8 +67,9 @@ if (TARGET Python3::Python)
     )
     add_dependencies(python_plugin_loader slic3r_python_api_generated)
 
-    add_custom_command(TARGET python_plugin_loader POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E remove_directory "$<TARGET_FILE_DIR:python_plugin_loader>/python/plugins"
+    add_custom_target(python_plugin_runtime
+        DEPENDS python_plugin_loader slic3r_python_api_generated
+        COMMAND "${CMAKE_COMMAND}" -E remove_directory "$<TARGET_FILE_DIR:python_plugin_loader>/python"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/slic3r_api.py"
@@ -207,6 +218,7 @@ if (TARGET Python3::Python)
         DESCRIPTION "Runtime support for plugins implemented in Python."
         FILES python
     )
+    add_dependencies(python_plugin_loader_package python_plugin_runtime)
 
     # Each script is its own package. Its package id matches the plugin id
     # registered at runtime, which keeps installation and activation names easy

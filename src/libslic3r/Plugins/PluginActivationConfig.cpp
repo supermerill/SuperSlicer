@@ -7,9 +7,10 @@
 Plugin activation configuration
 ===============================
 
-This file reads and publishes `plugins/activated.ini`, the user configuration
-that records installed plugin packages, activation states, and package
-associations. Its purpose is to keep malformed or interrupted configuration
+This file reads and publishes `plugins/<target>/activated.ini`. `<target>` names the
+operating system and CPU of the executable. The configuration records activation states,
+package associations, and the desired package versions in `[installed]`. Install and
+remove requests only update this file; the loader reconciles the disk at the next startup. Its purpose is to keep malformed or interrupted configuration
 writes from silently changing which plugins are loaded at startup.
 
 The normal execution flow is:
@@ -38,6 +39,7 @@ ambiguous rather than silently selecting one value.
 */
 
 #include "PluginActivationConfig.hpp"
+#include "PluginLocalPaths.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -291,7 +293,7 @@ bool migrate_plugin_activation_id(PluginActivationConfig &config,
 
 boost::filesystem::path plugin_activation_config_path(const boost::filesystem::path &data_directory)
 {
-    return data_directory / PLUGIN_DIRECTORY / ACTIVATED_PLUGINS_FILENAME;
+    return live_plugin_root(data_directory) / ACTIVATED_PLUGINS_FILENAME;
 }
 
 PluginActivationConfigReadResult read_plugin_activation_config_tolerant(
