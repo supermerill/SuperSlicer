@@ -109,7 +109,10 @@ ThreadData& thread_data();
 void set_random_seed(uint32_t seed);
 
 // Thread-safe function that returns a random number between 0 and max (inclusive, like rand() with RAND_MAX).
+// The same seed gives the same values with every standard library; RAND_MAX itself differs between them.
 int safe_rand(int max = RAND_MAX);
+// Thread-safe random number in [0, 1], identical on every platform for the same seed.
+double safe_rand_unit();
 
 // For unknown reasons and in sporadic cases when GCode export is processing, some participating thread
 // in tbb::parallel_pipeline has not set locales to "C", probably because this thread is newly spawned.

@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <locale>
 #include <mutex>
 #include <random>
@@ -278,8 +279,12 @@ void set_random_seed(uint32_t seed)
 // Thread-safe function that returns a random number between 0 and max (inclusive, like rand()).
 int safe_rand(int max) {
     std::mt19937 &generator = thread_data().random_generator();
-    std::uniform_int_distribution<int> distribution(0, max);
-    return distribution(generator);
+    // std::uniform_int_distribution is implementation-defined; scale one 32-bit draw instead.
+    return int((uint64_t(generator()) * (uint64_t(max) + 1)) >> 32);
+}
+
+double safe_rand_unit() {
+    return safe_rand(INT32_MAX) / double(INT32_MAX);
 }
 
 // Spawn (n - 1) worker threads on Intel TBB thread pool and name them by an index and a system thread ID.

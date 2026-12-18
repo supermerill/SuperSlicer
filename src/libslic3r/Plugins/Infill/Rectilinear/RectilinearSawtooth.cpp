@@ -146,7 +146,7 @@ void append_sawtooth_polyline(StoredExtrusionEntity &root,
     const rect_work::Points &points = polyline.points;
     const bool compare_y = std::abs(std::abs(int(fill_angle * 180 / PI) % 180) - 90) > 45;
     coord_t next_zhop = settings.tooth_spacing_min + coord_t(std::abs(
-        (slic3r_safe_rand(RAND_MAX) / float(RAND_MAX)) *
+        (slic3r_safe_rand(INT32_MAX) / float(INT32_MAX)) *
         (settings.tooth_spacing_max - settings.tooth_spacing_min)));
     size_t idx = 1;
     current_points.push_back({ points[0].x(), points[0].y() });
@@ -225,7 +225,7 @@ void append_sawtooth_polyline(StoredExtrusionEntity &root,
             line_length = coord_t(last.distance_to(points[idx]));
             // Continue the original line at normal flow after the tooth.
             next_zhop = settings.tooth_spacing_min + coord_t(std::abs(
-                (slic3r_safe_rand(RAND_MAX) / float(RAND_MAX)) *
+                (slic3r_safe_rand(INT32_MAX) / float(INT32_MAX)) *
                 (settings.tooth_spacing_max - settings.tooth_spacing_min)));
         }
     }

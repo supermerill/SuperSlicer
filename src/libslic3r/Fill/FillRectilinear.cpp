@@ -3421,7 +3421,7 @@ FillRectilinearSawtooth::fill_surface_extrusion(const Surface *surface, const Fi
                 {params.flow.mm3_per_mm() * params.flow_mult,
                  params.flow.width() * params.flow_mult, params.flow.height()}});
             const Points &pts = poly.points;
-            coord_t next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand() / (float)RAND_MAX) * (tooth_spacing_max - tooth_spacing_min));
+            coord_t next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand(INT32_MAX) / float(INT32_MAX)) * (tooth_spacing_max - tooth_spacing_min));
             size_t idx = 1;
 
             append_sawtooth_point(*current_extrusion, pts[0], 0);
@@ -3495,7 +3495,7 @@ FillRectilinearSawtooth::fill_surface_extrusion(const Surface *surface, const Fi
                     line_length = (coord_t)last.distance_to(pts[idx]);
 
                     //re-init
-                    next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand() / (float)RAND_MAX) * (tooth_spacing_max - tooth_spacing_min));
+                    next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand(INT32_MAX) / float(INT32_MAX)) * (tooth_spacing_max - tooth_spacing_min));
                 }
             }
             while (idx < poly.size()) {
