@@ -13,6 +13,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/ExtrusionEntityVisitors.hpp"
 #include "libslic3r/Support/SupportCommon.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Check native support modulation directly, without support generation or an
    exporter. Equal-flow fixtures use native, generic and inherited attributes.
@@ -133,8 +134,7 @@ void write_support_tree(const ExtrusionEntity &entity, std::ostringstream &out)
 std::string support_snapshot(const ExtrusionEntity &entity)
 {
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     write_support_tree(entity, out);
     return out.str();
 }

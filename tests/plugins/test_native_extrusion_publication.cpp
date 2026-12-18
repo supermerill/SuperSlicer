@@ -16,6 +16,7 @@
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "test_native_extrusion_publication_goldens.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Characterize native and base-qualified role projections on hand-built trees.
    Scratch roots retain fixed property and geometry payloads, while snapshot()
@@ -101,8 +102,7 @@ TEST_CASE("Publication primitives retain scopes except for whole-node swaps",
         const ExtrusionEntitiesPtr destination_children = child_addresses(*destination);
         const ExtrusionEntitiesPtr source_children = child_addresses(*source);
         Trace trace;
-        trace.out.imbue(std::locale::classic());
-        trace.out << std::hexfloat;
+        Slic3r::Test::use_portable_hexfloat(trace.out);
         snapshot("destination-before", *destination, trace);
         snapshot("source-before", *source, trace);
         ExtrusionEntity &borrowed_source = *source;
@@ -179,8 +179,7 @@ TEST_CASE("Publication primitives retain scopes except for whole-node swaps",
         const uint64_t identity = source->get_id();
         const std::string text = scope_text(*source);
         Trace trace;
-        trace.out.imbue(std::locale::classic());
-        trace.out << std::hexfloat;
+        Slic3r::Test::use_portable_hexfloat(trace.out);
         snapshot("source-before", *source, trace);
         std::unique_ptr<ExtrusionEntityCollection> destination = move ?
             std::make_unique<ExtrusionEntityCollection>(std::move(*source)) :
@@ -316,8 +315,7 @@ TEST_CASE("Native publication role queries retain separate Collection and base p
             root.append_child(std::move(generic));
         }
         Trace trace;
-        trace.out.imbue(std::locale::classic());
-        trace.out << std::hexfloat;
+        Slic3r::Test::use_portable_hexfloat(trace.out);
         snapshot("role-projections", root, trace);
         record(names[index], trace, 1);
     }

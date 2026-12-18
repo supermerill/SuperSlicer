@@ -11,6 +11,7 @@
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/PerimeterGenerator.hpp"
 #include "test_native_thin_wall_flow_goldens.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Exercise the native perimeter merger's thin-wall flow operations directly.
    Owned Path, Loop and fixed-group inputs distinguish cumulative source changes
@@ -107,8 +108,7 @@ std::string thin_source_snapshot(const ExtrusionEntity &source)
 std::string thin_flow_snapshot(const ExtrusionEntity *source, const ExtrusionPaths &paths, const ExtrusionPaths &second)
 {
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     std::map<uint64_t, size_t> ids;
     if (source != nullptr)
         write_thin_flow_tree(*source, out, ids);

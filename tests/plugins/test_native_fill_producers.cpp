@@ -21,6 +21,7 @@
 #include "libslic3r/Fill/FillSmooth.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/Thread.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Check generic path and ring builders directly, before source publication.
    Hand-built inputs cover valid and invalid paths, exact endpoint closure,
@@ -110,8 +111,7 @@ void write_fill_tree(const ExtrusionEntity &entity, std::ostringstream &out, std
 std::string fill_snapshot(const ExtrusionEntity &entity)
 {
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     std::map<uint64_t, size_t> ids;
     write_fill_tree(entity, out, ids);
     out << entity.total_volume();

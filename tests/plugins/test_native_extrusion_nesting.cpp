@@ -17,6 +17,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Fill/FillBase.hpp"
 #include "libslic3r/Surface.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Check native brim construction before auxiliary-layer or SDK publication.
    Hand-built nesting trees make parent-before-descendant order explicit; the
@@ -111,8 +112,7 @@ void write_tree(const ExtrusionEntity &entity, std::ostringstream &out, std::map
 std::string tree_digest(const ExtrusionEntity &entity)
 {
     std::ostringstream text;
-    text.imbue(std::locale::classic());
-    text << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(text);
     std::map<uint64_t, size_t> ids;
     write_tree(entity, text, ids);
     text << entity.total_volume();

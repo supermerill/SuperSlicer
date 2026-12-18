@@ -67,6 +67,7 @@ Flattening tests distinguish whole-wrapper appends from child prefixes. Donation
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Plugins/Ordering/ExtrusionTreeOrderingGeometry.hpp"
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
+#include "portable_hexfloat.hpp"
 
 namespace {
 
@@ -2531,8 +2532,7 @@ std::string overhang_fragment_state(const Slic3r::ExtrusionEntityCollection &res
         return next;
     };
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     REQUIRE(Access::property_count(result) == 0);
     out << "Collection," << identity(result.get_id()) << ',' << result.can_sort() << ',' << result.can_reverse()
         << ',' << result.can_rotate() << ',' << result.child_count() << ';';

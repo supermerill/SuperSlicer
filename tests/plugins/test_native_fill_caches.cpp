@@ -23,6 +23,7 @@
 #include "libslic3r/Thread.hpp"
 #include "perimeter_test_helpers.hpp"
 #include "test_native_fill_cache_goldens.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Check native fill-cache publication and direct Layer fill consumers without
    running an exporter or the historical perimeter/support pipeline. Explicit
@@ -161,8 +162,8 @@ TEST_CASE("Native fill publication preserves priority copies and owner transfers
                       bool(has_sparse && has_solid && !distinct));
                 std::map<uint64_t, size_t> ids;
                 std::ostringstream state;
-                state.imbue(std::locale::classic());
-                state << std::hexfloat << "before[";
+                Slic3r::Test::use_portable_hexfloat(state);
+                state << "before[";
                 for (const std::vector<std::pair<const Surface *, std::unique_ptr<ExtrusionEntity>>> &priority : caches) {
                     state << '[';
                     for (const std::pair<const Surface *, std::unique_ptr<ExtrusionEntity>> &entry : priority)
@@ -430,8 +431,7 @@ void write_cache_tree(const ExtrusionEntity &entity, std::ostream &out, std::map
 std::string cache_local(const ExtrusionEntity &entity)
 {
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     write_cache_local(entity, out);
     return out.str();
 }
@@ -479,8 +479,7 @@ void record_cache(const std::string &name, const std::string &state)
 std::string layer_cache_snapshot(const Layer &layer, ExtrusionRole role)
 {
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     std::map<uint64_t, size_t> ids;
     for (const LayerSliceIsland &island : layer.islands())
         for (const LayerRegionIsland &region : island.regions_islands()) {

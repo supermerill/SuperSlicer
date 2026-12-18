@@ -23,6 +23,7 @@
 #include "libslic3r/ShortestPath.hpp"
 #include "perimeter_test_helpers.hpp"
 #include "test_native_medial_goldens.hpp"
+#include "portable_hexfloat.hpp"
 
 /* Characterize generic MedialAxis output before source publication. Small owned
    fixtures cover constant and variable widths, exact and epsilon-close contours,
@@ -150,8 +151,7 @@ void write_medial_tree(const ExtrusionEntity &entity, std::ostringstream &out, s
 std::string medial_snapshot(const ExtrusionEntity &entity)
 {
     std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::hexfloat;
+    Slic3r::Test::use_portable_hexfloat(out);
     std::map<uint64_t, size_t> ids;
     write_medial_tree(entity, out, ids);
     out << entity.total_volume();
