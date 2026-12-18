@@ -996,7 +996,10 @@ void ClipperBase::Clear()
 void ClipperBase::Reset()
 {
   if (m_MinimaList.empty()) return; //ie nothing to process
-  std::sort(m_MinimaList.begin(), m_MinimaList.end(), [](const LocalMinimum& lm1, const LocalMinimum& lm2){ return lm1.Y < lm2.Y; });
+  // Use stable_sort to keep equal-Y minima in insertion order across standard libraries.
+  // std::sort leaves equal minima in a library-dependent order, changing output polygon order.
+  // Its performance impact against std::sort has not been measured and should be checked.
+  std::stable_sort(m_MinimaList.begin(), m_MinimaList.end(), [](const LocalMinimum& lm1, const LocalMinimum& lm2){ return lm1.Y < lm2.Y; });
 
   //reset all edges ...
   for (LocalMinimum &lm : m_MinimaList) {
@@ -2526,7 +2529,11 @@ bool Clipper::FixupIntersectionOrder()
   //Now it's crucial that intersections are made only between adjacent edges,
   //so to ensure this the order of intersections may need adjusting ...
   CopyAELToSEL();
-  std::sort(m_IntersectList.begin(), m_IntersectList.end(), [](const IntersectNode &node1, const IntersectNode &node2) { return node2.Pt.y() < node1.Pt.y(); });
+  // Use stable_sort so equal-Y intersections keep insertion order across standard libraries.
+  // With std::sort, library-dependent tie ordering changes which adjacent-edge swaps run next.
+  // This runs once per intersecting scanbeam.
+  // Its performance impact against std::sort has not been measured and should be checked.
+  std::stable_sort(m_IntersectList.begin(), m_IntersectList.end(), [](const IntersectNode &node1, const IntersectNode &node2) { return node2.Pt.y() < node1.Pt.y(); });
 
   size_t cnt = m_IntersectList.size();
   for (size_t i = 0; i < cnt; ++i) 
