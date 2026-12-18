@@ -11,7 +11,6 @@ Tree supports by Thomas Rahm, losely based on Tree Supports by CuraEngine.
 #include <cmath>
 #include <iterator>
 #include <limits>
-#include <mutex>
 #include <numeric>
 #include <optional>
 #include <unordered_set>
@@ -491,13 +490,25 @@ static void trim_contacts_to_placed_tips(const std::vector<SupportElements> &mov
         [](const Common::GeneratorLayer *contact) { return contact->polygons.empty(); }), support.top.end());
 }
 
-// Shared inputs and insertion state of the parallel tip-source jobs. The inputs and run storage are borrowed for the jobs;
-// the mutex protects the per-layer point sets and element insertions, so a covered tip is not inserted twice.
+// Shared inputs and insertion state for the parallel tip-source jobs. Inputs and run storage are borrowed for the jobs.
+// Each job appends only to its own source's pending list. insert_pending_tips() inserts them after the jobs join.
 struct TipPlacement {
-    // Inserts the line points as tips on a valid object layer, tagging each with its source index.
+    // A tip prepared by a source job, inserted later by insert_pending_tips().
+    struct PendingTip {
+        LayerIndex             layer;
+        c_point                position;
+        bool                   to_buildplate;
+        bool                   gracious;
+        bool                   safe_radius;
+        StoredPolygonCollection circle;
+    };
+
+    // Queues the line points as tips for the given source on a valid object layer.
     void add_points_along_lines(const LineInformations &lines, LayerIndex insert_layer, size_t source) const;
-    // Inserts a tip circle in the run storage unless its layer already contains that tip or its status is invalid for bed-only support.
+    // Queues a tip and its run-storage circle for its source unless its status is invalid for bed-only support.
     void add_point(const std::pair<c_point, LineStatus> &point, LayerIndex insert_layer, size_t source) const;
+    // Inserts the queued tips by source index, then in queue order, skipping a tip that its layer already contains.
+    void insert_pending_tips() const;
 
     const TreeVolumes &volumes;
     const TreeSettings &config;
@@ -515,15 +526,18 @@ struct TipPlacement {
     slic3r_api::PluginCall context;
     std::vector<SupportElements> &move_bounds;
     storage_handle *storage;
-    mutable std::mutex mutex;
+    // One list per source, filled only by the job of that source.
+    mutable std::vector<std::vector<PendingTip>> pending;
+    // Per-layer quantized positions of inserted tips. Used only serially by insert_pending_tips().
     mutable std::vector<std::unordered_set<c_point, PointHash, PointEqual>> already_inserted;
     // The influence area of a new tip is this circle, centred on the tip.
     std::vector<c_point> base_circle;
 };
 
-// Places the tips under every tip source. The contact area is grown into the free space of the tip layer as far as the
-// tip radius needs, then each of its parts is sampled along lines spaced by the branch distance.
-// Borrows the routing inputs for joined parallel jobs and appends owned run-storage areas to move_bounds; sources must address its layers, and cancellation or pattern/allocation failures propagate.
+// Places the tips under every tip source. The contact area is grown into the free space of the tip layer as far as the tip radius needs.
+// Each part is then sampled along lines spaced by the branch distance.
+// Parallel jobs borrow the routing inputs and queue tips per source. After they join, owned run-storage areas are appended to move_bounds.
+// Sources must address valid move_bounds layers. Cancellation and pattern or allocation failures propagate.
 static void generate_initial_areas(const TreeVolumes &volumes, const TreeSettings &config, const Common::SupportParams &params,
                                    const Common::PatternService &patterns, const std::vector<TipSource> &sources,
                                    std::vector<SupportElements> &move_bounds, storage_handle *run_storage, slic3r_api::PluginCall context)
@@ -545,13 +559,15 @@ static void generate_initial_areas(const TreeVolumes &volumes, const TreeSetting
                                               spacing, density, params.base_angle, 0., uint32_t(source.layer)));
     }
     const TipPlacement placement{ volumes, config, patterns, sources, connect_length,
-        circle_length_to_half_linewidth_change, extra_outset, std::move(recipes), context, move_bounds, run_storage, {},
+        circle_length_to_half_linewidth_change, extra_outset, std::move(recipes), context, move_bounds, run_storage,
+        std::vector<std::vector<TipPlacement::PendingTip>>(sources.size()),
         std::vector<std::unordered_set<c_point, PointHash, PointEqual>>(move_bounds.size()),
         make_circle(scale_d(0.01), SUPPORT_TREE_CIRCLE_RESOLUTION) };
     // Each source job samples a pattern and performs Clipper operations using its own scratch storage.
     context.parallel_for(0, uint32_t(sources.size()), [&](slic3r_api::PluginCall, uint32_t index, storage_handle *scratch) {
         place_source_tips(index, scratch, &placement);
     });
+    placement.insert_pending_tips();
 }
 
 // Samples one valid source index using job-owned scratch collections, then appends tip circles through the borrowed placement; cancellation and pattern/allocation failures propagate.
@@ -640,7 +656,8 @@ void TipPlacement::add_points_along_lines(const LineInformations &lines, LayerIn
     }
 }
 
-// Builds an owned run-storage circle, then locks the shared layer to deduplicate and append the tip; insert_layer must exist, invalid bed-only tips are logged and skipped, and allocation failures propagate.
+// Builds an owned run-storage circle and queues a pending tip in pending[source] without locking.
+// insert_layer must exist. Invalid bed-only tips are logged and skipped. Allocation failures propagate.
 void TipPlacement::add_point(const std::pair<c_point, LineStatus> &point, LayerIndex insert_layer, size_t source) const
 {
     const bool to_bp = point.second == LineStatus::TO_BP || point.second == LineStatus::TO_BP_SAFE;
@@ -651,8 +668,7 @@ void TipPlacement::add_point(const std::pair<c_point, LineStatus> &point, LayerI
         return;
     }
     const c_point position = point.first;
-    // The influence area of the tip: the base circle moved onto the tip, in the run storage. It is built before the lock is taken,
-    // so that no storage call is made inside it; a tip that is refused frees it again.
+    // The influence area of the tip: the base circle moved onto the tip in run storage. Run-storage calls are safe from parallel jobs.
     std::vector<c_point> circle_points = base_circle;
     for (c_point &circle_point : circle_points)
         circle_point = circle_point + point.first;
@@ -660,25 +676,34 @@ void TipPlacement::add_point(const std::pair<c_point, LineStatus> &point, LayerI
     circle_ring.insert_array(0, circle_points.data(), uint32_t(circle_points.size()));
     StoredPolygonCollection circle(storage);
     circle.push_back(circle_ring);
-    // Points closer than a tenth of the tip radius are the same tip for the purpose of the insertion.
-    const c_point hash_pos = point.first / ((config.min_radius + 1) / 10);
-    std::lock_guard<std::mutex> critical_section(mutex);
-    if (already_inserted[insert_layer].count(hash_pos))
-        return;
-    already_inserted[insert_layer].emplace(hash_pos);
-    SupportElementState state;
-    state.target_height = insert_layer;
-    state.next_position = position;
-    state.layer_idx = insert_layer;
-    state.radius_gain = 0;
-    state.to_buildplate = to_bp;
-    state.distance_to_top = 0;
-    state.result_on_layer = position;
-    state.increased_to_model_radius = 0;
-    state.to_model_gracious = gracious;
-    state.foot_gain = 0;
-    state.can_use_safe_radius = safe_radius;
-    move_bounds[insert_layer].emplace_back(state, std::move(circle)).tip_source = source;
+    pending[source].push_back(PendingTip{insert_layer, position, to_bp, gracious, safe_radius, std::move(circle)});
+}
+
+// Runs after the source jobs have joined, so no lock is needed.
+// Inserting by source index keeps deduplication and tip order independent of thread scheduling.
+// Tip order decides which tip a merged branch keeps.
+void TipPlacement::insert_pending_tips() const
+{
+    for (size_t source = 0; source < pending.size(); ++source)
+        for (PendingTip &tip : pending[source]) {
+            // Points in the same tenth-of-tip-radius grid cell count as the same tip.
+            const c_point hash_pos = tip.position / ((config.min_radius + 1) / 10);
+            if (! already_inserted[tip.layer].emplace(hash_pos).second)
+                continue;
+            SupportElementState state;
+            state.target_height = tip.layer;
+            state.next_position = tip.position;
+            state.layer_idx = tip.layer;
+            state.radius_gain = 0;
+            state.to_buildplate = tip.to_buildplate;
+            state.distance_to_top = 0;
+            state.result_on_layer = tip.position;
+            state.increased_to_model_radius = 0;
+            state.to_model_gracious = tip.gracious;
+            state.foot_gain = 0;
+            state.can_use_safe_radius = tip.safe_radius;
+            move_bounds[tip.layer].emplace_back(state, std::move(tip.circle)).tip_source = source;
+        }
 }
 
 /*!

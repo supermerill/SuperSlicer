@@ -462,7 +462,8 @@ TEST_CASE("Tips keep the demand that a merged top contact absorbs next to a brid
     REQUIRE_FALSE(routed.trees.empty());
     bool tips_on_shelf = false;
     for (const TF::RoutedTree &tree : routed.trees)
-        tips_on_shelf = tips_on_shelf || contains(shelf_area, to_point(tree.nodes.front().position));
+        for (const TF::TreeNode &node : tree.nodes)
+            tips_on_shelf = tips_on_shelf || (node.carries.empty() && contains(shelf_area, to_point(node.position)));
     CHECK(tips_on_shelf);
 }
 
