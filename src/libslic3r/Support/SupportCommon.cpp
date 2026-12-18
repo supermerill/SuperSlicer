@@ -12,6 +12,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 
 #include <boost/container/static_vector.hpp>
 #include <oneapi/tbb/parallel_for.h>
@@ -1507,8 +1508,21 @@ void modulate_extrusion_by_overlapping_layers(
         ExtrusionEntity multipath(ExtrusionEntity::Children{}, false, false, true);
         multipath.set_can_rotate(false);
         for (;;) {
-            // Find a closest end point to pt_current.
-            std::pair<const ExtrusionPathFragmentEnd*, coordf_t> end_and_dist2 = map_fragment_starts.find(pt_current);
+            // Find a closest end point to pt_current. Several ends can be equally close, for example
+            // both ends of a closed fragment, and the lookup lists equal points in the standard
+            // library's hash order. Prefer a fragment start, then the lowest layer and polyline
+            // index, so the path keeps its direction on every platform.
+            std::pair<const ExtrusionPathFragmentEnd*, coordf_t> end_and_dist2(nullptr, std::numeric_limits<coordf_t>::max());
+            for (const std::pair<const ExtrusionPathFragmentEnd*, double> &candidate : map_fragment_starts.find_all(pt_current)) {
+                if (candidate.second >= coordf_t(search_radius) * coordf_t(search_radius))
+                    continue;
+                const ExtrusionPathFragmentEnd &end = *candidate.first;
+                if (end_and_dist2.first == nullptr ||
+                    std::make_tuple(candidate.second, !end.is_start, end.layer_idx, end.polyline_idx) <
+                        std::make_tuple(end_and_dist2.second, !end_and_dist2.first->is_start,
+                                        end_and_dist2.first->layer_idx, end_and_dist2.first->polyline_idx))
+                    end_and_dist2 = {&end, candidate.second};
+            }
             // There may be a bug in Clipper flipping the order of two last points in a fragment?
             // assert(end_and_dist2.first != nullptr);
             assert(end_and_dist2.first == nullptr || end_and_dist2.second < search_radius * search_radius);
