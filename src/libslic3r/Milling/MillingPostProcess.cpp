@@ -1,14 +1,21 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "MillingPostProcess.hpp"
-#include "../Layer.hpp"
-#include "../ClipperUtils.hpp"
-#include "../BoundingBox.hpp"
+
+#include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Layer.hpp"
 
 namespace Slic3r {
 
     void MillingPostProcess::getExtrusionLoop(const Layer* layer, Polygon& poly, Polylines& entrypoints, ExtrusionEntityCollection& out_coll) {
 
 
-        const coord_t milling_diameter = scale_t(this->print_config.milling_diameter.get_at(0));
+        const coord_t milling_diameter = scale_i(this->print_config.milling_diameter.get_at(0));
 
         //get the longest polyline
         Polyline best_polyline;
@@ -61,23 +68,23 @@ namespace Slic3r {
                     }
                 }
 
-                ExtrusionPath contour({ExtrusionRole::Milling});
+                ExtrusionPath contour({ExtrusionRole::Milling}, nullptr);
                 contour.attributes_mutable().mm3_per_mm = 0;
                 contour.attributes_mutable().width = (float)this->print_config.milling_diameter.get_at(0);
-                contour.attributes_mutable().height = (float)layer->height;
-                contour.polyline.append(best_polyline.points[first_point_extract_idx]);
+                contour.attributes_mutable().height = (float)layer->unscaled_height();
+                contour.polyline().append(best_polyline.points[first_point_extract_idx]);
                 for (int32_t idx = first_point_idx; idx < poly.points.size(); idx++) {
-                    contour.polyline.append(poly.points[idx]);
+                    contour.polyline().append(poly.points[idx]);
                 }
                 if (second_point_idx <= first_point_idx) {
                     for (int32_t idx = 0; idx < poly.points.size(); idx++) {
-                        contour.polyline.append(poly.points[idx]);
+                        contour.polyline().append(poly.points[idx]);
                     }
                 }
                 for (int32_t idx = 0; idx < second_point_idx + 1; idx++) {
-                    contour.polyline.append(poly.points[idx]);
+                    contour.polyline().append(poly.points[idx]);
                 }
-                contour.polyline.append(best_polyline.points[second_point_extract_idx]);
+                contour.polyline().append(best_polyline.points[second_point_extract_idx]);
 
                 out_coll.append(std::move(contour));
                 return;
@@ -86,14 +93,14 @@ namespace Slic3r {
             }
         }
         //default path, without safe-guard up-down.
-        ExtrusionPath contour({ExtrusionRole::Milling});
-        contour.polyline = ArcPolyline(poly.split_at_first_point());
+        ExtrusionPath contour({ExtrusionRole::Milling}, nullptr);
+        contour.polyline() = ArcPolyline(poly.split_at_first_point());
         //do a second pass on the first segment
-        if (contour.polyline.size() > 2)
-            contour.polyline.append(contour.polyline.get_point(1));
+        if (contour.polyline().size() > 2)
+            contour.polyline().append(contour.polyline().get_point(1));
         contour.attributes_mutable().mm3_per_mm = 0;
         contour.attributes_mutable().width = (float)this->print_config.milling_diameter.get_at(0);
-        contour.attributes_mutable().height = (float)layer->height;
+        contour.attributes_mutable().height = (float)layer->unscaled_height();
         out_coll.append(std::move(contour));
         return;
 
@@ -103,11 +110,11 @@ namespace Slic3r {
     {
         if (!can_be_milled(layer)) return ExtrusionEntityCollection();
 
-        const coord_t milling_diameter = scale_t(this->print_config.milling_diameter.get_at(0));
+        const coord_t milling_diameter = scale_i(this->print_config.milling_diameter.get_at(0));
 
         ExPolygons milling_lines;
-        for (const Surface& surf : slices->surfaces) {
-            ExPolygons surf_milling = offset_ex(surf.expolygon, double(milling_diameter / 2), ClipperLib::jtRound);
+        for (const ExPolygon& surf_expolygon : *slices) {
+            ExPolygons surf_milling = offset_ex(surf_expolygon, double(milling_diameter / 2), ClipperLib::jtRound);
             for (const ExPolygon& expoly : surf_milling)
 //                expoly.simplify(SCALED_RESOLUTION, &milling_lines); // should already be done
                 milling_lines.push_back(expoly);
@@ -138,27 +145,30 @@ namespace Slic3r {
     }
 
     bool MillingPostProcess::can_be_milled(const Layer* layer) {
-        double max_first_layer = 0;
+        coord_t max_first_layer = 0;
+        //TODO zstep
         for (double diam : this->print_config.nozzle_diameter.get_values())
-            max_first_layer = std::max(max_first_layer, this->config.milling_after_z.get_abs_value(this->object_config.first_layer_height.get_abs_value(diam)));
+            max_first_layer = std::max(max_first_layer,
+                                       scale_to_layer_coord(this->config.milling_after_z.get_effective_value(
+                                           this->object_config.first_layer_height.get_effective_value(diam))));
         return !this->print_config.milling_diameter.empty() && this->config.milling_post_process
-            && layer->bottom_z() >= max_first_layer;
+            && layer->scaled_bottom_z() >= max_first_layer;
     }
 
     ExPolygons MillingPostProcess::get_unmillable_areas(const Layer* layer)
     {
         if (!can_be_milled(layer)) return ExPolygons();
 
-        const coord_t milling_radius = scale_(this->print_config.milling_diameter.get_at(0)) / 2;
+        const coord_t milling_radius = scale_i(this->print_config.milling_diameter.get_at(0)) / 2;
 
         ExPolygons milling_lines;
         ExPolygons surfaces;
-        for (const Surface& surf : slices->surfaces) {
-            ExPolygons surf_milling = offset_ex(surf.expolygon, milling_radius, ClipperLib::jtRound);
+        for (const ExPolygon& surf_expolygon : *slices) {
+            ExPolygons surf_milling = offset_ex(surf_expolygon, milling_radius, ClipperLib::jtRound);
             for (const ExPolygon& expoly : surf_milling)
 //                expoly.simplify(SCALED_RESOLUTION, &milling_lines); // should already be done
                 milling_lines.push_back(expoly);
-            surfaces.push_back(surf.expolygon);
+            surfaces.push_back(surf_expolygon);
         }
         union_safety_offset_ex(milling_lines);
         union_safety_offset_ex(surfaces);

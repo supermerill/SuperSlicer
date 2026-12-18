@@ -1,21 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas, Enrico Turri @enricoturri1966, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_ObjectDataViewModel_hpp_
 #define slic3r_GUI_ObjectDataViewModel_hpp_
 
-#include <wx/dataview.h>
-#include <vector>
+#include <cassert>
 #include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
-#include "libslic3r/Config.hpp"
+#include <wx/dataview.h>
 
 #include "ExtraRenderers.hpp"
-
 namespace Slic3r {
 
 enum class ModelVolumeType : int;
+enum class OptionCategory : int;
 
 namespace GUI {
 

@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Vojtěch Bubník @bubnikv, Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Tomáš Mészáros @tamasmeszaros, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Lukáš Hejl @hejllukas, Filip Sykala @Jony01, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2022 KARBOWSKI Piotr
 ///|/ Copyright (c) 2022 ole00 @ole00
@@ -5,14 +6,21 @@
 ///|/ Copyright (c) 2020 Klaus Naumann
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/Technologies.hpp"
+
 #include "GUI_App.hpp"
+
+#include "libslic3r/Technologies.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Config/GuiRuleTexts.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 #include "GUI_Init.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GUI_ObjectManipulation.hpp"
 #include "GUI_Factories.hpp"
 #include "format.hpp"
+#include "InstanceCheck.hpp"
 
 // Localization headers: include libslic3r version first so everything in this file
 // uses the slic3r/GUI version (the macros will take precedence over the functions).
@@ -24,10 +32,14 @@
 #include "slic3r/GUI/I18N.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <ctime>
 #include <iterator>
 #include <exception>
 #include <cstdlib>
+#include <optional>
 #include <regex>
+#include <set>
 #include <string_view>
 #include <boost/nowide/fstream.hpp>
 #include <boost/algorithm/string/predicate.hpp>
@@ -61,10 +73,13 @@
 #include "exif.h"
 
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Model.hpp"
-#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
 #include "libslic3r/Color.hpp"
 #include "libslic3r/Format/SLAArchiveFormatRegistry.hpp"
+#include "libslic3r/Plugins/PluginLoader.hpp"
+#include "libslic3r/Plugins/PluginActivationConfig.hpp"
 
 #include "GUI.hpp"
 #include "GUI_Utils.hpp"
@@ -73,12 +88,14 @@
 #include "Plater.hpp"
 #include "GLCanvas3D.hpp"
 
-#include "../Utils/PresetUpdater.hpp"
-#include "../Utils/PrintHost.hpp"
-#include "../Utils/Process.hpp"
-#include "../Utils/MacDarkMode.hpp"
-#include "../Utils/AppUpdater.hpp"
-#include "../Utils/WinRegistry.hpp"
+#include "libslic3r/Updater/PluginUpdater.hpp"
+#include "slic3r/Utils/PresetUpdater.hpp"
+#include "slic3r/Utils/HttpErrorMessages.hpp"
+#include "slic3r/Utils/PrintHost.hpp"
+#include "slic3r/Utils/Process.hpp"
+#include "slic3r/Utils/MacDarkMode.hpp"
+#include "slic3r/Utils/AppUpdater.hpp"
+#include "slic3r/Utils/WinRegistry.hpp"
 #include "slic3r/Config/Snapshot.hpp"
 #include "CalibrationBedDialog.hpp"
 #include "CalibrationBridgeDialog.hpp"
@@ -89,10 +106,13 @@
 #include "CalibrationTempDialog.hpp"
 #include "CalibrationRetractionDialog.hpp"
 #include "CalibrationPressureAdvDialog.hpp"
+#include "ConfigWizard.hpp"
 #include "ConfigSnapshotDialog.hpp"
 #include "CreateMMUTiledCanvas.hpp"
 #include "FreeCADDialog.hpp"
 #include "FirmwareDialog.hpp"
+#include "PluginConfigDialog.hpp"
+#include "PluginUpdateDialog.hpp"
 #include "Preferences.hpp"
 #include "Tab.hpp"
 #include "SysInfoDialog.hpp"
@@ -100,8 +120,8 @@
 #include "UpdateDialogs.hpp"
 #include "Mouse3DController.hpp"
 #include "RemovableDriveManager.hpp"
-#include "InstanceCheck.hpp"
 #include "NotificationManager.hpp"
+#include "UpdaterErrorMessages.hpp"
 #include "UnsavedChangesDialog.hpp"
 #include "SavePresetDialog.hpp"
 #include "PrintHostDialogs.hpp"
@@ -122,13 +142,9 @@
 #include <wx/msw/dark_mode.h>
 #endif // _MSW_DARK_MODE
 #endif
-#ifdef _WIN32
-#include <boost/dll/runtime_symbol_info.hpp>
-#endif
 
 #if ENABLE_THUMBNAIL_GENERATOR_DEBUG
 #include <boost/beast/core/detail/base64.hpp>
-#include <boost/nowide/fstream.hpp>
 #endif // ENABLE_THUMBNAIL_GENERATOR_DEBUG
 
 // Needed for forcing menu icons back under gtk2 and gtk3
@@ -136,10 +152,102 @@
     #include <gtk/gtk.h>
 #endif
 
+/*
+GUI_App owns the graphical application's startup and shutdown coordination.
+It loads application/profile state, creates the main windows and routes shared
+actions to the active Plater. UI callbacks, translation setup and closing of
+dependent dialogs belong to this thread rather than the slicing worker.
+The font-size callback reads current preferences on demand and returns zero for
+nonpositive sizes, so both editor and viewer can request the system font.
+
+Export input or rendering work requested by background processing must be
+dispatched to the UI and completed or cancelled before its borrowed callback
+state is destroyed. Closing the application stops dependent work before freeing
+the windows and configuration objects it uses.
+
+After the editor loads its startup files and finishes its startup configuration
+dialogs, check for compatible versions of incompatible installed plugin packages
+on disk, unless startup reported a plugin activation error. The offer reappears
+only for a new package or a higher target package version than the declined one.
+Declining saves the offered versions in the application configuration. Accepting
+schedules each replacement for the next launch without changing loaded libraries.
+If at least one replacement was scheduled, restart after the save prompts,
+which the user can still cancel. If no restart is requested after accepting, the
+editor stays open and reloads the package model before checking for other updates.
+
+For a restart, pass the saved project path for an unmodified plate with objects if the path
+still names a regular file. If the plate has objects but is unsaved or modified, or the saved
+file is no longer available, write a temporary project and pass its path instead. An empty
+plate passes no project path. The next editor opens a supplied project path as a project, not
+as an import. Keep the command built by restart_command_line() and any project argument until
+the application exits, even if closing is deferred. The main window's close handler tries to
+remove the Unix lock file. At exit, release the Windows lock by destroying the single-instance
+checker before launching the replacement process.
+
+Representative direct calls (branches are not a timeline):
+
+    GUI_App::OnInit()
+        |-- this->init_app_config()
+        |-- Slic3r::instance_check()
+        |-- std::exit()
+        |-- on_init_inner()
+        `-- generic_exception_handle()
+
+    GUI_App::post_init()
+        |-- initialized()
+        |-- this->initialized()
+        |-- Plater::display_plugin_load_messages(): show plugin loading messages before loading startup files
+        |-- load_gcode()
+        |-- this->gui->mainframe->load_config()
+        |-- this->mainframe->load_config_file()
+        |-- Plater::load_project(): open the project requested by --open-project
+        |-- load_files()
+        |-- CallAfter(): offer to repair an invalid plugin activation file
+        |   `-- PluginUpdater::reload_all_plugins(): refresh package selections after publishing the repaired file,
+        |       unless a repository sync or changelog download is in progress
+        `-- CallAfter(): run the editor's startup dialogs and update checks after loading files
+            |-- config_wizard_startup(): finish startup configuration before offering replacements
+            |-- offer_incompatible_plugin_upgrades(): offer replacements before starting plugin update checks
+            |   |-- PluginUpdater::plugins(): copy package data for the offer
+            |   |-- PluginSync::incompatible_installation_replacement(): select a compatible version on disk
+            |   |-- has_new_plugin_package_updates(): compare with declined versions
+            |   |-- RichMessageDialog::ShowModal(): ask about all listed replacements
+            |   |-- AppConfig::save(): remember declined versions
+            |   |-- request_plugin_install(): schedule each accepted replacement for the next launch
+            |   |-- MessageDialog::ShowModal(): show failed requests as plain text
+            |   |-- restart_after_plugin_updates(): check for unsaved edits before requesting a restart
+            |   `-- PluginUpdater::reload_all_plugins(): refresh the package model if the editor stays open after accepting
+            |-- prepare_plugin_updates_on_startup(): check for plugin updates if no restart was requested
+            `-- app_version_check(): check for application updates if no restart was requested
+
+    GUI_App::restart_application()
+        Called by GUI_App::restart_after_plugin_updates(),
+        PluginUpdateDialog::save_and_restart(), PluginConfigDialog::save_and_restart(),
+        and the EVT_SLIC3R_APP_REPLACE_SUCCESS handler.
+        |-- restart_command_line(): check the executable and build the command for the active data directory
+        |-- show_error(): report executable check failure without closing
+        |-- boost::filesystem::is_regular_file(): check whether the saved path can be reused
+        |-- Plater::export_3mf(): save a temporary project if the saved file cannot be reused
+        `-- MainFrame::Close(true): request shutdown after storing the command
+
+    GUI_App::OnExit()
+        |-- m_single_instance_checker.reset(): release the checker before launching
+        |-- start_command_line(): launch the pending command without a dialog
+        `-- wxApp::OnExit(): finish base application cleanup
+
+    GUI_App::init_app_config()
+        |-- AppConfig::init_root_data_dir(): reuse explicit or installed paths
+        |-- AppConfig::load(): read preferences before initializing controls
+        `-- DPIAware_::get_font_size: borrow current preferences for later font requests
+*/
+
 using namespace std::literals;
 
 namespace Slic3r {
 namespace GUI {
+
+wxDEFINE_EVENT(EVT_CONFIG_UPDATER_SHOW_DIALOG, wxCommandEvent);
+wxDEFINE_EVENT(EVT_WIZARD_SHOW_DIALOG, wxCommandEvent);
 
 class MainFrame;
 
@@ -310,8 +418,9 @@ public:
         // draw the (white) labels inside of our black box (at the left of the splashscreen)
         memDc.SetTextForeground(wxColour(180, 180, 180));
 
-        memDc.SetFont(m_constant_text.title_font);
-        memDc.DrawLabel(m_constant_text.title, banner_rect, wxALIGN_TOP | wxALIGN_LEFT);
+        // title is in the logo
+        //memDc.SetFont(m_constant_text.title_font);
+        //memDc.DrawLabel(m_constant_text.title, banner_rect, wxALIGN_TOP | wxALIGN_LEFT);
 
         int title_height = memDc.GetTextExtent(m_constant_text.title).GetY();
         banner_rect.SetTop(banner_rect.GetTop() + title_height);
@@ -503,8 +612,6 @@ bool static check_old_linux_datadir(const wxString& app_name) {
     // To be precise, the datadir should exist, it is created when single instance
     // lock happens. Instead of checking for existence, check the contents.
 
-    namespace fs = boost::filesystem;
-
     std::string new_path = Slic3r::data_dir();
 
     wxString dir;
@@ -518,16 +625,16 @@ bool static check_old_linux_datadir(const wxString& app_name) {
         return true;
     }
 
-    fs::path data_dir = fs::path(new_path);
-    if (! fs::is_directory(data_dir))
+    boost::filesystem::path data_dir = boost::filesystem::path(new_path);
+    if (! boost::filesystem::is_directory(data_dir))
         return true; // This should not happen.
 
-    int file_count = std::distance(fs::directory_iterator(data_dir), fs::directory_iterator());
+    int file_count = std::distance(boost::filesystem::directory_iterator(data_dir), boost::filesystem::directory_iterator());
 
     if (file_count <= 1) { // just cache dir with an instance lock
         std::string old_path = wxStandardPaths::Get().GetUserDataDir().ToUTF8().data();
 
-        if (fs::is_directory(old_path)) {
+        if (boost::filesystem::is_directory(old_path)) {
             wxString msg = from_u8((boost::format(_u8L("Starting with %1% 2.3, configuration "
                 "directory on Linux has changed (according to XDG Base Directory Specification) to \n%2%.\n\n"
                 "This directory did not exist yet (maybe you run the new version for the first time).\nHowever, "
@@ -579,11 +686,14 @@ static const FileWildcards file_wildcards_by_type[FT_SIZE] = {
     /* FT_STEP */    { "STEP files"sv,      { ".stp"sv, ".step"sv } },    
     /* FT_AMF */     { "AMF files"sv,       { ".amf"sv, ".zip.amf"sv, ".xml"sv } },
     /* FT_3MF */     { "3MF files"sv,       { ".3mf"sv } },
+    /* FT_3MF_TRSF */{ "3MF files for SuperSlicer only (no transformation baked into the mesh)"sv, { ".3mf"sv } },
+    /* FT_3MF_UNKBAKE */{ "3MF files (unbake the transformation into the mesh) "sv, { ".3mf"sv } },
     /* FT_GCODE */   { "G-code files"sv,    { ".gcode"sv, ".gco"sv, ".bgcode"sv, ".bgc"sv, ".g"sv, ".ngc"sv } },
     /* FT_MODEL */   { "Known files"sv,     { ".stl"sv, ".obj"sv, ".3mf"sv, ".amf"sv, ".zip.amf"sv, ".xml"sv, ".step"sv, ".stp"sv, ".svg"sv } },
     /* FT_PROJECT */ { "Project files"sv,   { ".3mf"sv, ".amf"sv, ".zip.amf"sv } },
     /* FT_FONTS */   { "Font files"sv,      { ".ttc"sv, ".ttf"sv } },
     /* FT_GALLERY */ { "Known files"sv,     { ".stl"sv, ".obj"sv } },
+    /* FT_HFP     */ { "HueForge files"sv,  { ".hfp"sv } },
 
     /* FT_INI */     { "INI files"sv,       { ".ini"sv } },
     /* FT_SVG */     { "SVG files"sv,       { ".svg"sv } },
@@ -650,7 +760,7 @@ static wxString file_wildcards(const FileWildcards &wildcards, const std::string
             add_single(wildcards.title, ext);
         }
 
-    return GUI::format_wxstr("%s (%s)|%s", wildcards.title, title, mask) + out_one_by_one;
+    return GUI::format_wxstr("%s (%s)|%s", wildcards.title, title, mask) /*+ out_one_by_one*/;
 }
 
 wxString file_wildcards(FileType file_type, const std::string &custom_extension)
@@ -851,11 +961,119 @@ static void generic_exception_handle()
     }
 }
 
+std::string GUI_App::logo_name() const {
+    return std::string(is_editor() ? SLIC3R_APP_KEY : GCODEVIEWER_APP_KEY) + std::string("");
+}
+
+std::string GUI_App::dark_icon_name() const {
+    return std::string(is_editor() ? SLIC3R_APP_KEY : GCODEVIEWER_APP_KEY) + std::string("");
+}
+
+std::string GUI_App::light_icon_name() const {
+    return std::string(is_editor() ? SLIC3R_APP_KEY : GCODEVIEWER_APP_KEY) + std::string("");
+}
+
 void GUI_App::post_init()
 {
     assert(initialized());
     if (! this->initialized())
         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
+
+    // Plugin loading happens before wx creates the main frame. Report a
+    // recoverable activation-file failure now, when a modal dialog can safely
+    // be parented to the fully initialized application window.
+    std::optional<PluginActivationStartupError> plugin_startup_error =
+        take_plugin_activation_startup_error();
+    const bool had_plugin_startup_error = plugin_startup_error.has_value();
+    if (had_plugin_startup_error) {
+        CallAfter([this, error = std::move(*plugin_startup_error)]() {
+            if (error.source == PluginActivationConfigSource::UserSanitized) {
+                wxString message = format_wxstr(
+                    _L("The plugin activation configuration contains invalid entries:\n%1%"),
+                    from_u8(error.config_path));
+                for (const PluginActivationConfigIssue &issue : error.issues) {
+                    message += "\n\n[" + from_u8(issue.section) + "]";
+                    if (!issue.key.empty())
+                        message += " " + from_u8(issue.key);
+                    message += ": " + from_u8(issue.reason);
+                }
+                if (!error.removed_packages.empty()) {
+                    message += "\n\n";
+                    message += _L("Packages removed from the desired state before plugin loading:");
+                    for (const std::string &package_name : error.removed_packages)
+                        message += "\n- " + from_u8(package_name);
+                }
+                message += "\n\n";
+                message += _L("This session is already using the valid entries. Continue to replace the file "
+                              "with the sanitized configuration, or restore the complete defaults for the next startup.");
+
+                RichMessageDialog dialog(mainframe, message, _L("Plugin configuration error"),
+                                         wxYES_NO | wxYES_DEFAULT | wxICON_ERROR);
+                dialog.SetYesNoLabels(_L("Continue with valid entries"), _L("Restore defaults"));
+                const int choice = dialog.ShowModal();
+
+                // Closing the dialog intentionally accepts the entries which
+                // were already used safely for the current session.
+                std::string publication_error;
+                const bool published = choice == wxID_NO ?
+                    replace_plugin_activation_config_with_defaults(
+                        boost::filesystem::path(error.config_path), publication_error) :
+                    write_plugin_activation_config(boost::filesystem::path(error.config_path),
+                                                   error.sanitized_config, publication_error);
+                if (!published) {
+                    MessageDialog failure_dialog(
+                        mainframe,
+                        format_wxstr(_L("The plugin configuration could not be repaired:\n%1%"),
+                                     from_u8(publication_error)),
+                        _L("Plugin configuration error"), wxOK | wxICON_ERROR);
+                    failure_dialog.ShowModal();
+                } else if (plugin_updater)
+                    plugin_updater->reload_all_plugins();
+                return;
+            }
+
+            wxString message = format_wxstr(
+                _L("The plugin activation configuration could not be read:\n%1%\n\n%2%"),
+                from_u8(error.config_path), from_u8(error.detail));
+            if (error.default_activations_used) {
+                message += "\n\n";
+                message += _L("Default plugin activations are being used for this session only. "
+                              "The current session will not change if you replace the file.");
+            }
+            if (error.package_changes_skipped) {
+                message += "\n\n";
+                message += _L("Scheduled plugin installations and removals were not applied.");
+            }
+            message += "\n\n";
+            message += _L("You may keep the current file unchanged or replace it with the complete default "
+                          "plugin configuration. A replacement will be used at the next startup.");
+
+            RichMessageDialog dialog(mainframe, message, _L("Plugin configuration error"),
+                                     wxYES_NO | wxNO_DEFAULT | wxICON_ERROR);
+            dialog.SetYesNoLabels(_L("Replace with defaults"), _L("Keep current file"));
+            if (dialog.ShowModal() != wxID_YES)
+                return;
+
+            // Repair only the durable configuration. The plugin set already
+            // loaded for this process remains untouched until the next start.
+            std::string replacement_error;
+            if (!replace_plugin_activation_config_with_defaults(
+                    boost::filesystem::path(error.config_path), replacement_error)) {
+                MessageDialog failure_dialog(
+                    mainframe,
+                    format_wxstr(_L("The plugin configuration could not be replaced:\n%1%"),
+                                 from_u8(replacement_error)),
+                    _L("Plugin configuration error"), wxOK | wxICON_ERROR);
+                failure_dialog.ShowModal();
+            } else if (plugin_updater)
+                plugin_updater->reload_all_plugins();
+        });
+    }
+
+    // Show messages queued during plugin loading before loading startup files, so
+    // messages queued while slicing those files stay slicing notifications.
+    if (plater_ != nullptr)
+        plater_->display_plugin_load_messages();
 
     if (this->is_gcode_viewer()) {
         if (! this->init_params->input_files.empty())
@@ -880,8 +1098,11 @@ void GUI_App::post_init()
             // changed by loading an AMF or 3MF.
             //FIXME this is not strictly correct, as one may pass a print/filament/printer profile here instead of a full config.
             this->mainframe->load_config_file(this->init_params->load_configs.back());
-        // If loading a 3MF file, the config is loaded from the last one.
-        if (!this->init_params->input_files.empty()) {
+        // Open the requested project instead of importing positional inputs. The CLI rejects combining them.
+        if (!this->init_params->open_project.empty()) {
+            plater()->load_project(from_u8(this->init_params->open_project));
+        } else if (!this->init_params->input_files.empty()) {
+            // If loading a 3MF file, the config is loaded from the last one.
             wxArrayString fns;
             for (const std::string& name : this->init_params->input_files)
                 fns.Add(from_u8(name));
@@ -911,6 +1132,64 @@ void GUI_App::post_init()
     if (app_config->get_bool("show_hints") && ! is_gcode_viewer())
         plater_->get_notification_manager()->push_hint_notification(true);
 
+    // Package loading has completed and the notification canvas now exists.
+    // Only installed packages count: an incompatible cached alternative must
+    // not trigger a startup warning. DLL validation remains authoritative even
+    // when its package manifest declared compatible requirements.
+    if (plugin_updater != nullptr && plater_ != nullptr) {
+        bool incompatible_installed_package = false;
+        for (const PluginSync &plugin : plugin_updater->plugins()) {
+            if (plugin.has_incompatible_installation()) {
+                incompatible_installed_package = true;
+                break;
+            }
+        }
+        if (incompatible_installed_package) {
+            plater_->get_notification_manager()->push_notification(
+                NotificationType::CustomNotification,
+                NotificationManager::NotificationLevel::WarningNotificationLevel,
+                _u8L("WARNING:") + std::string("\n") +
+                    _u8L("Some installed plugin packages are incompatible with this application and could not be fully loaded."),
+                _u8L("Open Plugin Package Manager"),
+                [this](wxEvtHandler *) {
+                    // Leave the notification rendering callback before opening
+                    // a modal dialog and its nested event loop.
+                    CallAfter([this] {
+                        if (plugin_updater != nullptr && mainframe != nullptr) {
+                            PluginUpdateDialog dialog(mainframe, *plugin_updater);
+                            dialog.ShowModal();
+                        }
+                    });
+                    return true;
+                });
+        }
+    }
+
+    // A loaded plugin can still have an invalid activation configuration.
+    // Keep this distinct from ABI failures and report both plugin identities.
+    if (plater_ != nullptr && !is_gcode_viewer()) {
+        const std::map<std::string, std::string> &errors = Orchestrator::instance().blocked_plugin_activations();
+        if (!errors.empty()) {
+            std::string message = _u8L("ERROR:") + std::string("\n") +
+                _u8L("Plugin activation was blocked because dependencies or activation groups are incomplete. Open plugin settings to resolve these problems.");
+            for (const auto &[id, error] : errors)
+                message += "\n" + error;
+            plater_->get_notification_manager()->push_notification(
+                NotificationType::CustomNotification,
+                NotificationManager::NotificationLevel::ErrorNotificationLevel,
+                message, _u8L("Open plugin settings"), [this](wxEvtHandler *) {
+                    CallAfter([this] {
+                        if (mainframe != nullptr) {
+                            PluginConfigDialog dialog(mainframe);
+                            UpdateDlgDarkUI(&dialog);
+                            dialog.ShowModal();
+                        }
+                    });
+                    return true;
+                });
+        }
+    }
+
     // The extra CallAfter() is needed because of Mac, where this is the only way
     // to popup a modal dialog on start without screwing combo boxes.
     // This is ugly but I honestly found no better way to do it.
@@ -922,17 +1201,27 @@ void GUI_App::post_init()
             // Configuration is not compatible and reconfigure was refused by the user. Application is closing.
             return;
 #endif
-        CallAfter([this] {
+        CallAfter([this, had_plugin_startup_error] {
             // preset_updater->sync downloads profile updates on background so it must begin after config wizard finished.
             bool cw_showed = this->config_wizard_startup();
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
             this->preset_updater->sync(preset_bundle.get(), this);
+#endif
             if (! cw_showed) {
+                this->preset_updater->set_installed_vendors(preset_bundle.get());
+                this->preset_updater->reload_all_vendors();
+                this->preset_updater->sync_async([this](int nb_updates) {this->check_updates(true, nb_updates);});
                 // The CallAfter is needed as well, without it, GL extensions did not show.
                 // Also, we only want to show this when the wizard does not, so the new user
                 // sees something else than "we want something" on the first start.
                 // don't show_send_system_info_dialog_if_needed, only prusa has the server to receive the data anyway.
                 // show_send_system_info_dialog_if_needed();
-            }  
+            }
+            if (!had_plugin_startup_error && plugin_updater != nullptr && offer_incompatible_plugin_upgrades())
+                return;
+            this->prepare_plugin_updates_on_startup();
             // app version check is asynchronous and triggers blocking dialog window, better call it last
             this->app_version_check(false);
         });
@@ -947,6 +1236,77 @@ void GUI_App::post_init()
 #endif //WIN32
 }
 
+bool GUI_App::offer_incompatible_plugin_upgrades()
+{
+    if (plater_ == nullptr)
+        return false;
+
+    const std::vector<PluginSync> plugins = plugin_updater->plugins();
+    std::vector<std::pair<const PluginSync *, const PluginAvailable *>> replacements;
+    std::map<std::string, std::string> offers;
+    wxString message = _L("Some installed plugin packages are incompatible with this application. Install the compatible versions listed below and restart?");
+    message += "\n";
+    for (const PluginSync &plugin : plugins) {
+        const PluginAvailable *target = plugin.incompatible_installation_replacement();
+        if (target == nullptr)
+            continue;
+
+        replacements.emplace_back(&plugin, target);
+        offers.emplace(plugin.description.id, target->package_version);
+        const PluginInstalledVersion &installed = plugin.installed_version;
+        const std::string &name = plugin.description.name.empty() ? plugin.description.id : plugin.description.name;
+        wxString from = from_u8(installed.package_version);
+        wxString to = from_u8(target->package_version);
+        if (installed.package_version == target->package_version) {
+            from = format_wxstr(_L("%1% (slicer %2%)"), from, from_u8(installed.slicer_version));
+            to = format_wxstr(_L("%1% (slicer %2%)"), to, from_u8(target->slicer_version));
+        }
+        message += "\n" + format_wxstr(_L("%1%: %2% -> %3%"), from_u8(name), from, to);
+        const std::optional<Semver> installed_version = Semver::parse(installed.package_version);
+        const std::optional<Semver> target_version = Semver::parse(target->package_version);
+        if (installed_version && target_version && *target_version < *installed_version)
+            message += " " + _L("(older version)");
+    }
+
+    const char *dismissed_section = "dismissed_incompatible_plugin_upgrades";
+    const std::map<std::string, std::string> dismissed = app_config->has_section(dismissed_section) ?
+        app_config->get_section(dismissed_section) : std::map<std::string, std::string>();
+    if (!has_new_plugin_package_updates(offers, dismissed))
+        return false;
+
+    RichMessageDialog dialog(mainframe, message, _L("Incompatible plugin packages"),
+                             wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+    dialog.SetYesNoLabels(_L("Update and restart"), _L("Do not update"));
+    dialog.SetEscapeId(wxID_NO);
+    if (dialog.ShowModal() != wxID_YES) {
+        app_config->set_section(dismissed_section, offers);
+        app_config->save();
+        return false;
+    }
+
+    // Report failed requests together without undoing the replacements that were scheduled.
+    bool scheduled = false;
+    wxString failures;
+    for (const auto &[plugin, target] : replacements) {
+        const std::string &id = plugin->description.id;
+        std::string error;
+        if (request_plugin_install(id, target->package_version, target->slicer_version, error))
+            scheduled = true;
+        else
+            failures += "\n" + format_wxstr(_L("%1%: %2%"), from_u8(id), from_u8(error));
+    }
+    if (!failures.empty()) {
+        MessageDialog error_dialog(mainframe, _L("Could not schedule these plugin package updates:") + failures,
+                                   _L("Plugin package update error"), wxOK | wxICON_ERROR);
+        error_dialog.ShowModal();
+    }
+    if (scheduled && restart_after_plugin_updates())
+        return true;
+
+    plugin_updater->reload_all_plugins();
+    return false;
+}
+
 IMPLEMENT_APP(GUI_App)
 
 GUI_App::GUI_App(EAppMode mode)
@@ -958,12 +1318,7 @@ GUI_App::GUI_App(EAppMode mode)
 	, m_other_instance_message_handler(std::make_unique<OtherInstanceMessageHandler>())
     , m_downloader(std::make_unique<Downloader>())
 {
-	//app config initializes early becasuse it is used in instance checking in PrusaSlicer.cpp
-	this->init_app_config();
-    //ImGuiWrapper need the app config to get the colors
-    m_imgui.reset(new ImGuiWrapper{});
-    // init app downloader after path to datadir is set
-    m_app_updater = std::make_unique<AppUpdater>();
+    // all initailisation is reported into GUI_App::OnInit() to be able to have the gui set up and be abel to display messages.
 }
 
 // If formatted for github, plaintext with OpenGL extensions enclosed into <details>.
@@ -1037,6 +1392,160 @@ static std::optional<Semver> parse_semver_from_ini(std::string path)
     return Semver::parse(body);
 }
 
+void choose_app_dir(GUI_App &app) {
+    assert(app.app_config->data_dir().empty());
+
+    // find ourself inside m_all_slic3r_installed
+    std::vector<const AppConfig::ConfigurationEntry*> same_exe_path;
+    std::vector<const AppConfig::ConfigurationEntry*> old_versions;
+    std::vector<const AppConfig::ConfigurationEntry*> same_version;
+    std::set<std::string> already_used_name;
+    for (const AppConfig::ConfigurationEntry &installed : app.app_config->get_all_slicer_installed()) {
+        already_used_name.insert(installed.installed_name);
+        if (installed.version == Semver(SLIC3R_VERSION_FULL)) {
+            same_version.push_back(&installed);
+        } else {
+            old_versions.push_back(&installed);
+            if (boost::filesystem::exists(installed.exe_path) && boost::filesystem::equivalent(install_path(), installed.exe_path)) {
+                same_exe_path.push_back(&installed);
+            }
+        }
+    }
+
+    std::sort(old_versions.begin(), old_versions.end(), [](const AppConfig::ConfigurationEntry *a, const AppConfig::ConfigurationEntry *b) { return a->version < b->version; });
+
+    int choice = 0;
+    //if no installation: start a new one.
+    if (same_version.size() + old_versions.size() == 0) {
+        choice = 0;
+    } else {
+        //need fonts for MessageDialog
+        app.init_fonts();
+        // else, reuse by default
+        MessageDialog first_dialog(nullptr,
+                                   _L("This is the first detected launch of this version. Would you like to copy the "
+                                      "existing configuration for reuse?"),
+                                   _L("First launch"), wxICON_QUESTION | wxYES_NO | wxCANCEL);
+
+        first_dialog.SetButtonLabel(wxID_NO, _L("Let me choose"));
+
+        int result = first_dialog.ShowModal();
+        if (result == wxID_CANCEL) {
+            // cancel: dont run
+            std::exit(EXIT_FAILURE);
+        } else if (result == wxID_YES) {
+            choice = same_version.size() + 1;
+        } else {
+            if (same_version.size() > 0 || old_versions.size() > 0) {
+                wxArrayString choices;
+                choices.Add(_L("New configuration"));
+                for (const AppConfig::ConfigurationEntry *samev : same_version) {
+                    choices.Add(format_wxstr(_L("Use same configuration as %1% ; path: (%2%)"), samev->installed_name,
+                                             samev->config_path));
+                }
+                for (const AppConfig::ConfigurationEntry *samev : same_version) {
+                    choices.Add(format_wxstr(_L("Copy configuration %1% ; path: (%2%)"), samev->installed_name,
+                                             samev->config_path));
+                }
+                for (const AppConfig::ConfigurationEntry *oldv : old_versions) {
+                    choices.Add(format_wxstr(_L("Copy old configuration %1% ; path: (%2%)"), oldv->installed_name,
+                                             oldv->config_path));
+                }
+                // reuse existing one?
+                wxSingleChoiceDialog dialog(
+                    nullptr,
+                    _L("This is the first time you're running this version of the slicer from this location."
+                       "\nWould you like to reuse a configuration that already exists on this computer?"
+                       "\nYou can either create a new empty configuration, use the same configuration as another "
+                       "installation, or copy an existing one."),
+                    _L("New configuration directory"), choices);
+                dialog.SetSelection(0);
+                int res = dialog.ShowModal();
+                if (res == wxID_CANCEL) {
+                    // cancel: dont run
+                    std::exit(EXIT_FAILURE);
+                }
+                choice = dialog.GetSelection();
+            }
+        }
+    }
+    // ask for the name & location
+    //TODO
+
+    AppConfig::ConfigurationEntry my_default_installation;
+    my_default_installation.installed_name = SLIC3R_BUILD_ID;
+    for (int i = 1; already_used_name.find(my_default_installation.installed_name) != already_used_name.end(); ++i) {
+        my_default_installation.installed_name = format("%1%_(%2%)", SLIC3R_BUILD_ID, i);
+    }
+    my_default_installation.exe_path = install_path();
+    my_default_installation.other_keys["exe_path_relative"] = "0";
+    my_default_installation.config_path = my_default_installation.installed_name;
+    my_default_installation.other_keys["config_path_relative"] = "1";
+    assert(!boost::filesystem::exists(my_default_installation.get_config_path(app.app_config->get_root_data_dir())));
+    my_default_installation.version = Semver(SLIC3R_VERSION_FULL);
+    
+    AppConfig::ConfigurationEntry my_new_installation = my_default_installation;
+    if (choice > 0) {
+        choice--;
+        if (choice < same_version.size()) {
+            my_new_installation = *same_version[choice];
+            my_new_installation.installed_name = my_default_installation.installed_name;
+            my_new_installation.exe_path = my_default_installation.exe_path;
+            //dir already created & in use
+        } else if (choice < same_version.size() * 2) {
+            choice -=  same_version.size();
+            // create dir & copy
+            boost::filesystem::path path = my_default_installation.get_config_path(app.app_config->get_root_data_dir());
+            boost::filesystem::create_directories(path);
+            boost::filesystem::copy(same_version[choice]->get_config_path(app.app_config->get_root_data_dir()), path,
+                                  boost::filesystem::copy_options::update_existing | boost::filesystem::copy_options::recursive);
+        } else {
+            assert(choice < same_version.size() * 2 + old_versions.size());
+            choice -= same_version.size() * 2;
+            assert(choice < old_versions.size());
+            boost::filesystem::path path = my_default_installation.get_config_path(app.app_config->get_root_data_dir());
+            boost::filesystem::create_directories(path);
+            auto it_is_legacy = old_versions[choice]->other_keys.find("legacy");
+            if (it_is_legacy != old_versions[choice]->other_keys.end() && it_is_legacy->second == "1") {
+                boost::filesystem::path dir(app.app_config->get_root_data_dir());
+                assert(dir == old_versions[choice]->get_config_path(app.app_config->get_root_data_dir()));
+                auto copy_or_create =
+                    [&dir, &path](std::string_view dir_name) {
+                    if (boost::filesystem::exists(dir / dir_name))
+                        boost::filesystem::copy(dir / dir_name, path / dir_name,
+                                                boost::filesystem::copy_options::update_existing |
+                                                    boost::filesystem::copy_options::recursive);
+                    else
+                        boost::filesystem::create_directory(path / dir_name);
+                    };
+                boost::filesystem::copy(dir / (SLIC3R_APP_KEY ".ini"), path / (SLIC3R_APP_KEY ".ini"),
+                                      boost::filesystem::copy_options::update_existing);
+                copy_or_create("cache");
+                copy_or_create("filament");
+                copy_or_create("physical_printer");
+                copy_or_create("print");
+                copy_or_create("printer");
+                copy_or_create("shapes");
+                copy_or_create("sla_material");
+                copy_or_create("sla_print");
+                copy_or_create("snapshots");
+                copy_or_create("ui_layout");
+                copy_or_create("vendor");
+            } else {
+                boost::filesystem::copy(old_versions[choice]->get_config_path(app.app_config->get_root_data_dir()), path,
+                                      boost::filesystem::copy_options::update_existing | boost::filesystem::copy_options::recursive);
+            }
+        }
+    }
+    my_new_installation.other_keys["installed_name"] = my_new_installation.installed_name;
+    my_new_installation.other_keys["exe_path"] = my_new_installation.exe_path.string();
+    my_new_installation.other_keys["config_path"] = my_new_installation.config_path.string();
+    my_new_installation.other_keys["version"] = my_new_installation.version.to_string();
+
+    app.app_config->set_new_installation(my_new_installation);
+
+}
+
 void GUI_App::init_app_config()
 {
     #ifdef SLIC3R_ALPHA
@@ -1049,39 +1558,8 @@ void GUI_App::init_app_config()
 
 //	SetAppDisplayName(SLIC3R_APP_NAME);
 
-	// Set the Slic3r data directory at the Slic3r XS module.
-	// Unix: ~/ .Slic3rP
-	// Windows : "C:\Users\username\AppData\Roaming\Slic3r" or "C:\Documents and Settings\username\Application Data\Slic3r"
-	// Mac : "~/Library/Application Support/Slic3r"
 
-    if (data_dir().empty()) {
-        //check if there is a "configuration" directory
-#ifdef __APPLE__
-        //... next to the app bundle on MacOs
-        if (boost::filesystem::exists(boost::filesystem::path{ resources_dir() } / ".." / ".." / ".." / "configuration")) {
-            set_data_dir((boost::filesystem::path{ resources_dir() } / ".." / ".." / ".." / "configuration").string());
-        } else
-#endif
-        //... next to the resources directory
-        if (boost::filesystem::exists(boost::filesystem::path{ resources_dir() } / ".." / "configuration")) {
-            set_data_dir((boost::filesystem::path{ resources_dir() } / ".." / "configuration").string());
-        } else {
-#ifndef __linux__
-            set_data_dir(wxStandardPaths::Get().GetUserDataDir().ToUTF8().data());
-        }
-#else
-            // Since version 2.3, config dir on Linux is in ${XDG_CONFIG_HOME}.
-            // https://github.com/prusa3d/PrusaSlicer/issues/2911
-            wxString dir;
-            if (!wxGetEnv(wxS("XDG_CONFIG_HOME"), &dir) || dir.empty())
-                dir = wxFileName::GetHomeDir() + wxS("/.config");
-            set_data_dir((dir + "/" + GetAppName()).ToUTF8().data());
-        }
-#endif
-    } else {
-        m_datadir_redefined = true;
-    }
-
+    const bool app_config_was_preinitialized = app_config && !app_config->data_dir().empty();
 	if (!app_config) {
         app_config.reset(new AppConfig(is_editor() ? AppConfig::EAppMode::Editor : AppConfig::EAppMode::GCodeViewer));
 #ifdef _M_ARM64
@@ -1103,9 +1581,38 @@ void GUI_App::init_app_config()
         //can't know the gpu before the openg init, so it's delayed. until it
 #endif
     }
-	// load settings
-	m_app_conf_exists = app_config->exists();
-	if (m_app_conf_exists) {
+
+    if (app_config_was_preinitialized) {
+        // CLI::setup() may initialize AppConfig early so plugin loading can
+        // read data_dir()/plugins/<target>/activated.ini for the executable's
+        // operating system and CPU before the GUI exists. Reuse
+        // that AppConfig instead of treating data_dir() as a new command-line
+        // override.
+        m_datadir_redefined = app_config->get_root_data_dir().empty();
+    } else {
+        //init appconfig (find configuration folder)
+        std::string appdata_path;
+#ifndef __linux__
+        appdata_path = wxStandardPaths::Get().GetUserDataDir().ToUTF8().data();
+#else
+        // Since version 2.3, config dir on Linux is in ${XDG_CONFIG_HOME}.
+        // https://github.com/prusa3d/PrusaSlicer/issues/2911
+        wxString dir;
+        if (!wxGetEnv(wxS("XDG_CONFIG_HOME"), &dir) || dir.empty())
+            dir = wxFileName::GetHomeDir() + wxS("/.config");
+        appdata_path = (dir + "/" + GetAppName()).ToUTF8().data();
+#endif
+        m_datadir_redefined = !app_config->init_root_data_dir(appdata_path);
+        if (!has_data_dir()) {
+            choose_app_dir(*this);
+        }
+    }
+
+    app_config->init_ui_layout();
+
+    // load settings
+    m_app_conf_exists = app_config->exists();
+    if (m_app_conf_exists) {
         std::string error = app_config->load();
         if (!error.empty()) {
             // Error while parsing config file. We'll customize the error message and rethrow to be displayed.
@@ -1122,8 +1629,8 @@ void GUI_App::init_app_config()
             }
         }
     }
-    //add callback to font size from app_config
-    DPIAware_::get_font_size = [this]()->int { return atoi(app_config->get("font_size").c_str()); };
+    // Viewer defaults do not normalize font_size, and preferences may change after startup.
+    DPIAware_::get_font_size = [this]()->int { return std::max(0, app_config->get_int("font_size")); };
 }
 
 // returns old config path to copy from if such exists,
@@ -1237,6 +1744,20 @@ void GUI_App::init_single_instance_checker(const std::string &name, const std::s
 bool GUI_App::OnInit()
 {
     try {
+        //app config initializes early becasuse it is used in instance checking in PrusaSlicer.cpp
+        this->init_app_config();
+        //ImGuiWrapper need the app config to get the colors
+        m_imgui.reset(new ImGuiWrapper{});
+        // init app downloader after path to datadir is set
+        m_app_updater = std::make_unique<AppUpdater>();
+        if (this->get_app_mode() != GUI::GUI_App::EAppMode::GCodeViewer) {
+            // G-code viewer is currently not performing instance check, a new G-code viewer is started every time.
+            bool gui_single_instance_setting = this->app_config->get_bool("single_instance");
+            if (Slic3r::instance_check(this->init_params->argc, this->init_params->argv, gui_single_instance_setting)) {
+                //TODO: do we have delete gui and other stuff?
+                std::exit(EXIT_FAILURE);
+            }
+        }
         return on_init_inner();
     } catch (const std::exception&) {
         generic_exception_handle();
@@ -1252,6 +1773,20 @@ static int get_app_font_pt_size(const AppConfig* app_config)
     const int max_font_pt_size = wxGetApp().get_max_font_pt_size();
 
     return (font_pt_size > max_font_pt_size) ? max_font_pt_size : font_pt_size;
+}
+
+int GUI_App::OnExit()
+{
+    if (!m_restart_command_line.empty()) {
+        m_single_instance_checker.reset();
+        {
+            // Suppress wxWidgets launch error dialogs during shutdown; the launcher still logs failures.
+            wxLogNull suppress_wx_launch_diagnostics;
+            start_command_line(m_restart_command_line);
+        }
+        m_restart_command_line.clear();
+    }
+    return wxApp::OnExit();
 }
 
 bool GUI_App::on_init_inner()
@@ -1309,6 +1844,9 @@ bool GUI_App::on_init_inner()
 
     // If load_language() fails, the application closes.
     load_language(wxString(), true);
+    // Config definitions (core and plugins) now exist and the catalogs are
+    // loaded: store their translated labels in the definitions.
+    update_config_option_translations();
 #ifdef _MSW_DARK_MODE
     bool init_dark_color_mode = app_config->get_bool("dark_color_mode");
     bool init_sys_menu_enabled = app_config->get_bool("sys_menu_enabled");
@@ -1372,7 +1910,8 @@ bool GUI_App::on_init_inner()
     update_ui_colours_from_appconfig();
 
     if (is_editor()) {
-        std::string msg = Http::tls_global_init();
+        const Http::TlsInitializationResult &tls_initialization = Http::tls_global_init();
+        std::string msg = format_tls_initialization_message(tls_initialization);
         std::string ssl_cert_store = app_config->get("tls_accepted_cert_store_location");
         bool ssl_accept = app_config->get("tls_cert_store_accepted") == "yes" && ssl_cert_store == Http::tls_system_cert_store();
 
@@ -1476,7 +2015,12 @@ bool GUI_App::on_init_inner()
             associate_stl_files();
 #endif // __WXMSW__
 
-        preset_updater.reset(new PresetUpdater());
+        preset_updater.reset(new PresetUpdater(*this));
+        plugin_updater.reset(new PluginUpdater());
+        apply_repository_archive_download_timeout();
+        plugin_updater->reload_all_plugins();
+        // Plugins may have registered new definitions: refresh their translations.
+        update_config_option_translations();
         Bind(EVT_SLIC3R_VERSION_ONLINE, &GUI_App::on_version_read, this);
         Bind(EVT_SLIC3R_EXPERIMENTAL_VERSION_ONLINE, [this](const wxCommandEvent& evt) {
             if (this->plater_ != nullptr && (m_app_updater->get_triggered_by_user() || app_config->get("notify_release") == "all")) {
@@ -1489,13 +2033,18 @@ bool GUI_App::on_init_inner()
                         , _u8L("See Releases page.")
                         , [](wxEvtHandler* evnthndlr) {wxGetApp().open_browser_with_warning_dialog("https://github.com/" SLIC3R_GITHUB "/releases"); return true; }
                     );
-    }
+                }
             }
             });
         Bind(EVT_SLIC3R_APP_DOWNLOAD_PROGRESS, [this](const wxCommandEvent& evt) {
             //lm:This does not force a render. The progress bar only updateswhen the mouse is moved.
             if (this->plater_ != nullptr)
                 this->plater_->get_notification_manager()->set_download_progress_percentage((float)std::stoi(into_u8(evt.GetString())) / 100.f );
+        });
+        Bind(EVT_SLIC3R_APP_DOWNLOAD_NAME, [this](const wxCommandEvent& evt) {
+            //lm:This does not force a render. The progress bar only updateswhen the mouse is moved.
+            if (this->plater_ != nullptr)
+                this->plater_->get_notification_manager()->set_download_progress_text(into_u8(evt.GetString()));
         });
 
         Bind(EVT_SLIC3R_APP_DOWNLOAD_FAILED, [this](const wxCommandEvent& evt) {
@@ -1509,9 +2058,73 @@ bool GUI_App::on_init_inner()
             show_error(nullptr, evt.GetString());
         }); 
 
+        Bind(EVT_SLIC3R_APP_REPLACE_SUCCESS, [this](const wxCommandEvent& evt) {
+                wxString title = wxString(SLIC3R_APP_NAME);
+                title += " - " + _L("upgrade to newer version");
+                // wxMessageDialog becasue we may not have the icons anymore.
+                wxMessageDialog dialog(nullptr,
+                    _L("The new version is installed, do you want to restart now?"),
+                    title,
+                    wxICON_QUESTION | wxOK | wxCANCEL);
+                if (dialog.ShowModal() == wxID_OK) {
+#ifdef _WIN32
+                    //this current work
+                    int saved_project = wxID_NO;
+                    if (this->plater_) {
+                        int saved_project = this->plater_->save_project_if_dirty(
+                            format_wxstr(_L("Closing %1%. Current project is modified."), SLIC3R_APP_NAME));
+                        if (saved_project == wxID_CANCEL) {
+                            return;
+                        }
+                        if (saved_project == wxID_NO && this->plater_->is_presets_dirty()) {
+                            if (!this->check_and_save_current_preset_changes(
+                                    format_wxstr(_L("%1% is closing"), SLIC3R_APP_NAME),
+                                    format_wxstr(_L("Closing %1% while some presets are modified."),
+                                                 SLIC3R_APP_NAME))) {
+                                //cancel
+                                return;
+                            }
+                        }
+                    }
+                    restart_application();
+#else
+                    assert(false);
+#endif
+                }
+        }); 
+        
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
         Bind(EVT_CONFIG_UPDATER_SYNC_DONE, [this](const wxCommandEvent& evt) {
-            this->check_updates(false);
+            check_updates(true);
         });
+#else
+        Bind(EVT_CONFIG_UPDATER_SHOW_DIALOG, [this](const wxCommandEvent& evt) {
+            this->preset_updater->show_synch_window(this->plater(), _L("Managing vendor bundles (hover for more information):"), [](bool){});
+        }); 
+#endif
+        Bind(EVT_WIZARD_SHOW_DIALOG, [this](const wxCommandEvent& evt) {
+            int args = evt.GetInt();
+            int rr_arg = args % 8;
+            ConfigWizard::RunReason reason = ConfigWizard::RunReason::RR_USER;
+            if (rr_arg == int(ConfigWizard::RunReason::RR_DATA_EMPTY)) {
+                reason = ConfigWizard::RunReason::RR_DATA_EMPTY;
+            } else if (rr_arg == int(ConfigWizard::RunReason::RR_DATA_LEGACY)) {
+                reason = ConfigWizard::RunReason::RR_DATA_LEGACY;
+            } else if (rr_arg == int(ConfigWizard::RunReason::RR_DATA_INCOMPAT)) {
+                reason = ConfigWizard::RunReason::RR_DATA_INCOMPAT;
+            }
+            int rvbm_arg = args % 8;
+            RunVendorBundleManage bypass_bundle_install = RunVendorBundleManage::RVBM_IF_EMPTY;
+            if (rr_arg == int(RunVendorBundleManage::RVBM_NEVER)) {
+                bypass_bundle_install = RunVendorBundleManage::RVBM_NEVER;
+            } else if (rr_arg == int(RunVendorBundleManage::RVBM_ALWAYS)) {
+                bypass_bundle_install = RunVendorBundleManage::RVBM_ALWAYS;
+            }
+
+            this->run_wizard(reason, ConfigWizard::SP_WELCOME, bypass_bundle_install);
+        }); 
 
     }
     else {
@@ -1735,6 +2348,7 @@ std::map<ConfigOptionMode, std::string> GUI_App::get_mode_default_palette()
     tag_color_map[ConfigOptionMode::comAdvanced] = "#FFDC00";
     tag_color_map[ConfigOptionMode::comExpert] = "#E70000";
     //get from color.ini
+    std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
     for (Tag app_config->tags()) {
         tag_color_map[tag] = color_hash
     }
@@ -2058,9 +2672,9 @@ void GUI_App::update_fonts(const MainFrame *main_frame)
      */
 	if (main_frame == nullptr)
 		main_frame = this->mainframe;
-    m_normal_font   = main_frame->normal_font();
-    m_small_font    = m_normal_font;
-    m_bold_font     = main_frame->normal_font().Bold();
+    m_small_font.SetPointSize(main_frame->normal_font().GetPointSize());
+    m_bold_font.SetPointSize(main_frame->normal_font().GetPointSize());
+    m_normal_font.SetPointSize(main_frame->normal_font().GetPointSize());
     m_link_font     = m_bold_font.Underlined();
     m_em_unit       = main_frame->em_unit();
     m_code_font.SetPointSize(m_normal_font.GetPointSize());
@@ -2161,7 +2775,7 @@ const std::string GUI_App::get_html_bg_color(wxWindow* html_parent)
 std::string GUI_App::get_first_mode_btn_color(ConfigOptionMode mode_id) const
 {
     assert(0 <= size_t(mode_id));
-                           
+    std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
     for (const AppConfig::Tag& tag : get_app_config()->tags()) {
         // get the first good tag.
         if ((tag.tag & mode_id) == tag.tag) {
@@ -2174,9 +2788,11 @@ std::string GUI_App::get_first_mode_btn_color(ConfigOptionMode mode_id) const
 std::string GUI_App::get_last_mode_btn_color(ConfigOptionMode mode_id) const
 {
     assert(0 <= size_t(mode_id));
-    assert(size_t(mode_id)< get_app_config()->tags().size());
-    for (size_t idx_p1 = get_app_config()->tags().size(); idx_p1 > 0; --idx_p1) {
-        const AppConfig::Tag& tag = get_app_config()->tags()[idx_p1-1];
+    std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
+    const std::vector<AppConfig::Tag> &tags = get_app_config()->tags();
+    assert(size_t(mode_id) < tags.size());
+    for (size_t idx_p1 = tags.size() - 1; idx_p1 < tags.size(); --idx_p1) {
+        const AppConfig::Tag& tag = tags[idx_p1];
         // get the first good tag.
         if ((tag.tag & mode_id) == tag.tag) {
             // store the pointer so we can return a valid reference.
@@ -2191,6 +2807,7 @@ std::map<ConfigOptionMode, wxColour> GUI_App::get_mode_palette() const
 {
     std::map<ConfigOptionMode, wxColour> ret_map;
     //if(size_t(mode_id) < m_mode_palette.size()
+    std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
     for (const AppConfig::Tag& tag : get_app_config()->tags()) {
         ret_map[tag.tag] = wxColor(tag.color_hash);
     }
@@ -2307,6 +2924,10 @@ void GUI_App::check_printer_presets()
 
 void GUI_App::recreate_GUI(const wxString& msg_name)
 {
+    // The dialog of the inputs of an export is a modal child of the main window, which is about to be destroyed: wait for it.
+    if (mainframe->plater()->close_export_inputs_dialog([this, msg_name]() { recreate_GUI(msg_name); }))
+        return;
+
     m_is_recreating_gui = true;
 
     mainframe->shutdown();
@@ -2508,6 +3129,25 @@ void GUI_App::force_colors_update()
 }
 #endif //_WIN32
 
+void GUI_App::apply_repository_archive_download_timeout()
+{
+    constexpr int default_timeout_minutes = 5;
+    constexpr int maximum_timeout_minutes = 120;
+
+    // Preferences validate this range, but AppConfig may have been edited by
+    // hand. Falling back keeps every archive request finite and predictable.
+    int timeout_minutes = app_config == nullptr ? default_timeout_minutes :
+        atoi(app_config->get("repository_archive_download_timeout_minutes").c_str());
+    if (timeout_minutes < 1 || timeout_minutes > maximum_timeout_minutes)
+        timeout_minutes = default_timeout_minutes;
+
+    const std::chrono::seconds timeout = std::chrono::minutes(timeout_minutes);
+    if (preset_updater != nullptr)
+        preset_updater->set_archive_download_timeout(timeout);
+    if (plugin_updater != nullptr)
+        plugin_updater->set_archive_download_timeout(timeout);
+}
+
 // Called after the Preferences dialog is closed and the program settings are saved.
 // Update the UI based on the current preferences.
 void GUI_App::update_ui_from_settings()
@@ -2555,16 +3195,20 @@ void GUI_App::persist_window_geometry(wxTopLevelWindow *window, bool default_max
     });
 }
 
-void GUI_App::load_project(wxWindow *parent, wxString& input_file) const
+bool GUI_App::load_project(wxWindow *parent, wxString& input_file) const
 {
     input_file.Clear();
     wxFileDialog dialog(parent ? parent : GetTopWindow(),
         _L("Choose one file (3MF/AMF):"),
         app_config->get_last_dir(), "",
-        file_wildcards(FT_PROJECT), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        file_wildcards(FT_PROJECT)+ "|" + file_wildcards(FT_3MF_UNKBAKE), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 
-    if (dialog.ShowModal() == wxID_OK)
+    bool unbake_trsf = false;
+    if (dialog.ShowModal() == wxID_OK) {
         input_file = dialog.GetPath();
+        unbake_trsf = dialog.GetCurrentlySelectedFilterIndex() == 1;
+    }
+    return unbake_trsf;
 }
 
 void GUI_App::import_model(wxWindow *parent, wxArrayString& input_files) const
@@ -2577,6 +3221,21 @@ void GUI_App::import_model(wxWindow *parent, wxArrayString& input_files) const
 
     if (dialog.ShowModal() == wxID_OK)
         dialog.GetPaths(input_files);
+}
+
+void GUI_App::import_model_hueforge(wxWindow *parent, wxString& input_file) const {
+
+    // Clear the input file before importing
+    input_file.Clear();
+
+    // Open dialog to select the .HFP file
+    wxFileDialog dialog(parent ? parent : GetTopWindow(),
+            _L("Choose your modifier file (HFP):"),
+            from_u8(app_config->get_last_dir()), "",
+            file_wildcards(FT_HFP), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+
+       if (dialog.ShowModal() == wxID_OK)
+           input_file = dialog.GetPath();
 }
 
 void GUI_App::import_zip(wxWindow* parent, wxString& input_file) const
@@ -2763,6 +3422,7 @@ bool GUI_App::select_language()
             //    m_wxLocale->GetCanonicalName()
             // 3) new_language_info->CanonicalName is a safe bet. It points to a valid dictionary name.
 			app_config->set("translation_language", new_language_info->CanonicalName.ToUTF8().data());            
+            update_config_option_translations();
     		return true;
     	}
     }
@@ -2785,6 +3445,15 @@ bool GUI_App::load_language(wxString language, bool initial)
     if (initial) {
     	// There is a static list of lookup path prefixes in wxWidgets. Add ours.
 	    wxFileTranslationsLoader::AddCatalogLookupPathPrefix(from_u8(localization_dir()));
+
+        // External plugin catalogs are registered while their packages load,
+        // before the GUI creates wxLocale. wx keeps lookup paths globally, so
+        // add each directory once and only select catalogs after the language
+        // is known below.
+        std::set<std::string> plugin_locale_directories;
+        for (const Orchestrator::TranslationCatalog &catalog : Orchestrator::instance().translation_catalogs())
+            if (plugin_locale_directories.insert(catalog.locale_directory).second)
+                wxFileTranslationsLoader::AddCatalogLookupPathPrefix(from_u8(catalog.locale_directory));
     	// Get the active language from PrusaSlicer.ini, or empty string if the key does not exist.
         language = app_config->get("translation_language");
         if (! language.empty())
@@ -2914,11 +3583,33 @@ bool GUI_App::load_language(wxString language, bool initial)
     // to load possibly different dictionary, for example, load Czech dictionary for Slovak language.
     wxTranslations::Get()->SetLanguage(language_dict);
     m_wxLocale->AddCatalog(SLIC3R_APP_KEY);
+    for (const Orchestrator::TranslationCatalog &catalog : Orchestrator::instance().translation_catalogs())
+        if (!m_wxLocale->AddCatalog(from_u8(catalog.domain)))
+            BOOST_LOG_TRIVIAL(trace) << "No translation catalog for plugin domain '" << catalog.domain
+                                     << "' in the selected language.";
     m_imgui->set_language(into_u8(language_info->CanonicalName));
     //FIXME This is a temporary workaround, the correct solution is to switch to "C" locale during file import / export only.
     //wxSetlocale(LC_NUMERIC, "C");
     Preset::update_suffix_modified(format(" (%1%)", _L("modified")));
 	return true;
+}
+
+void GUI_App::update_config_option_translations()
+{
+    // Fill the translated label / full_label / tooltip and enum labels stored in
+    // the configuration definitions. Plugin definitions use their own
+    // translation_domain; a domain without a loaded catalog keeps the raw text.
+    PrintConfigDef::update_definition_translations(
+        [](const std::string &text, const std::string &domain) {
+            return I18N::translate_utf8_in_domain(text, domain);
+        });
+
+    // The explanation vocabulary and the cached explanation texts depend on the
+    // language too.
+    update_gui_rule_texts([](const std::string &text) {
+        return I18N::translate_utf8_in_domain(text, std::string());
+    });
+    Orchestrator::instance().gui_rules().invalidate_explanations();
 }
 
 Tab* GUI_App::get_tab(Preset::Type type, bool only_completed)
@@ -2953,10 +3644,10 @@ bool GUI_App::save_mode(const ConfigOptionMode mode)
 {
 
     auto can_switch_to_simple = [](Model& model) {
-        for (const ModelObject* model_object : model.objects)
+        for (const ModelObject* model_object : model.object_ptrs())
             if (model_object->volumes.size() > 1) {
                 for (size_t i = 1; i < model_object->volumes.size(); ++i)
-                    if (!model_object->volumes[i]->is_support_modifier())
+                    if (!model_object->volumes[i]->is_support_volume())
                         return false;
             }
         return true;
@@ -3000,25 +3691,61 @@ void GUI_App::update_mode()
     plater()->canvas3D()->update_gizmos_on_off_state();
 }
 
+std::string GUI_App::create_configuration_snapshot(wxWindow *parent)
+{
+    const wxString action_name = _L("Taking a configuration snapshot");
+    if (!check_and_save_current_preset_changes(
+            action_name,
+            _L("Some presets are modified and the unsaved changes will not be captured by the configuration snapshot."),
+            false, true))
+        return {};
+
+    wxTextEntryDialog dialog(parent, action_name, _L("Snapshot name"));
+    UpdateDlgDarkUI(&dialog);
+
+    // Applying the font only to the top-level dialog does not update the
+    // native children created by wxTextEntryDialog.
+    for (wxWindow *child : dialog.GetChildren())
+        child->SetFont(normal_font());
+
+    if (dialog.ShowModal() != wxID_OK)
+        return {};
+
+    const Config::Snapshot *snapshot = Config::take_config_snapshot_report_error(
+        *app_config, Config::Snapshot::SNAPSHOT_USER, dialog.GetValue().ToUTF8().data());
+    if (snapshot == nullptr)
+        return {};
+
+    app_config->set("on_snapshot", snapshot->id);
+    return snapshot->id;
+}
+
 void GUI_App::add_config_menu(wxMenuBar *menu)
 {
     auto local_menu = new wxMenu();
-    wxWindowID config_id_base = wxWindow::NewControlId(int(ConfigMenuCnt + Slic3r::GUI::get_app_config()->tags().size()*2));
+    wxWindowID config_id_base = wxWindow::NewControlId(int(ConfigMenuCnt + Slic3r::GUI::get_app_config()->tags().size() * 2));
 
     const wxString config_wizard_name = _(ConfigWizard::name(true));
     const wxString config_wizard_tooltip = from_u8((boost::format(_u8L("Run %s")) % config_wizard_name).str());
     // Cmd+, is standard on OS X - what about other operating systems?
     if (is_editor()) {
+        local_menu->Append(
+            config_id_base + ConfigMenuUpdateConf, _L("Install and upgrade &Vendor bundles") + dots,
+            _L("Check for vendor bundle updates, and choose which version is installed and available in the wizard"));
         local_menu->Append(config_id_base + ConfigMenuWizard, config_wizard_name + dots, config_wizard_tooltip);
         local_menu->Append(config_id_base + ConfigMenuSnapshots, _L("&Configuration Snapshots") + dots, _L("Inspect / activate configuration snapshots"));
-        local_menu->Append(config_id_base + ConfigMenuTakeSnapshot, _L("Take Configuration &Snapshot"), _L("Capture a configuration snapshot"));
-        local_menu->Append(config_id_base + ConfigMenuUpdateConf, _L("Check for Configuration Updates"), _L("Check for configuration updates"));
-        local_menu->Append(config_id_base + ConfigMenuUpdateApp, _L("Check for Application Updates"), _L("Check for new version of application"));
+        local_menu->Append(config_id_base + ConfigMenuUpdateApp, _L("Check for &Application Updates"), _L("Check for new version of application"));
 #if defined(__linux__) && defined(SLIC3R_DESKTOP_INTEGRATION) 
         //if (DesktopIntegrationDialog::integration_possible())
         local_menu->Append(config_id_base + ConfigMenuDesktopIntegration, _L("Desktop Integration"), _L("Desktop Integration"));    
 #endif //(__linux__) && defined(SLIC3R_DESKTOP_INTEGRATION)        
         local_menu->AppendSeparator();
+    }
+    if (is_editor()) {
+        local_menu->Append(config_id_base + ConfigMenuPlugins, _L("Plugins") + dots,
+                           _L("Choose which loaded plugins are active"));
+        local_menu->Append(config_id_base + ConfigMenuPluginUpdates, _L("Plugin Package Manager") + dots,
+                           _L("Install and update plugin packages"));
     }
     local_menu->Append(config_id_base + ConfigMenuPreferences, _L("&Preferences") + dots +
 #ifdef __APPLE__
@@ -3033,6 +3760,7 @@ void GUI_App::add_config_menu(wxMenuBar *menu)
         local_menu->AppendSeparator();
         mode_menu = new wxMenu();
         int config_menu_idx = 0;
+        std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
         for (const AppConfig::Tag& tag : Slic3r::GUI::get_app_config()->tags()) {
             mode_menu->AppendCheckItem(config_id_base + ConfigMenuCnt + config_menu_idx, _(tag.name), _(tag.description));
             Bind(wxEVT_UPDATE_UI, [this, tag](wxUpdateUIEvent& evt) { evt.Check((get_mode() & tag.tag) == tag.tag); }, config_id_base + ConfigMenuCnt + config_menu_idx);
@@ -3065,65 +3793,84 @@ void GUI_App::add_config_menu(wxMenuBar *menu)
         case ConfigMenuWizard:
             run_wizard(ConfigWizard::RR_USER);
             break;
-		case ConfigMenuUpdateConf:
-			check_updates(true);
-			break;
+        case ConfigMenuUpdateConf:
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
+            check_updates(true);
+#else
+            assert(this->preset_updater);
+            if (this->preset_updater) {
+                this->preset_updater->set_installed_vendors(preset_bundle.get());
+                this->preset_updater->reload_all_vendors();
+                this->preset_updater->show_synch_window(
+                    this->plater(), _L("Managing vendor bundles (hover for more information):"), [](bool) {});
+            }
+#endif
+            break;
         case ConfigMenuUpdateApp:
             app_version_check(true);
             break;
+        case ConfigMenuPlugins:
+        {
+            PluginConfigDialog dialog(mainframe);
+            UpdateDlgDarkUI(&dialog);
+            dialog.ShowModal();
+            break;
+        }
+        case ConfigMenuPluginUpdates:
+        {
+            if (plugin_updater != nullptr) {
+                // The dialog applies its theme before its installation-status
+                // colours; a second theme pass here would erase those colours.
+                PluginUpdateDialog dialog(mainframe, *plugin_updater);
+                dialog.ShowModal();
+            }
+            break;
+        }
 #ifdef __linux__
         case ConfigMenuDesktopIntegration:
             show_desktop_integration_dialog();
             break;
 #endif
-        case ConfigMenuTakeSnapshot:
-            // Take a configuration snapshot.
-            if (wxString action_name = _L("Taking a configuration snapshot");
-                check_and_save_current_preset_changes(action_name, _L("Some presets are modified and the unsaved changes will not be captured by the configuration snapshot."), false, true)) {
-                wxTextEntryDialog dlg(nullptr, action_name, _L("Snapshot name"));
-                UpdateDlgDarkUI(&dlg);
-                
-                // set current normal font for dialog children, 
-                // because of just dlg.SetFont(normal_font()) has no result;
-                for (auto child : dlg.GetChildren())
-                    child->SetFont(normal_font());
-
-                if (dlg.ShowModal() == wxID_OK)
-                    if (const Config::Snapshot *snapshot = Config::take_config_snapshot_report_error(
-                            *app_config, Config::Snapshot::SNAPSHOT_USER, dlg.GetValue().ToUTF8().data());
-                        snapshot != nullptr)
-                        app_config->set("on_snapshot", snapshot->id);
-            }
-            break;
         case ConfigMenuSnapshots:
-            if (check_and_save_current_preset_changes(_L("Loading a configuration snapshot"), "", false)) {
-                std::string on_snapshot;
-                if (Config::SnapshotDB::singleton().is_on_snapshot(*app_config))
-                    on_snapshot = app_config->get("on_snapshot");
-                ConfigSnapshotDialog dlg(Slic3r::GUI::Config::SnapshotDB::singleton(), on_snapshot);
-                dlg.ShowModal();
-                if (!dlg.snapshot_to_activate().empty()) {
-                    if (! Config::SnapshotDB::singleton().is_on_snapshot(*app_config) && 
-                        ! Config::take_config_snapshot_cancel_on_error(*app_config, Config::Snapshot::SNAPSHOT_BEFORE_ROLLBACK, "",
-                                GUI::format(_L("Continue to activate a configuration snapshot %1%?"), dlg.snapshot_to_activate())))
-                        break;
-                    try {
-                        app_config->set("on_snapshot", Config::SnapshotDB::singleton().restore_snapshot(dlg.snapshot_to_activate(), *app_config).id);
-                        // Enable substitutions, log both user and system substitutions. There should not be any substitutions performed when loading system
-                        // presets because compatibility of profiles shall be verified using the min_slic3r_version keys in config index, but users
-                        // are known to be creative and mess with the config files in various ways.
-                        if (PresetsConfigSubstitutions all_substitutions = preset_bundle->load_presets(*app_config, ForwardCompatibilitySubstitutionRule::Enable);
-                            ! all_substitutions.empty())
-                            show_substitutions_info(all_substitutions);
+        {
+            // Opening the manager only inspects snapshots. Defer the modified-
+            // preset confirmation until the user requests an actual restore;
+            // snapshot creation has its own confirmation and capture rules.
+            std::string on_snapshot;
+            if (Config::SnapshotDB::singleton().is_on_snapshot(*app_config))
+                on_snapshot = app_config->get("on_snapshot");
+            ConfigSnapshotDialog dlg(
+                Slic3r::GUI::Config::SnapshotDB::singleton(), on_snapshot,
+                [this](wxWindow *parent) { return create_configuration_snapshot(parent); },
+                [this]() {
+                    return check_and_save_current_preset_changes(
+                        _L("Loading a configuration snapshot"), "", false);
+                });
+            dlg.ShowModal();
+            if (!dlg.snapshot_to_activate().empty()) {
+                if (! Config::SnapshotDB::singleton().is_on_snapshot(*app_config) &&
+                    ! Config::take_config_snapshot_cancel_on_error(*app_config, Config::Snapshot::SNAPSHOT_BEFORE_ROLLBACK, "",
+                            GUI::format(_L("Continue to activate a configuration snapshot %1%?"), dlg.snapshot_to_activate())))
+                    break;
+                try {
+                    app_config->set("on_snapshot", Config::SnapshotDB::singleton().restore_snapshot(dlg.snapshot_to_activate(), *app_config).id);
+                    // Enable substitutions, log both user and system substitutions. There should not be any substitutions performed when loading system
+                    // presets because compatibility of profiles shall be verified using the min_slic3r_version keys in config index, but users
+                    // are known to be creative and mess with the config files in various ways.
+                    if (PresetsConfigSubstitutions all_substitutions = preset_bundle->load_presets(*app_config, ForwardCompatibilitySubstitutionRule::Enable);
+                        ! all_substitutions.empty())
+                        show_substitutions_info(all_substitutions);
 
-                        // Load the currently selected preset into the GUI, update the preset selection box.
-                        load_current_presets();
-                    } catch (std::exception &ex) {
-                        GUI::show_error(nullptr, _L("Failed to activate configuration snapshot.") + "\n" + into_u8(ex.what()));
-                    }
+                    // Load the currently selected preset into the GUI, update the preset selection box.
+                    load_current_presets();
+                } catch (std::exception &ex) {
+                    GUI::show_error(nullptr, _L("Failed to activate configuration snapshot.") + "\n" + into_u8(ex.what()));
                 }
             }
             break;
+        }
         case ConfigMenuPreferences:
         {
             open_preferences();
@@ -3178,6 +3925,7 @@ void GUI_App::add_config_menu(wxMenuBar *menu)
     using std::placeholders::_1;
 
     if (mode_menu != nullptr) {
+        std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
         auto modefn = [this](ConfigOptionMode mode, wxCommandEvent&) { if (get_mode() != mode) save_mode(mode); };
         int config_menu_idx = 0;
         for (const AppConfig::Tag& tag : Slic3r::GUI::get_app_config()->tags()) {
@@ -3695,10 +4443,13 @@ bool GUI_App::may_switch_to_SLA_preset(const wxString& caption)
     return true;
 }
 
-bool GUI_App::run_wizard(ConfigWizard::RunReason reason, ConfigWizard::StartPage start_page)
+bool GUI_App::run_wizard(ConfigWizard::RunReason reason, ConfigWizard::StartPage start_page, RunVendorBundleManage bypass_bundle_install /*= RVBM_IF_EMPTY*/)
 {
     wxCHECK_MSG(mainframe != nullptr, false, "Internal error: Main frame not created / null");
-
+    
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
     if (reason == ConfigWizard::RR_USER) {
         // Cancel sync before starting wizard to prevent two downloads at same time
         preset_updater->cancel_sync();
@@ -3706,8 +4457,60 @@ bool GUI_App::run_wizard(ConfigWizard::RunReason reason, ConfigWizard::StartPage
         if (preset_updater->config_update(app_config->orig_version(), PresetUpdater::UpdateParams::FORCED_BEFORE_WIZARD) == PresetUpdater::R_ALL_CANCELED)
             return false;
     }
+#endif
+#ifndef ALLOW_PRUSA_FIRST
+    // if nothing installed, show the installation dialog first
+    if (bypass_bundle_install == RVBM_ALWAYS ||
+        (bypass_bundle_install == RVBM_IF_EMPTY && this->preset_updater->count_installed() == 0)) {
+        this->preset_updater->show_synch_window(
+            this->mainframe,
+            (this->preset_updater->count_installed() ? _L("You don't have any vendor configuration bundles installed yet.") : wxString()) +
+            _L("\nOnly installed bundles will appear in the wizard. "
+               "\nTo use the vendor bundles that are useful to you, install them first in this dialog. "
+               "\nHover over this text for more information."),
+            [&](bool is_ok) { if (is_ok) run_wizard(reason, start_page, RunVendorBundleManage::RVBM_NEVER); });
+        return false;
+    }
+#else //ALLOW_PRUSA_FIRST
+    if (this->preset_updater->count_installed() == 0 && bypass_bundle_install != RVBM_NEVER) {
+        this->preset_updater->reload_all_vendors();
+        // don't run the bundle manager but just install the vendor version
+        this->preset_updater->sync_async([this, reason, start_page](int update_count) {
+            bool found;
+            const std::vector<VendorSync> vendors = this->preset_updater->vendors();
+            for (const VendorSync &vendor : vendors) {
+                if (vendor.profile.id == ALLOW_PRUSA_FIRST) {
+                    found = true;
+                    const VendorAvailable *best = vendor.best_available();
+                    if (best != nullptr) {
+                        this->preset_updater->install_vendor(ALLOW_PRUSA_FIRST, *best,
+                                                             [this, reason, start_page](const std::string &error_msg) {
+                                                                 run_wizard(reason, start_page,
+                                                                            RunVendorBundleManage::RVBM_NEVER);
+                                                             });
+                    } else {
+                        //TODO: failsafe
+                        for (auto &vendor_loc : vendor.available_profiles) {
+                            if (vendor_loc.local_file.find(Slic3r::resources_dir()) != std::string::npos) {
+                                this->preset_updater->install_vendor(ALLOW_PRUSA_FIRST, vendor_loc,
+                                                                     [this, reason,
+                                                                      start_page](const std::string &error_msg) {
+                                                                         run_wizard(reason, start_page,
+                                                                                    RunVendorBundleManage::RVBM_NEVER);
+                                                                     });
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            assert(found);
+        });
+        return false;
+    }
+#endif
 
-    
     ConfigWizard *wizard = nullptr;
     {
         wxBusyCursor wait;
@@ -3925,7 +4728,222 @@ bool GUI_App::config_wizard_startup()
     return false;
 }
 
-bool GUI_App::check_updates(const bool verbose)
+void GUI_App::prepare_plugin_updates_on_startup()
+{
+    if (plugin_updater == nullptr || plater_ == nullptr || is_gcode_viewer())
+        return;
+
+    const std::string frequency = app_config->get("plugin_update_background_check");
+    std::time_t interval_seconds = 24 * 60 * 60;
+    if (frequency == "hourly")
+        interval_seconds = 60 * 60;
+    else if (frequency == "weekly")
+        interval_seconds = 7 * 24 * 60 * 60;
+    else if (frequency == "monthly")
+        interval_seconds = 30 * 24 * 60 * 60;
+
+    // The timestamp records completed automatic attempts. Before the next
+    // deadline the updater still inspects compatible packages already cached.
+    const std::time_t now = std::time(nullptr);
+    const std::time_t last_check = static_cast<std::time_t>(
+        std::atoll(app_config->get("plugin_update_background_check_last_epoch").c_str()));
+    const bool frequency_enabled = frequency != "never";
+    const bool allow_network = frequency_enabled &&
+        (last_check <= 0 || now < last_check || now - last_check >= interval_seconds);
+    const std::time_t check_started = allow_network ? now : 0;
+    plugin_updater->prepare_updates(
+        allow_network,
+        [this, check_started](PluginUpdatePreparationResult result) mutable {
+            CallAfter([this, check_started, result = std::move(result)] {
+                if (check_started > 0 && result.operation_error.succeeded()) {
+                    app_config->set("plugin_update_background_check_last_epoch",
+                                    std::to_string(static_cast<long long>(check_started)));
+                    app_config->save();
+                }
+                if (!result.operation_error.succeeded())
+                    BOOST_LOG_TRIVIAL(warning) << "Plugin update preparation failed: "
+                                               << format_updater_error(result.operation_error);
+                for (const auto &[package_id, error] : result.package_errors)
+                    BOOST_LOG_TRIVIAL(warning) << "Cannot prepare update for plugin package '"
+                                               << package_id << "': " << format_updater_error(error);
+                const std::map<std::string, std::string> update_versions =
+                    plugin_updater->available_update_versions();
+                const std::map<std::string, std::string> dismissed =
+                    app_config->has_section("dismissed_plugin_updates") ?
+                        app_config->get_section("dismissed_plugin_updates") :
+                        std::map<std::string, std::string>();
+                if (has_new_plugin_package_updates(update_versions, dismissed))
+                    show_plugin_updates_notification(update_versions);
+            });
+        });
+}
+
+void GUI_App::show_plugin_updates_notification(
+    const std::map<std::string, std::string> &update_versions)
+{
+    const size_t update_count = update_versions.size();
+    if (plater_ == nullptr || update_count == 0)
+        return;
+
+    const std::string message = update_count == 1 ?
+        _u8L("One plugin package update is available.") :
+        Slic3r::format(_u8L("%1% plugin package updates are available."), update_count);
+    plater_->get_notification_manager()->push_notification_with_two_actions(
+        NotificationType::PluginUpdatesAvailable,
+        NotificationManager::NotificationLevel::ImportantNotificationLevel,
+        message,
+        _u8L("Update all"),
+        [this](wxEvtHandler *) {
+            CallAfter([this] { install_all_plugin_updates(); });
+            return true;
+        },
+        _u8L("Open Plugin Package Manager"),
+        [this](wxEvtHandler *) {
+            CallAfter([this] { open_plugin_package_manager(); });
+            return true;
+        },
+        [this, update_versions] {
+            // Replace the snapshot rather than accumulating entries: removed
+            // offers stay ignored, while a new package or higher version will
+            // make the next startup notification eligible again.
+            app_config->set_section("dismissed_plugin_updates", update_versions);
+            app_config->save();
+        });
+}
+
+void GUI_App::install_all_plugin_updates()
+{
+    if (plugin_updater == nullptr || plater_ == nullptr)
+        return;
+
+    plater_->get_notification_manager()->push_notification(
+        NotificationType::PluginUpdatesProgress,
+        NotificationManager::NotificationLevel::ImportantNotificationLevel,
+        _u8L("Preparing plugin package updates..."));
+    plugin_updater->install_all_updates(
+        [this](PluginUpdateBatchResult result) mutable {
+            CallAfter([this, result = std::move(result)] {
+                if (plater_ == nullptr)
+                    return;
+                NotificationManager *manager = plater_->get_notification_manager();
+                manager->close_notification_of_type(NotificationType::PluginUpdatesProgress);
+
+                const size_t failure_count = result.package_errors.size() +
+                    (result.operation_error.succeeded() ? 0 : 1);
+                std::string message;
+                NotificationManager::NotificationLevel level =
+                    NotificationManager::NotificationLevel::ImportantNotificationLevel;
+                if (failure_count == 0) {
+                    if (result.scheduled_packages.empty()) {
+                        message = _u8L("No plugin package updates remain available.");
+                    } else {
+                        message = result.scheduled_packages.size() == 1 ?
+                            _u8L("One plugin package update will be installed after restarting the application.") :
+                            Slic3r::format(
+                                _u8L("%1% plugin package updates will be installed after restarting the application."),
+                                result.scheduled_packages.size());
+                    }
+                } else {
+                    level = NotificationManager::NotificationLevel::WarningNotificationLevel;
+                    message = Slic3r::format(
+                        _u8L("%1% plugin package updates were scheduled and %2% failed. Open the package manager to retry."),
+                        result.scheduled_packages.size(), failure_count);
+                    if (!result.operation_error.succeeded())
+                        BOOST_LOG_TRIVIAL(error) << "Plugin batch update failed: "
+                                                 << format_updater_error(result.operation_error);
+                    for (const auto &[package_id, error] : result.package_errors)
+                        BOOST_LOG_TRIVIAL(error) << "Cannot schedule update for plugin package '"
+                                                 << package_id << "': " << format_updater_error(error);
+                }
+                std::string action_text = _u8L("Open Plugin Package Manager");
+                std::function<bool(wxEvtHandler *)> action_callback = [this](wxEvtHandler *) {
+                    CallAfter([this] { open_plugin_package_manager(); });
+                    return true;
+                };
+                if (failure_count == 0 && !result.scheduled_packages.empty()) {
+                    action_text = _u8L("Restart now");
+                    action_callback = [this](wxEvtHandler *) {
+                        CallAfter([this] { restart_after_plugin_updates(); });
+                        return true;
+                    };
+                }
+                manager->push_notification(
+                    NotificationType::PluginUpdatesResult,
+                    level,
+                    message,
+                    action_text,
+                    std::move(action_callback));
+            });
+        });
+}
+
+void GUI_App::open_plugin_package_manager()
+{
+    if (plugin_updater == nullptr || mainframe == nullptr)
+        return;
+
+    PluginUpdateDialog dialog(mainframe, *plugin_updater);
+    dialog.ShowModal();
+}
+
+bool GUI_App::restart_after_plugin_updates()
+{
+    if (mainframe == nullptr)
+        return false;
+
+    // Match the package manager's restart guard so applying updates never
+    // discards an edited project or unsaved preset changes.
+    if (plater_ != nullptr) {
+        const int saved_project = plater_->save_project_if_dirty(
+            format_wxstr(_L("Closing %1%. Current project is modified."), SLIC3R_APP_NAME));
+        if (saved_project == wxID_CANCEL)
+            return false;
+        if (saved_project == wxID_NO && plater_->is_presets_dirty() &&
+            !check_and_save_current_preset_changes(
+                format_wxstr(_L("Closing %1%"), SLIC3R_APP_NAME),
+                format_wxstr(_L("Closing %1% while some presets are modified."), SLIC3R_APP_NAME)))
+            return false;
+    }
+
+    return restart_application();
+}
+
+bool GUI_App::restart_application()
+{
+    if (mainframe == nullptr)
+        return false;
+
+    std::vector<std::string> command_line = restart_command_line();
+    if (command_line.empty()) {
+        show_error(mainframe, _L("Cannot restart the application because its executable is missing or is not a regular file."));
+        return false;
+    }
+
+    // Reuse the saved file only if it is still available and the plate is unmodified.
+    if (Plater *current_plater = plater(); current_plater && !current_plater->model().objects().empty()) {
+        wxString project_path = current_plater->get_project_file_path();
+        boost::system::error_code error;
+        if (project_path.empty() || current_plater->is_project_dirty() ||
+            !boost::filesystem::is_regular_file(into_path(project_path), error)) {
+            const boost::filesystem::path temporary_project = into_path(wxStandardPaths::Get().GetTempDir())
+                / boost::filesystem::unique_path("superslicer-restart-%%%%-%%%%-%%%%-%%%%.3mf");
+            if (!current_plater->export_3mf(temporary_project))
+                return false;
+            project_path = current_plater->get_project_file_path();
+        }
+        command_line.emplace_back("--open-project");
+        command_line.emplace_back(into_u8(project_path));
+    }
+
+    m_restart_command_line = std::move(command_line);
+    mainframe->Close(true);
+    return true;
+}
+
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
+bool GUI_App::check_updates(const bool verbose, int nb_updates)
 {	
 	PresetUpdater::UpdateResult updater_result;
 	try {
@@ -3949,6 +4967,18 @@ bool GUI_App::check_updates(const bool verbose)
     // Applicaiton will continue.
     return true;
 }
+#else
+bool GUI_App::check_updates(const bool verbose, int nb_updates) {
+    if (nb_updates > 0) {
+        // Show notification
+        GUI::wxGetApp().plater()->get_notification_manager()
+            ->push_notification(GUI::NotificationType::PresetUpdateAvailable,
+                                Slic3r::format(_u8L("%1% configurations update are available."), nb_updates));
+    }
+    // Applicaiton will continue.
+    return true;
+}
+#endif
 
 bool GUI_App::open_browser_with_warning_dialog(const wxString& url,  wxWindow* parent/* = nullptr*/, bool allow_remember_choice/* = true*/, int flags/* = 0*/)
 {
@@ -4044,20 +5074,26 @@ void GUI_App::associate_bgcode_files()
 
 void GUI_App::on_version_read(wxCommandEvent& evt)
 {
-    app_config->set("version_online", into_u8(evt.GetString()));
     std::string opt = app_config->get("notify_release");
-    if (this->plater_ == nullptr || (!m_app_updater->get_triggered_by_user() && opt != "all" && opt != "release")) {
+    std::optional<Semver> version_online = Semver::parse(into_u8(evt.GetString()));
+    if (!version_online || this->plater_ == nullptr) {
+        return;
+    } else if (!m_app_updater->get_triggered_by_user() &&
+               (opt == "none" || (opt == "release" && version_online->prerelease()))) {
         BOOST_LOG_TRIVIAL(info) << "Version online: " << evt.GetString() << ". User does not wish to be notified.";
         return;
     }
-    if (*Semver::parse(SLIC3R_VERSION_FULL) >= *Semver::parse(into_u8(evt.GetString()))) {
+    std::optional<Semver> lastest_download = Semver::parse(app_config->get("version_online_seen"));
+    std::optional<Semver> current_version = Semver::parse(SLIC3R_VERSION_FULL);
+    assert(current_version);
+    if (*version_online <= *current_version || (lastest_download && *version_online <= *lastest_download)) {
         if (m_app_updater->get_triggered_by_user())
         {
-            std::string text = (*Semver::parse(into_u8(evt.GetString())) == Semver()) 
+            std::string text = (*version_online == Semver()) 
                 ? _u8L("Check for application update has failed.")
                 : Slic3r::format(_u8L("You are currently running the latest released version %1%."), evt.GetString());
 
-            if (*Semver::parse(SLIC3R_VERSION) > *Semver::parse(into_u8(evt.GetString())))
+            if (*Semver::parse(SLIC3R_VERSION) > *version_online)
                 text = Slic3r::format(_u8L("There are no new released versions online. The latest release version is %1%."), evt.GetString());
 
             this->plater_->get_notification_manager()->push_version_notification(NotificationType::NoNewReleaseAvailable
@@ -4086,11 +5122,11 @@ void GUI_App::on_version_read(wxCommandEvent& evt)
 void GUI_App::app_updater(bool from_user)
 {
     DownloadAppData app_data = m_app_updater->get_app_data();
-
-    if (from_user && (!app_data.version || *app_data.version <= *Semver::parse(SLIC3R_VERSION)))
+    Semver current_version = *Semver::parse(SLIC3R_VERSION_FULL);
+    if (from_user && (app_data.version <= current_version || app_data.url.empty()))
     {
         BOOST_LOG_TRIVIAL(info) << "There is no newer version online.";
-        MsgNoAppUpdates no_update_dialog;
+        MsgNoAppUpdates no_update_dialog; 
         no_update_dialog.ShowModal();
         return;
 
@@ -4099,28 +5135,37 @@ void GUI_App::app_updater(bool from_user)
     assert(!app_data.url.empty());
     assert(!app_data.target_path.empty());
 
+    if (app_data.url.empty() || app_data.target_path.empty()) {
+        return;
+    }
+
     // dialog with new version info
-    AppUpdateAvailableDialog dialog(*Semver::parse(SLIC3R_VERSION), *app_data.version, from_user);
+    AppUpdateAvailableDialog dialog(current_version, app_data.version, from_user);
     auto dialog_result = dialog.ShowModal();
     // checkbox "do not show again"
     if (dialog.disable_version_check()) {
         app_config->set("notify_release", "none");
+        app_config->set("version_online_seen", "");
     }
     // Doesn't wish to update
     if (dialog_result != wxID_OK) {
+        if (dialog_result == wxID_NO) {
+            app_config->set("version_online_seen", app_data.version.to_string());
+        }
         return;
     }
     // dialog with new version download (installer or app dependent on system) including path selection
-    AppUpdateDownloadDialog dwnld_dlg(*app_data.version, app_data.target_path);
+    AppUpdateDownloadDialog dwnld_dlg(app_data.version, app_data.target_path);
     dialog_result = dwnld_dlg.ShowModal();
     //  Doesn't wish to download
     if (dialog_result != wxID_OK) {
         return;
     }
-    app_data.target_path =dwnld_dlg.get_download_path();
+    app_data.target_path = dwnld_dlg.get_download_path();
     // start download
     this->plater_->get_notification_manager()->push_download_progress_notification(GUI::format(_L("Downloading %1%"), app_data.target_path.filename().string()), std::bind(&AppUpdater::cancel_callback, this->m_app_updater.get()));
     app_data.start_after = dwnld_dlg.run_after_download();
+    app_data.replace_current = dwnld_dlg.replace_current_after_download();
     m_app_updater->set_app_data(std::move(app_data));
     m_app_updater->sync_download();
 }

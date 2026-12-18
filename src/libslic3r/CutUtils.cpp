@@ -1,21 +1,89 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Oleksandra Iushchenko @YuSanka
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-
 #include "CutUtils.hpp"
+
+#include <boost/log/trivial.hpp>
+
 #include "Geometry.hpp"
 #include "libslic3r.h"
 #include "Model.hpp"
+#include "ObjectID.hpp"
 #include "TriangleMeshSlicer.hpp"
 #include "TriangleSelector.hpp"
-#include "ObjectID.hpp"
 
-#include <boost/log/trivial.hpp>
+/*
+Cut creates cut results for scene editors. The caller copies those results into
+the scene while Cut is alive. Cut owns the returned objects in its internal model.
+The same placement and cleanup rules apply to plane, contour or groove cuts.
+
+A cut group identifies objects produced by related cuts. Its members share an ID
+and a consistency counter. The caller updates this state before cutting, then
+copies it to the remaining group members after replacing the source object.
+Callers must prevent concurrent edits to that scene.
+
+Operation notes:
+- Cut::perform_with_plane / perform_by_contour / perform_with_groove
+- Cut volumes: create the requested geometry
+- post_process: retain and place the requested parts
+- finalize: discard temporary objects and keep the results inside Cut
+- update_object_cut_id: update the source group's state before cutting
+- synchronize_model_after_cut: update the surviving members afterwards
+
+Representative direct calls (branches are not a timeline):
+
+    Cut::perform_with_plane()
+        |-- mo->clone_for_cut()
+        |-- process_modifier_cut()
+        |-- process_solid_part_cut()
+        |-- post_process()
+        |-- delete_extra_modifiers()
+        `-- finalize()
+
+    update_object_cut_id()
+        |-- cut_id.init()
+        `-- cut_id.increase_check_sum()
+
+    synchronize_model_after_cut()
+        |-- obj->cut_id.has_same_id()
+        |-- obj->cut_id.is_equal()
+        `-- obj->cut_id.copy()
+*/
 
 namespace Slic3r {
 
 using namespace Geometry;
+
+void update_object_cut_id(CutObjectBase &cut_id, ModelObjectCutAttributes attributes, const int dowels_count)
+{
+    // Group identity is meaningful only when all parts of the source are retained.
+    if (!attributes.has(ModelObjectCutAttribute::KeepUpper) ||
+        !attributes.has(ModelObjectCutAttribute::KeepLower) ||
+        attributes.has(ModelObjectCutAttribute::InvalidateCutInfo))
+        return;
+
+    if (cut_id.id().invalid())
+        cut_id.init();
+    // Advance the group's consistency counter for the extra parts, including separate dowels.
+    {
+        int cut_obj_cnt = -1;
+        if (attributes.has(ModelObjectCutAttribute::KeepUpper))    cut_obj_cnt++;
+        if (attributes.has(ModelObjectCutAttribute::KeepLower))    cut_obj_cnt++;
+        if (attributes.has(ModelObjectCutAttribute::CreateDowels)) cut_obj_cnt += dowels_count;
+        if (cut_obj_cnt > 0)
+            cut_id.increase_check_sum(size_t(cut_obj_cnt));
+    }
+}
+
+void synchronize_model_after_cut(Model &model, const CutObjectBase &cut_id)
+{
+    for (ModelObject *obj : model.object_ptrs())
+        if (obj->is_cut() && obj->cut_id.has_same_id(cut_id) && !obj->cut_id.is_equal(cut_id))
+            obj->cut_id.copy(cut_id);
+}
 
 static void apply_tolerance(ModelVolume* vol)
 {
@@ -266,7 +334,7 @@ void Cut::post_process(ModelObject* object, ModelObjectPtrs& cut_object_ptrs, bo
         cut_object_ptrs.push_back(object);
     }
     else
-        m_model.objects.push_back(object); // will be deleted in m_model.clear_objects();
+        m_model.add_object(ModelObjectUPtr(object)); // will be deleted in m_model.clear_objects();
 }
 
 void Cut::post_process(ModelObject* upper, ModelObject* lower, ModelObjectPtrs& cut_object_ptrs)
@@ -287,9 +355,13 @@ void Cut::finalize(const ModelObjectPtrs& objects)
 {
     //clear model from temporarry objects
     m_model.clear_objects();
+    m_result_objects.clear();
 
     // add to model result objects
-    m_model.objects = objects;
+    for (ModelObject *object : objects) {
+        m_result_objects.push_back(object);
+        m_model.add_object(ModelObjectUPtr(object));
+    }
 }
 
 
@@ -297,10 +369,11 @@ const ModelObjectPtrs& Cut::perform_with_plane()
 {
     if (!m_attributes.has(ModelObjectCutAttribute::KeepUpper) && !m_attributes.has(ModelObjectCutAttribute::KeepLower)) {
         m_model.clear_objects();
-        return m_model.objects;
+        m_result_objects.clear();
+        return m_result_objects;
     }
 
-    ModelObject* mo = m_model.objects.front();
+    ModelObject* mo = &m_model.objects().front();
 
     BOOST_LOG_TRIVIAL(trace) << "ModelObject::cut - start";
 
@@ -341,8 +414,10 @@ const ModelObjectPtrs& Cut::perform_with_plane()
 
     if (m_attributes.has(ModelObjectCutAttribute::KeepAsParts) && upper->volumes.empty()) {
         m_model = Model();
-        m_model.objects.push_back(upper);
-        return m_model.objects;
+        m_result_objects.clear();
+        m_result_objects.push_back(upper);
+        m_model.add_object(ModelObjectUPtr(upper));
+        return m_result_objects;
     }
 
     ModelObjectPtrs cut_object_ptrs;
@@ -384,7 +459,7 @@ const ModelObjectPtrs& Cut::perform_with_plane()
 
     finalize(cut_object_ptrs);
 
-    return m_model.objects;
+    return m_result_objects;
 }
 
 static void distribute_modifiers_from_object(ModelObject* from_obj, const int instance_idx, ModelObject* to_obj1, ModelObject* to_obj2)
@@ -437,7 +512,7 @@ static void merge_solid_parts_inside_object(ModelObjectPtrs& objects)
 
 const ModelObjectPtrs& Cut::perform_by_contour(std::vector<Part> parts, int dowels_count)
 {
-    ModelObject* cut_mo = m_model.objects.front();
+    ModelObject* cut_mo = &m_model.objects().front();
 
     // Clone the object to duplicate instances, materials etc.
     ModelObject* upper{ nullptr };
@@ -513,13 +588,13 @@ const ModelObjectPtrs& Cut::perform_by_contour(std::vector<Part> parts, int dowe
                 m_model.add_object(*cut_connectors_obj[id]);
     }
 
-    return m_model.objects;
+    return m_result_objects;
 }
 
 
 const ModelObjectPtrs& Cut::perform_with_groove(const Groove& groove, const Transform3d& rotation_m, bool keep_as_parts/* = false*/)
 {
-    ModelObject* cut_mo = m_model.objects.front();
+    ModelObject* cut_mo = &m_model.objects().front();
 
     // Clone the object to duplicate instances, materials etc.
     ModelObject* upper{ nullptr };
@@ -533,10 +608,10 @@ const ModelObjectPtrs& Cut::perform_with_groove(const Groove& groove, const Tran
 
     Model tmp_model = Model();
     tmp_model.add_object(*cut_mo);
-    ModelObject* tmp_object = tmp_model.objects.front();
+    ModelObject* tmp_object = &tmp_model.objects().front();
 
     auto add_volumes_from_cut = [](ModelObject* object, const ModelObjectCutAttribute attribute, const Model& tmp_model_for_cut) {
-        const auto& volumes = tmp_model_for_cut.objects.front()->volumes;
+        const auto& volumes = tmp_model_for_cut.objects().front().volumes;
         for (const ModelVolume* volume : volumes)
             if (volume->is_model_part()) {
                 if ((attribute == ModelObjectCutAttribute::KeepUpper && volume->is_from_upper()) ||
@@ -553,7 +628,7 @@ const ModelObjectPtrs& Cut::perform_with_groove(const Groove& groove, const Tran
 
         tmp_model_for_cut = Model();
         tmp_model_for_cut.add_object(*cut.perform_with_plane().front());
-        assert(!tmp_model_for_cut.objects.empty());
+        assert(!tmp_model_for_cut.objects().empty());
 
         object->clear_volumes();
         add_volumes_from_cut(object, add_volumes_attribute, tmp_model_for_cut);
@@ -655,8 +730,7 @@ const ModelObjectPtrs& Cut::perform_with_groove(const Groove& groove, const Tran
 
     finalize(cut_object_ptrs);
 
-    return m_model.objects;
+    return m_result_objects;
 }
 
 } // namespace Slic3r
-

@@ -1,7 +1,8 @@
-﻿#include <catch2/catch.hpp>
+#include <catch2/catch.hpp>
 
 #include <libslic3r/Emboss.hpp>
 #include <libslic3r/SVG.hpp> // only debug visualization
+#include <libslic3r/TriangleMesh.hpp>
 
 #include <optional>
 #include <libslic3r/AABBTreeIndirect.hpp>
@@ -77,7 +78,7 @@ Vec2d get_intersection(const Vec2d &               point,
 }
 
 Vec3d calc_hit_point(const igl::Hit &          h,
-                     const Vec3i &             triangle,
+                     const Vec3i32 &             triangle,
                      const std::vector<Vec3f> &vertices)
 {
     double c1 = h.u;
@@ -289,6 +290,31 @@ TEST_CASE("Heal of 'm' in Allura_Script.ttf", "[Emboss]")
 }
 
 #include "libslic3r/NSVGUtils.hpp"
+// Even with a valid disk path, path_in_3mf set and null file_data must skip disk.
+TEST_CASE("init_image skips disk when 3MF path is set", "[Emboss]")
+{
+    EmbossShape::SvgFile svg(TEST_DATA_DIR PATH_SEPARATOR "contour_neighbor.svg", "3D/source.svg");
+    CHECK(init_image(svg) == nullptr);
+    CHECK(svg.file_data == nullptr);
+}
+
+// With path_in_3mf empty, init_image reads disk and fills file_data.
+TEST_CASE("init_image reads disk when no 3MF path is set", "[Emboss]")
+{
+    EmbossShape::SvgFile svg(TEST_DATA_DIR PATH_SEPARATOR "contour_neighbor.svg");
+    REQUIRE(init_image(svg) != nullptr);
+    CHECK(svg.file_data != nullptr);
+}
+
+// SVG text in file_data is parsed even when path_in_3mf is set.
+TEST_CASE("init_image parses file_data even when 3MF path is set", "[Emboss]")
+{
+    EmbossShape::SvgFile svg;
+    svg.path_in_3mf = "3D/source.svg";
+    svg.file_data = std::make_shared<std::string>("<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    CHECK(init_image(svg) != nullptr);
+}
+
 TEST_CASE("Heal of svg contour overlap", "[Emboss]") {
 
     std::string svg_file = "contour_neighbor.svg";
@@ -368,7 +394,7 @@ TEST_CASE("Test hit point", "[AABBTreeIndirect]")
         Vec3f(2, 10, 2),
         Vec3f(10, 0, 2),
     };
-    its.indices = {Vec3i(0, 2, 1)};
+    its.indices = {Vec3i32(0, 2, 1)};
     auto tree   = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(
         its.vertices, its.indices);
 
@@ -1238,8 +1264,8 @@ TEST_CASE("Emboss extrude cut", "[Emboss-Cut]")
         if (state == FaceState::Unmarked || 
             state == FaceState::UnmarkedSplit) {
             // Just copy the unsplit source face.
-            const Vec3i source_vertices = cube.indices[source_face_id];
-            Vec3i       target_vertices;
+            const Vec3i32 source_vertices = cube.indices[source_face_id];
+            Vec3i32       target_vertices;
             for (int i = 0; i < 3; ++i) {
                 target_vertices(i) = map_vertices[source_vertices(i)].first;
                 if (target_vertices(i) == -1) {
@@ -1255,14 +1281,14 @@ TEST_CASE("Emboss extrude cut", "[Emboss-Cut]")
         auto hi = cgal_object.halfedge(fi);
         auto hi_prev = cgal_object.prev(hi);
         auto hi_next = cgal_object.next(hi);
-        const Vec3i source_vertices{ 
+        const Vec3i32 source_vertices{
             int((std::size_t)cgal_object.target(hi)), 
             int((std::size_t)cgal_object.target(hi_next)), 
             int((std::size_t)cgal_object.target(hi_prev)) };
-        Vec3i target_vertices;
+        Vec3i32 target_vertices;
         if (side_type_map[fi] != SideType::inside) {
             // Copy the face.
-            Vec3i target_vertices;
+            Vec3i32 target_vertices;
             for (int i = 0; i < 3; ++ i) {
                 target_vertices(i) = map_vertices[source_vertices(i)].first;
                 if (target_vertices(i) == -1) {
@@ -1279,7 +1305,7 @@ TEST_CASE("Emboss extrude cut", "[Emboss-Cut]")
         // Extrude the face. Neighbor edges separating extruded face from
         // non-extruded face will be extruded.
         bool  boundary_vertex[3] = {false, false, false};
-        Vec3i target_vertices_extruded{-1, -1, -1};
+        Vec3i32 target_vertices_extruded{-1, -1, -1};
         for (int i = 0; i < 3; ++i) {
             if (side_type_map[cgal_object.face(cgal_object.opposite(hi))] != SideType::inside)
                 // Edge separating extruded / non-extruded region.
@@ -1318,10 +1344,10 @@ TEST_CASE("Emboss extrude cut", "[Emboss-Cut]")
             if (boundary_vertex[i] && boundary_vertex[j]) {
                 assert(target_vertices[i] != -1 && target_vertices[j] != -1);
                 its_extruded.indices.emplace_back(
-                    Vec3i{target_vertices[i], target_vertices[j],
+                    Vec3i32{target_vertices[i], target_vertices[j],
                           target_vertices_extruded[i]});
                 its_extruded.indices.emplace_back(
-                    Vec3i{target_vertices_extruded[i], target_vertices[j],
+                    Vec3i32{target_vertices_extruded[i], target_vertices[j],
                           target_vertices_extruded[j]});
             }
         }
@@ -1337,7 +1363,7 @@ TEST_CASE("Emboss extrude cut", "[Emboss-Cut]")
             const auto &p2 = cgal_object.point(cgal_object.vertex(ei, 1));
             bool constrained = get(ecm, ei);
             Vec3f color = constrained ? Vec3f{ 1.f, 0, 0 } : Vec3f{ 0, 1., 0 };
-            edges_its.indices.emplace_back(Vec3i(edges_its.vertices.size(), edges_its.vertices.size() + 1, edges_its.vertices.size() + 2));
+            edges_its.indices.emplace_back(Vec3i32(edges_its.vertices.size(), edges_its.vertices.size() + 1, edges_its.vertices.size() + 2));
             edges_its.vertices.emplace_back(Vec3f(p1.x(), p1.y(), p1.z()));
             edges_its.vertices.emplace_back(Vec3f(p2.x(), p2.y(), p2.z()));
             edges_its.vertices.emplace_back(Vec3f(p2.x(), p2.y(), p2.z() + 0.001));

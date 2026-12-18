@@ -1,22 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_OG_CustomCtrl_hpp_
 #define slic3r_OG_CustomCtrl_hpp_
 
-#include <wx/stattext.h>
-#include <wx/settings.h>
-
-#include <map>
 #include <functional>
+#include <map>
 
-#include "libslic3r/Config.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include <wx/settings.h>
+#include <wx/stattext.h>
+
+#include "libslic3r/Config/ConfigOption.hpp"
 
 #include "OptionsGroup.hpp"
 
-// Translate the ifdef 
+// Translate the ifdef
 #ifdef __WXOSX__
     #define wxOSX true
 #else
@@ -64,19 +66,31 @@ class OG_CustomCtrl :public wxPanel
 
         void render_separator(wxDC& dc, wxCoord v_pos);
 
+        // Draw this line into the borrowed drawing context at v_pos, preserving verbatim labels/tooltips without transferring ownership.
         void    render(wxDC& dc, wxCoord v_pos);
         wxCoord draw_mode_bmp(wxDC& dc, wxCoord v_pos);
-        wxCoord draw_text      (wxDC& dc, wxPoint pos, const wxString& text, const wxString& tooltip, const wxColour* color, int width, bool is_url = false, bool align_right = false);
+        wxCoord draw_text      (wxDC& dc, wxPoint pos, const wxString& text, const wxString& tooltip, const wxColour* color, int width, bool is_url = false, bool align_right = false,
+                                const std::string& opt_key = std::string(), int32_t opt_idx = -1);
         wxPoint draw_blinking_bmp(wxDC& dc, wxPoint pos, bool is_blinking);
         wxPoint draw_act_bmps(wxDC& dc, wxPoint pos, const wxBitmapBundle& bmp_undo_to_sys, const wxBitmapBundle& bmp_undo, const wxBitmapBundle* bmp_enable, bool is_blinking, size_t rect_id = 0);
         wxCoord draw_edit_bmp(wxDC& dc, wxPoint pos, const wxBitmapBundle* bmp_edit);
         bool    launch_browser() const;
         bool    is_separator() const { return og_line.is_separator(); }
 
+        // One hover area of the line: the drawn text, its tooltip and, when the
+        // text belongs to one option, the option it explains.
+        struct TooltipArea {
+            wxRect      rect;
+            wxString    tooltip;
+            std::string opt_key;
+            int32_t     opt_idx = -1;
+            bool        has_option = false;
+        };
+
         std::vector<wxRect> rects_undo_icon;
         std::vector<wxRect> rects_undo_to_sys_icon;
         std::vector<wxRect> rects_enable_icon;
-        std::vector<std::pair<wxRect, wxString>> rects_tooltip;
+        std::vector<TooltipArea> rects_tooltip;
         std::vector<wxRect> rects_edit_icon; // should only work for full line, so the "vector" is useless.
     };
 
@@ -107,6 +121,7 @@ public:
     void    msw_rescale();
     void    sys_color_changed();
 
+    // Measure a borrowed line and optional field with display labels, preserving verbatim text; return its position, and propagate allocations.
     wxPoint get_pos(const Line& line, Field* field = nullptr);
     int     get_height(const Line& line);
 

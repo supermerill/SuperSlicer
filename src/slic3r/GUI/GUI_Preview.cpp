@@ -1,13 +1,17 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Enrico Turri @enricoturri1966, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, David Kocík @kocikdav, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2022 André Althaus
 ///|/ Copyright (c) 2019 John Drake @foxox
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#include "GUI_Preview.hpp"
+
 //#include "stdlib.h"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Layer.hpp"
-#include "GUI_Preview.hpp"
 #include "GUI_App.hpp"
 #include "GUI.hpp"
 #include "I18N.hpp"
@@ -15,8 +19,8 @@
 #include "BackgroundSlicingProcess.hpp"
 #include "OpenGLManager.hpp"
 #include "GLCanvas3D.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 #include "DoubleSlider.hpp"
 
 #include "BitmapCache.hpp"
@@ -46,6 +50,7 @@
 
 // this include must follow the wxWidgets ones or it won't compile on Windows -> see http://trac.wxwidgets.org/ticket/2421
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/FileParserError.hpp"
 #include "NotificationManager.hpp"
@@ -53,6 +58,9 @@
 #ifdef _WIN32
 #include "BitmapComboBox.hpp"
 #endif
+
+/* Loads and refreshes FFF and SLA previews, synchronizing layer and movement sliders with available data.
+   Layer inputs include Z positions, print times, surface areas, and G-code heights. */
 
 namespace Slic3r {
 namespace GUI {
@@ -437,7 +445,7 @@ bool Preview::can_display_volume()
     if (print == nullptr)
         return false;
 
-    if (!print->is_step_done(psSkirtBrim))
+    if (!print->slices_ready())
         return false;
     return true;
 }
@@ -454,8 +462,7 @@ wxBoxSizer* Preview::create_layers_slider_sizer()
     m_layers_slider = new DoubleSlider::Control(this, wxID_ANY, 0, 0, 0, 100);
     std::lock_guard lock(m_layers_slider->lock_render());
 
-    m_layers_slider->SetDrawMode(wxGetApp().get_current_printer_technology() == ptSLA,
-        wxGetApp().preset_bundle->fff_prints.get_edited_preset().config.opt_bool("complete_objects") || wxGetApp().preset_bundle->fff_prints.get_edited_preset().config.opt_float("parallel_objects_step") > 0);
+    m_layers_slider->SetDrawMode(wxGetApp().get_current_printer_technology() == ptSLA);
     m_layers_slider->enable_action_icon(wxGetApp().is_editor());
 
     sizer->Add(m_layers_slider, 0, wxEXPAND, 0);
@@ -524,7 +531,7 @@ void Preview::check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_f
     ticks_from_model.erase(std::remove_if(ticks_from_model.begin(), ticks_from_model.end(),
                      [layers_z](CustomGCode::Item val)
         {
-            auto it = std::lower_bound(layers_z.begin(), layers_z.end(), val.print_z - DoubleSlider::epsilon());
+            auto it = std::lower_bound(layers_z.begin(), layers_z.end(), unscaled(val.print_z_) - DoubleSlider::epsilon());
             return it == layers_z.end();
         }),
         ticks_from_model.end());
@@ -532,6 +539,9 @@ void Preview::check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_f
         m_schedule_background_process();
 }
 
+// Updates the slider for an ordered Z sequence under its render lock, retaining the requested range where possible.
+// Supplied G-code heights are used only for FFF G-code previews; sliced previews and SLA pass an empty vector.
+// The slider copies the data, the lock releases on scope exit, no status is returned, and allocation failures propagate.
 void Preview::update_layers_slider(const std::vector<double>& layers_z, bool show_gcode_data, bool keep_z_range)
 {
   //lock rendering while updating
@@ -589,12 +599,12 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool sho
     int idx_low = std::max(current_lower_tick, 0);
     int idx_high = snap_to_max ? m_layers_slider->GetMaxValue() : std::min(current_higher_tick, m_layers_slider->GetMaxValue());
     if (!layers_z.empty()) {
-        if (!snap_to_min && !is_approx(layers_z[idx_low], z_low, 0.0000001)) {
+        if (!snap_to_min && idx_low < layers_z.size() && !is_approx(layers_z[idx_low], z_low, 0.0000001)) {
             int idx_new = find_close_layer_idx(layers_z, z_low, DoubleSlider::epsilon()/*1e-6*/);
             if (idx_new != -1)
                 idx_low = idx_new;
         }
-        if (!snap_to_max && !is_approx(layers_z[idx_high], z_high, 0.0000001)) {
+        if (!snap_to_max && idx_high < layers_z.size() && !is_approx(layers_z[idx_high], z_high, 0.0000001)) {
             int idx_new = find_close_layer_idx(layers_z, z_high, DoubleSlider::epsilon()/*1e-6*/);
             if (idx_new != -1)
                 idx_high = idx_new;
@@ -603,9 +613,12 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool sho
     m_layers_slider->SetSelectionSpan(idx_low, idx_high);
     m_layers_slider->SetTicksValues(ticks_info_from_model);
     
-    bool sequential_print = wxGetApp().preset_bundle->fff_prints.get_edited_preset().config.opt_bool("complete_objects");
     bool sla_print_technology = plater->printer_technology() == ptSLA;
-    m_layers_slider->SetDrawMode(sla_print_technology, sequential_print);
+    m_layers_slider->SetDrawMode(sla_print_technology);
+    std::vector<double> layers_max_heights;
+    if (show_gcode_data && !sla_print_technology)
+        layers_max_heights = m_canvas->get_gcode_layers_max_heights();
+    m_layers_slider->SetLayersMaxHeights(layers_max_heights);
     if (show_gcode_data) {
         if (sla_print_technology) {
             m_layers_slider->SetLayersTimes(plater->sla_print().print_statistics().layers_times);
@@ -625,8 +638,8 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool sho
                 // do not fetch uncomplete data
                 m_layers_slider->SetLayersAreas({});
             } else {
-                const std::vector<std::pair<coordf_t, float>> &layerz_to_area =
-                    plater->fff_print().print_statistics().layer_area_stats;
+                const std::vector<std::pair<coord_t, float>> &layerz_to_area =
+                    plater->fff_print().print_statistics()._layer_area_stats;
                 std::vector<float> areas;
                 for (auto [z, area] : layerz_to_area) areas.push_back(area);
                 m_layers_slider->SetLayersAreas(areas);
@@ -654,24 +667,24 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool sho
         const Print& print = wxGetApp().plater()->fff_print();
 
         //bool is_possible_auto_color_change = false;
-        for (auto object : print.objects()) {
-            double object_x = double(object->size().x());
-            double object_y = double(object->size().y());
+        for (const PrintObject &object : print.objects()) {
+            double object_x = double(object.size().x());
+            double object_y = double(object.size().y());
 
             // if it's sign, than object have not to be a too height
-            double height = object->height();
+            double height = object.height();
             coord_t longer_side = std::max(object_x, object_y);
-            auto   num_layers = int(object->layers().size());
+            auto   num_layers = int(object.layers().size());
             if (height / longer_side > 0.3 || num_layers < 2)
                 continue;
 
-            const ExPolygons& bottom = object->get_layer(0)->lslices();
+            const ExPolygons& bottom = object.layer(0).lslices();
             double bottom_area = area(bottom);
 
             // at least 25% of object's height have to be a solid 
             int  i, min_solid_height = int(0.25 * num_layers);
             for (i = 1; i <= min_solid_height; ++ i) {
-                double cur_area = area(object->get_layer(i)->lslices());
+                double cur_area = area(object.layer(i).lslices());
                 if (!DoubleSlider::equivalent_areas(bottom_area, cur_area)) {
                     // but due to the elephant foot compensation, the first layer may be slightly smaller than the others
                     if (i == 1 && fabs(cur_area - bottom_area) / bottom_area < 0.1) {
@@ -685,12 +698,12 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool sho
             if (i < min_solid_height)
                 continue;
 
-            if (DoubleSlider::check_color_change(object, i, num_layers, true, [this, object](const Layer*) {
+            if (DoubleSlider::check_color_change(&object, i, num_layers, true, [this, &object](const Layer*) {
                 NotificationManager* notif_mngr = wxGetApp().plater()->get_notification_manager();
                 notif_mngr->push_notification(
                     NotificationType::SignDetected, NotificationManager::NotificationLevel::PrintInfoNotificationLevel,
                     _u8L("NOTE:") + "\n" +
-                    format(_u8L("Sliced object \"%1%\" looks like a logo or a sign"), object->model_object()->name) + "\n",
+                    format(_u8L("Sliced object \"%1%\" looks like a logo or a sign"), object.model_object()->name) + "\n",
                     _u8L("Apply color change automatically"),
                     [this](wxEvtHandler*) {
                         m_layers_slider->auto_color_change();
@@ -723,7 +736,7 @@ void Preview::update_layers_slider_mode()
 
     if (wxGetApp().extruders_edited_cnt() > 1)
     {
-        const ModelObjectPtrs& objects = wxGetApp().plater()->model().objects;
+        const ModelObjectPtrs& objects = wxGetApp().plater()->model().object_ptrs();
 
         // check if whole model uses just only one extruder
         if (!objects.empty())
@@ -862,24 +875,26 @@ void Preview::load_print_as_fff(bool keep_z_range)
     if (m_loaded || m_process.current_printer_technology() != ptFFF)
         return;
 
-    // we require that there's at least one object and the posSlice step
-    // is performed on all of them(this ensures that _shifted_copies was
-    // populated and we know the number of layers)
+    // Partial source trees are not stable inputs for preview traversal.
     bool has_layers = false;
     const Print *print = m_process.fff_print();
-    if (print->is_step_done(posSlice)) {
-        for (const PrintObject* print_object : print->objects())
-            if (! print_object->layers().empty()) {
+    if (print->slices_ready()) {
+        for (const PrintObject& print_object : print->objects())
+            if (! print_object.layers().empty()) {
                 has_layers = true;
                 break;
             }
     }
-    if (!has_layers && print->is_step_done(posSupportMaterial)) {
-        for (const PrintObject* print_object : print->objects())
-            if (! print_object->support_layers().empty()) {
-                has_layers = true;
+    if (!has_layers && print->slices_ready()) {
+        for (const PrintObject& print_object : print->objects()) {
+            for (const Layer &layer : print_object.auxiliary_layers())
+                if (layer.get_property<LayerSupportProperty>() != nullptr) {
+                    has_layers = true;
+                    break;
+                }
+            if (has_layers)
                 break;
-            }
+        }
     }
 
     if (wxGetApp().is_editor() && !has_layers) {

@@ -1,18 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "CalibrationCubeDialog.hpp"
-#include "I18N.hpp"
+
+#include <wx/display.h>
+#include <wx/file.h>
+#include <wx/scrolwin.h>
+#include <wx/wupdlock.h>
+
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Utils.hpp"
+
 #include "GLCanvas3D.hpp"
 #include "GUI.hpp"
 #include "GUI_ObjectList.hpp"
+#include "I18N.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
-#include <wx/scrolwin.h>
-#include <wx/display.h>
-#include <wx/file.h>
-#include <wx/wupdlock.h>
+#include "Widgets/ComboBox.hpp"
 #include "wxExtensions.hpp"
-
 #if ENABLE_SCROLLABLE
 static wxSize get_screen_size(wxWindow* window)
 {
@@ -68,7 +76,7 @@ void CalibrationCubeDialog::create_geometry(std::string calibration_path) {
     
     std::unique_ptr<wxWindowUpdateLocker> freeze_gui = std::make_unique<wxWindowUpdateLocker>(this);
     std::vector<size_t> objs_idx = plat->load_files(std::vector<std::string>{
-            (boost::filesystem::path(Slic3r::resources_dir()) / "calibration"/"cube"/ calibration_path).string()}, true, false, false, false);
+            (boost::filesystem::path(Slic3r::resources_dir()) / "calibration"/"cube"/ calibration_path).string()}, LoadFileOption::LoadModel | LoadFileOption::DontUpdateDirs);
 
     assert(objs_idx.size() == 1);
     const DynamicPrintConfig* printConfig = this->gui_app->get_tab(Preset::TYPE_FFF_PRINT)->get_config();
@@ -90,7 +98,7 @@ void CalibrationCubeDialog::create_geometry(std::string calibration_path) {
     }
     xyzScale = xyzScale / cube_size;
     //do scaling
-    model.objects[objs_idx[0]]->scale(xyzScale, xyzScale, xyzScale);
+    model.objects()[objs_idx[0]].scale(xyzScale, xyzScale, xyzScale);
 
 
     /// --- translate ---
@@ -98,10 +106,10 @@ void CalibrationCubeDialog::create_geometry(std::string calibration_path) {
     /// --- custom config ---
     int idx_goal = calibrate->GetSelection();
     if (idx_goal == 1) {
-        model.objects[objs_idx[0]]->config.set_key_value("perimeters", new ConfigOptionInt(1));
-        model.objects[objs_idx[0]]->config.set_key_value("fill_pattern", new ConfigOptionEnum<InfillPattern>(ipCubic));
+        model.objects()[objs_idx[0]].config.set_key_value("perimeters", new ConfigOptionInt(1));
+        model.objects()[objs_idx[0]].config.set_deserialize_strict("fill_pattern", "cubic");
     } else if (idx_goal == 2) {
-        model.objects[objs_idx[0]]->config.set_key_value("perimeters", new ConfigOptionInt(3));
+        model.objects()[objs_idx[0]].config.set_key_value("perimeters", new ConfigOptionInt(3));
         //add full solid layers
     }
 

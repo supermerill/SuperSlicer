@@ -1,0 +1,8 @@
+[plugin]
+package_version=1.0.0.0
+slicer_version=2.7.63.0
+[abi]
+slic3r_plugin_types.h = @TEST_PLUGIN_TYPES_VERSION@
+slic3r_pipeline_interface.h = 1.0
+slic3r_plugin_call_context.h = 1.0
+@payload_requirement@

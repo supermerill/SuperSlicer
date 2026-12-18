@@ -1,8 +1,15 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_GUI_StateColor_hpp_
 #define slic3r_GUI_StateColor_hpp_
 
-#include <wx/colour.h>
+#include <utility>
+#include <vector>
 
+#include <wx/colour.h>
 class StateColor
 {
 public:

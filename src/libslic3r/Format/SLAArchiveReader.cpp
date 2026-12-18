@@ -1,21 +1,25 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Tomáš Mészáros @tamasmeszaros, Pavel Mikuš @Godrak, Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "SLAArchiveReader.hpp"
-#include "SL1.hpp"
-#include "SL1_SVG.hpp"
-#include "I18N.hpp"
-
-#include "libslic3r/SlicesToTriangleMesh.hpp"
-
-#include <boost/filesystem/path.hpp>
-#include <boost/algorithm/string.hpp>
-
-#include "SLAArchiveFormatRegistry.hpp"
 
 #include <array>
 #include <map>
+
+#include <boost/algorithm/string.hpp>
+#include <boost/filesystem/path.hpp>
+
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/SlicesToTriangleMesh.hpp"
+
+#include "I18N.hpp"
+#include "SL1.hpp"
+#include "SL1_SVG.hpp"
+#include "SLAArchiveFormatRegistry.hpp"
 
 namespace Slic3r {
 

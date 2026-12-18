@@ -1,30 +1,52 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_SupportCommon_hpp_
 #define slic3r_SupportCommon_hpp_
 
-#include "../Layer.hpp"
-#include "../Polygon.hpp"
-#include "../Print.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Polygon.hpp"
+#include "libslic3r/Print.hpp"
+
 #include "SupportLayer.hpp"
 #include "SupportParameters.hpp"
+
+/* Shared native support geometry and publication for grid/tree consumers.
+   Prepare contact areas, generate fill and publish it to support layers using
+   the helpers below. When interface heights overlap, pass a uniform owned
+   extrusion root and bottom-up overlapping layers to modulation before
+   publication. That operation keeps the root but rebuilds its descendants.
+*/
 
 namespace Slic3r {
 
 class PrintObject;
-class SupportLayer;
+class Layer;
+class ExtrusionEntity;
 
 namespace FFFSupport {
 
+// Reduce native support flow where unsynchronized interface layers overlap, keeping continuous units.
+// The caller supplies layers sorted bottom-up; the first effective attributes supply one template for this uniform cache.
+// Borrow the root exclusively; its identity and properties survive rebuilding its descendants.
+// Template values, geometry and endpoints are owned before rebuilding the existing root's descendants.
+// An empty overlapping_layers list leaves every handle unchanged; rebuilding invalidates descendant handles and cached views.
+// Allocation and geometry errors propagate; failures after replacement starts may leave partial output.
+void modulate_extrusion_by_overlapping_layers(ExtrusionEntity &extrusions_in_out,
+                                             const SupportGeneratorLayer &this_layer,
+                                             const SupportGeneratorLayersPtr &overlapping_layers);
+
 // Remove bridges from support contact areas.
-// To be called if PrintObjectConfig::dont_support_bridges.
+// To be called if the dont_support_bridges object config option is enabled.
 void remove_bridges_from_contacts(
     const PrintConfig   &print_config, 
     const Layer         &lower_layer,
     const LayerRegion   &layerm,
-    float                fw, 
+    coord_t              flow_width,
     ExPolygons          &contact_polygons);
 
 // Turn some of the base layers into base interface layers.
@@ -69,7 +91,8 @@ SupportGeneratorLayersPtr generate_support_layers(
 // Produce the support G-code.
 // Used by both classic and tree supports.
 void generate_support_toolpaths(
-	SupportLayerPtrs    				&support_layers,
+	PrintObject							&object,
+	LayerUPtrs    				&support_layers,
 	const PrintObjectConfig 			&config,
 	const SupportParameters 			&support_params,
 	const SlicingParameters 			&slicing_params,

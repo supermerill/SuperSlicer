@@ -1,26 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 Lukáš Matěna @lukasmatena, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "STEP.hpp"
-#include "occt_wrapper/OCCTWrapper.hpp"
+
+#include <functional>
+#include <string>
+
+#include <boost/dll/runtime_symbol_info.hpp>
+#include <boost/filesystem.hpp>
+#include <boost/log/trivial.hpp>
 
 #include "libslic3r/Model.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Utils.hpp"
 
-#include <boost/filesystem.hpp>
-#include <boost/dll/runtime_symbol_info.hpp>
-#include <boost/log/trivial.hpp>
-
-#include <string>
-#include <functional>
+#include "occt_wrapper/OCCTWrapper.hpp"
 
 #ifdef _WIN32
     #include<windows.h>
 #else
-    #include<occt_wrapper/OCCTWrapper.hpp>
-    #include <dlfcn.h>
+#include <dlfcn.h>
 #endif
 
 
@@ -111,17 +114,18 @@ bool load_step(const char *path, Model *model /*BBS:, ImportStepProgressFn proFn
 
     for (size_t i = 0; i < occt_object.volumes.size(); ++i) {
         TriangleMesh triangle_mesh;
-        triangle_mesh.from_facets(std::move(occt_object.volumes[i].facets));
+        triangle_mesh.from_facets(std::move(occt_object.volumes[i].facets), false);
         ModelVolume* new_volume = new_object->add_volume(std::move(triangle_mesh));
 
         new_volume->name = occt_object.volumes[i].volume_name.empty()
                        ? std::string("Part") + std::to_string(i + 1)
                        : occt_object.volumes[i].volume_name;
         new_volume->source.input_file = path;
-        new_volume->source.object_idx = (int)model->objects.size() - 1;
+        new_volume->source.object_idx = (int)model->objects().size() - 1;
         new_volume->source.volume_idx = (int)new_object->volumes.size() - 1;
     }
 
+    model->repair_imported_meshes(model->objects().size() - 1);
     return true;
 }
 

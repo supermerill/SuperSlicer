@@ -1,8 +1,12 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "GLGizmoEmboss.hpp"
+
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
@@ -15,18 +19,19 @@
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/CameraUtils.hpp"
 #include "slic3r/GUI/Jobs/EmbossJob.hpp"
+#include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/GUI/Jobs/CreateFontNameImageJob.hpp"
 #include "slic3r/GUI/Jobs/NotificationProgressIndicator.hpp"
 #include "slic3r/Utils/WxFontUtils.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 
 #include "libslic3r/Geometry.hpp" // to range pi pi
-#include "libslic3r/Timer.hpp" 
+#include "libslic3r/Timer.hpp"
 
 #include "libslic3r/Model.hpp"
-#include "libslic3r/Preset.hpp"
+#include "libslic3r/Config/Preset.hpp"
 #include "libslic3r/ClipperUtils.hpp" // union_ex
-#include "libslic3r/AppConfig.hpp"    // store/load font list
+#include "libslic3r/Config/AppConfig.hpp"    // store/load font list
 #include "libslic3r/Format/OBJ.hpp" // load obj file for default object
 #include "libslic3r/BuildVolume.hpp"
 
@@ -308,14 +313,14 @@ void init_text_lines(TextLinesModel &text_lines, const Selection& selection, /* 
 struct GLGizmoEmboss::Facenames: public ::Facenames{};
 struct GLGizmoEmboss::GuiCfg: public ::GuiCfg{};
 
-GLGizmoEmboss::GLGizmoEmboss(GLCanvas3D &parent)
-    : GLGizmoBase(parent, M_ICON_FILENAME, -2)
+GLGizmoEmboss::GLGizmoEmboss(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
+    : GLGizmoBase(parent, icon_filename, sprite_id)
     , m_gui_cfg(nullptr)
     , m_style_manager(m_imgui->get_glyph_ranges(), create_default_styles)
     , m_face_names(std::make_unique<Facenames>())
     , m_rotate_gizmo(parent, GLGizmoRotate::Axis::Z) // grab id = 2 (Z axis)
 {
-    m_rotate_gizmo.set_group_id(0);
+   // m_rotate_gizmo.set_group_id(0);
     m_rotate_gizmo.set_force_local_coordinate(true);
     // to use https://fontawesome.com/ (copy & paste) unicode symbols from web
     // paste HEX unicode into notepad move cursor after unicode press [alt] + [x]
@@ -347,18 +352,18 @@ bool GLGizmoEmboss::create_volume(ModelVolumeType volume_type)
 
 void GLGizmoEmboss::on_shortcut_key() {
     set_volume_by_selection();
-    if (m_volume == nullptr) {
-        // No volume to select from selection so create volume.
-        // NOTE: After finish job for creation emboss Text volume,
-        // GLGizmoEmboss will be opened
-        create_volume(ModelVolumeType::MODEL_PART);
-    }
-    else {
+    //if (m_volume == nullptr) {
+    //    // No volume to select from selection so create volume.
+    //    // NOTE: After finish job for creation emboss Text volume,
+    //    // GLGizmoEmboss will be opened
+    //    create_volume(ModelVolumeType::MODEL_PART);
+    //}
+    //else {
         // shortcut is pressed when text is selected soo start edit it.
         auto& mng = m_parent.get_gizmos_manager();
         if (mng.get_current_type() != GLGizmosManager::Emboss)
-            mng.open_gizmo(GLGizmosManager::Emboss);
-    }
+            mng.open_gizmo(GLGizmosManager::Emboss, true);
+    //}
 }
 
 bool GLGizmoEmboss::re_emboss(const ModelVolume &text_volume, std::shared_ptr<std::atomic<bool>> job_cancel)
@@ -481,11 +486,6 @@ bool GLGizmoEmboss::init_create(ModelVolumeType volume_type)
         return false;
     }
 
-    if (!is_activable()) {
-        BOOST_LOG_TRIVIAL(error) << "Can't create text. Gizmo is not activabled.";
-        return false;
-    }
-
     // Check can't be inside is_activable() cause crash
     // steps to reproduce: start App -> key 't' -> key 'delete'
     if (wxGetApp().obj_list()->has_selected_cut_object()) {
@@ -581,7 +581,7 @@ void GLGizmoEmboss::on_mouse_change_selection(const wxMouseEvent &mouse_event)
         if (gl_volume == nullptr)
             return close();
 
-        const ModelVolume *volume = get_model_volume(*gl_volume, m_parent.get_model()->objects);
+        const ModelVolume *volume = get_model_volume(*gl_volume, m_parent.get_model()->object_ptrs());
         if (volume == nullptr || !volume->text_configuration.has_value())
             // select volume without text configuration
             return close();
@@ -605,7 +605,7 @@ void GLGizmoEmboss::on_mouse_change_selection(const wxMouseEvent &mouse_event)
         const GLVolume *gl_volume = gl_volumes[hovered_idx_].get();
         if (gl_volume == nullptr)
             return;
-        const ModelVolume *volume = get_model_volume(*gl_volume, m_parent.get_model()->objects);
+        const ModelVolume *volume = get_model_volume(*gl_volume, m_parent.get_model()->object_ptrs());
         if (volume == nullptr)
             return;
 
@@ -632,7 +632,7 @@ void GLGizmoEmboss::on_mouse_change_selection(const wxMouseEvent &mouse_event)
         const GLVolume *gl_volume = gl_volumes[hovered_idx_].get();
         if (gl_volume == nullptr)
             return;
-        const ModelVolume *volume = get_model_volume(*gl_volume, m_parent.get_model()->objects);
+        const ModelVolume *volume = get_model_volume(*gl_volume, m_parent.get_model()->object_ptrs());
         if (volume == nullptr)
             return;
 
@@ -649,7 +649,7 @@ bool GLGizmoEmboss::on_mouse(const wxMouseEvent &mouse_event)
 {
     // not selected volume
     if (m_volume == nullptr ||
-        get_model_volume(m_volume_id, m_parent.get_selection().get_model()->objects) == nullptr ||
+        get_model_volume(m_volume_id, m_parent.get_selection().get_model()->object_ptrs()) == nullptr ||
         !m_volume->text_configuration.has_value()) return false;
 
     if (on_mouse_for_rotation(mouse_event)) return true;
@@ -738,7 +738,7 @@ void GLGizmoEmboss::on_render() {
     // no volume selected
     const Selection &selection = m_parent.get_selection();
     if (m_volume == nullptr ||
-        get_model_volume(m_volume_id, selection.get_model()->objects) == nullptr)
+        get_model_volume(m_volume_id, selection.get_model()->object_ptrs()) == nullptr)
         return;
     if (selection.is_empty()) return;
 
@@ -836,7 +836,7 @@ void GLGizmoEmboss::on_render_input_window(float x, float y, float bottom_limit)
     assert(m_volume != nullptr);
     // Do not render window for not selected text volume
     if (m_volume == nullptr ||
-        get_model_volume(m_volume_id, m_parent.get_selection().get_model()->objects) == nullptr ||
+        get_model_volume(m_volume_id, m_parent.get_selection().get_model()->object_ptrs()) == nullptr ||
         !m_volume->text_configuration.has_value()) {
         // This closing could lead to bad behavior of undo/redo stack when unselection create snapshot before close
         close();
@@ -1114,7 +1114,7 @@ void init_text_lines(TextLinesModel &text_lines, const Selection& selection, /* 
     if (gl_volume_ptr == nullptr)
         return;
     const GLVolume        &gl_volume = *gl_volume_ptr;
-    const ModelObjectPtrs &objects   = selection.get_model()->objects;
+    const ModelObjectPtrs &objects   = selection.get_model()->object_ptrs();
     const ModelVolume *mv_ptr = get_model_volume(gl_volume, objects);
     if (mv_ptr == nullptr)
         return;
@@ -1154,6 +1154,36 @@ void GLGizmoEmboss::reinit_text_lines(unsigned count_lines) {
     init_text_lines(m_text_lines, m_parent.get_selection(), m_style_manager, count_lines);
 }
 
+
+bool GLGizmoEmboss::on_is_selectable() const {
+    return wxGetApp().get_mode() != comSimple || get_app_config()->get_bool("objects_always_expert");
+}
+
+bool GLGizmoEmboss::on_is_activable() const {
+    const Selection& selection = m_parent.get_selection();
+    return on_is_actionable() || (!selection.is_empty() && selection.is_single_text() );
+}
+
+bool GLGizmoEmboss::on_is_actionable() const {
+    const Selection& selection = m_parent.get_selection();
+    const GLVolume  *gl_volume = get_selected_gl_volume(selection);
+    if (gl_volume == nullptr) return true;
+    const ModelObjectPtrs &objects = m_parent.get_model()->object_ptrs();
+    ModelVolume *volume = get_model_volume(*gl_volume, objects);
+    return (volume == nullptr || selection.is_single_full_instance()) && !selection.is_single_text();
+}
+
+void GLGizmoEmboss::trigger_action() {
+    const Selection& selection = m_parent.get_selection();
+    const GLVolume  *gl_volume = get_selected_gl_volume(selection);
+    if (gl_volume) {
+        const ModelObjectPtrs &objects = m_parent.get_model()->object_ptrs();
+        ModelVolume *volume = get_model_volume(*gl_volume, objects);
+        assert((volume == nullptr || selection.is_single_full_instance()) && !selection.is_single_text());
+    }
+    create_volume(ModelVolumeType::MODEL_PART);
+}
+
 void GLGizmoEmboss::set_volume_by_selection()
 {
     const Selection &selection = m_parent.get_selection();
@@ -1161,7 +1191,7 @@ void GLGizmoEmboss::set_volume_by_selection()
     if (gl_volume == nullptr)
         return reset_volume();
 
-    const ModelObjectPtrs &objects = m_parent.get_model()->objects;
+    const ModelObjectPtrs &objects = m_parent.get_model()->object_ptrs();
     ModelVolume *volume = get_model_volume(*gl_volume, objects);
     if (volume == nullptr)
         return reset_volume();
@@ -1211,7 +1241,7 @@ void GLGizmoEmboss::set_volume_by_selection()
 
         // Have to use some wxFont
         if (!wx_font.IsOk())
-            wx_font = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+            wx_font = wxGetApp().normal_font();
     }
     assert(wx_font.IsOk());
 
@@ -1363,7 +1393,7 @@ void GLGizmoEmboss::close()
     // close gizmo == open it again
     auto& mng = m_parent.get_gizmos_manager();
     if (mng.get_current_type() == GLGizmosManager::Emboss)
-        mng.open_gizmo(GLGizmosManager::Emboss);
+        mng.open_gizmo(GLGizmosManager::Emboss, false);
 }
 
 void GLGizmoEmboss::draw_window()
@@ -1917,7 +1947,7 @@ void GLGizmoEmboss::draw_model_type()
         // which discard m_volume pointer and set it to nullptr also selection is cleared so gizmo is automaticaly closed
         auto &mng = m_parent.get_gizmos_manager();
         if (mng.get_current_type() != GLGizmosManager::Emboss)
-            mng.open_gizmo(GLGizmosManager::Emboss);
+            mng.open_gizmo(GLGizmosManager::Emboss, false);
         // TODO: select volume back - Ask @Sasa
     }
 }
@@ -1953,7 +1983,7 @@ void GLGizmoEmboss::draw_style_rename_popup() {
 
     if (store) {
         // rename style in all objects and volumes
-        for (const ModelObject *mo :wxGetApp().plater()->model().objects) {
+        for (const ModelObject *mo :wxGetApp().plater()->model().object_ptrs()) {
             for (ModelVolume *mv : mo->volumes) { 
                 if (!mv->text_configuration.has_value()) continue;
                 std::string& name = mv->text_configuration->style.name;

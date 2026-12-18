@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Pavel Mikuš @Godrak, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
 ///|/ Copyright (c) 2014 Petr Ledvina @ledvinap
@@ -7,25 +8,56 @@
 ///|/ Copyright (c) Slic3r 2012 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Flow.hpp"
-#include "I18N.hpp"
-#include "Print.hpp"
-#include "Layer.hpp"
-#include "Layer.hpp"
+
 #include <cassert>
 #include <cmath>
+#include <limits>
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 
+#include "Config/ConfigDef.hpp"
+#include "I18N.hpp"
+#include "Layer.hpp"
+#include "Print.hpp"
+#include "PrintObject.hpp"
+#include "PrintRegion.hpp"
+
 namespace Slic3r {
+
+namespace {
+
+extruder_index_t configured_extruder_index(const int one_based)
+{
+    if (one_based <= 0)
+        return EXTRUDER_ID_UNKNOWN;
+    const int64_t zero_based = int64_t(one_based) - 1;
+    if (zero_based > int64_t((std::numeric_limits<extruder_index_t>::max)()))
+        throw Slic3r::InvalidArgument("Configured extruder ID exceeds extruder_index_t range");
+    return static_cast<extruder_index_t>(zero_based);
+}
+
+size_t extruder_config_index(const extruder_index_t extruder_id)
+{
+    if (extruder_id < EXTRUDER_ID_UNKNOWN)
+        throw Slic3r::InvalidArgument("Invalid negative extruder index");
+    return extruder_id == EXTRUDER_ID_UNKNOWN ? 0 : static_cast<size_t>(extruder_id);
+}
+
+}
 
 FlowErrorNegativeSpacing::FlowErrorNegativeSpacing() : 
 	FlowError("Flow::spacing() produced negative spacing. Did you set some extrusion width too small, or the (maximum) layer height too high?") {}
 
 FlowErrorNegativeFlow::FlowErrorNegativeFlow() :
     FlowError("Flow::mm3_per_mm() produced negative flow. Did you set some extrusion width too small, or the (maximum) layer height too high?") {}
+
+coord_t Flow::scaled_height() const {
+    return scale_to_layer_coord(this->m_height);
+}
 
 // This static method returns a sane extrusion width default.
 float Flow::auto_extrusion_width(FlowRole role, float nozzle_diameter)
@@ -74,9 +106,13 @@ static inline void throw_on_missing_variable(const std::string &opt_key, const c
 }
 
 // Used to provide hints to the user on default extrusion width values, and to provide reasonable values to the PlaceholderParser.
-double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionFloatOrPercent* opt, const ConfigOptionResolver& config, const unsigned int first_printing_extruder)
+double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionFloatOrPercent* opt, const ConfigOptionResolver& config, const extruder_index_t first_printing_extruder)
 {
     assert(opt != nullptr);
+    if (first_printing_extruder == EXTRUDER_ID_UNKNOWN)
+        throw InvalidArgument("Flow::extrusion_width requires a known extruder index");
+    if (first_printing_extruder < EXTRUDER_ID_UNKNOWN)
+        throw InvalidArgument("Flow::extrusion_width received an invalid negative extruder index");
 
     bool first_layer = boost::starts_with(opt_key, "first_layer_") || boost::starts_with(opt_key, "brim_");
     if (!first_layer && boost::starts_with(opt_key, "skirt_")) {
@@ -95,7 +131,7 @@ double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionFloat
         auto opt_nozzle_diameters = config.option<ConfigOptionFloats>("nozzle_diameter");
         if (opt_nozzle_diameters == nullptr)
             throw_on_missing_variable(opt_key, "nozzle_diameter");
-        return opt->get_abs_value(float(opt_nozzle_diameters->get_at(first_printing_extruder)));
+        return opt->get_effective_value(float(opt_nozzle_diameters->get_at(first_printing_extruder)));
     }
 
     if (opt->value == 0.) {
@@ -294,7 +330,7 @@ const ConfigOptionFloatOrPercent* Flow::extrusion_spacing_option(std::string opt
 }
 
 // Used to provide hints to the user on default extrusion width values, and to provide reasonable values to the PlaceholderParser.
-double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionResolver &config, const unsigned int first_printing_extruder)
+double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionResolver &config, const extruder_index_t first_printing_extruder)
 {
     return extrusion_width(opt_key, config.option<ConfigOptionFloatOrPercent>(opt_key), config, first_printing_extruder);
 }
@@ -310,29 +346,29 @@ Flow Flow::new_from_config(FlowRole role, const DynamicConfig& print_config, flo
         config_width.set(*print_config.option("external_perimeter_extrusion_width"));
         config_spacing.set(*print_config.option("external_perimeter_extrusion_spacing"));
         // external peri spacing is only half spacing -> transform it into a full spacing
-        if (!config_spacing.is_phony() && !config_spacing.value == 0) {
-            double raw_spacing = config_spacing.get_abs_value(nozzle_diameter);
+        if (!config_spacing.is_phony() && config_spacing.value != 0) {
+            double raw_spacing = config_spacing.get_effective_value(nozzle_diameter);
             config_spacing.percent = false;
             config_spacing.value = rounded_rectangle_extrusion_spacing(
                 rounded_rectangle_extrusion_width_from_spacing(raw_spacing, layer_height, 0.5f),
                 layer_height, 1.f);
         }
-        overlap = (float)print_config.get_abs_value("external_perimeter_overlap", 1.0);
+        overlap = (float)print_config.option("external_perimeter_overlap")->get_effective_value(1.0);
     } else if (role == frPerimeter) {
         config_width.set(*print_config.option("perimeter_extrusion_width"));
         config_spacing.set(*print_config.option("perimeter_extrusion_spacing"));
-        overlap = (float)print_config.get_abs_value("perimeter_overlap", 1.);
+        overlap = (float)print_config.option("perimeter_overlap")->get_effective_value(1.);
     } else if (role == frInfill) {
         config_width.set(*print_config.option("infill_extrusion_width"));
         config_spacing.set(*print_config.option("infill_extrusion_spacing"));
     } else if (role == frSolidInfill) {
         config_width.set(*print_config.option("solid_infill_extrusion_width"));
         config_spacing.set(*print_config.option("solid_infill_extrusion_spacing"));
-        overlap = (float)print_config.get_abs_value("solid_infill_overlap", 1.);
+        overlap = (float)print_config.option("solid_infill_overlap")->get_effective_value(1.);
     } else if (role == frTopSolidInfill) {
         config_width.set(*print_config.option("top_infill_extrusion_width"));
         config_spacing.set(*print_config.option("top_infill_extrusion_spacing"));
-        overlap = (float)print_config.get_abs_value("top_solid_infill_overlap", 1.);
+        overlap = (float)print_config.option("top_solid_infill_overlap")->get_effective_value(1.);
     } else {
         throw Slic3r::InvalidArgument("Unknown role");
     }
@@ -361,7 +397,7 @@ Flow Flow::new_from_config(FlowRole role, const DynamicConfig& print_config, flo
     // Here this->extruder(role) - 1 may underflow to MAX_INT, but then the get_at() will follback to zero'th element, so everything is all right.
     return Flow::new_from_config_width(role, config_width, config_spacing, nozzle_diameter, layer_height, 
         std::min(role == frTopSolidInfill ? 1.f : overlap, filament_max_overlap));
-    //bridge ? (float)m_config.bridge_flow_ratio.get_abs_value(1) : 0.0f);
+    //bridge ? (float)m_config.bridge_flow_ratio.get_effective_value(1) : 0.0f);
 }
 
 // This constructor builds a Flow object from an extrusion width config setting
@@ -385,7 +421,7 @@ Flow Flow::new_from_config_width(FlowRole role, const ConfigOptionFloatOrPercent
                 w = auto_extrusion_width(role, nozzle_diameter);
             } else {
                 // If user set a manual value, use it.
-                w = float(width.get_abs_value(nozzle_diameter));
+                w = float(width.get_effective_value(nozzle_diameter));
             }
         } else {
             if (!spacing.percent && spacing.value == 0.) {
@@ -393,7 +429,7 @@ Flow Flow::new_from_config_width(FlowRole role, const ConfigOptionFloatOrPercent
                 w = auto_extrusion_width(role, nozzle_diameter);
             } else {
                 // If user set a manual value, use it.
-                return new_from_spacing(float(spacing.get_abs_value(nozzle_diameter)), nozzle_diameter, height, spacing_ratio, false);
+                return new_from_spacing(float(spacing.get_effective_value(nozzle_diameter)), nozzle_diameter, height, spacing_ratio, false);
             }
         }
     }
@@ -416,7 +452,7 @@ Flow Flow::new_from_config_width(FlowRole role, const ConfigOptionFloatOrPercent
             w = auto_extrusion_width(role, nozzle_diameter);
         } else {
             // If user set a manual value, use it.
-            w = float(width.get_abs_value(nozzle_diameter));
+            w = float(width.get_effective_value(nozzle_diameter));
         }
     } else {
         if (!spacing.percent && spacing.value == 0.) {
@@ -424,7 +460,7 @@ Flow Flow::new_from_config_width(FlowRole role, const ConfigOptionFloatOrPercent
             w = auto_extrusion_width(role, nozzle_diameter);
         } else {
             // If user set a manual value, use it.
-            return new_from_spacing(float(spacing.get_abs_value(nozzle_diameter)), nozzle_diameter, height, spacing_ratio, false);
+            return new_from_spacing(float(spacing.get_effective_value(nozzle_diameter)), nozzle_diameter, height, spacing_ratio, false);
         }
     }
 
@@ -598,15 +634,26 @@ double Flow::mm3_per_mm() const
 
 Flow support_material_flow(const PrintObject* object, float layer_height)
 {
-    int extruder_id = object->config().support_material_extruder.value - 1;
-    if (extruder_id < 0) {
+    extruder_index_t extruder_id = configured_extruder_index(object->config().support_material_extruder.value);
+    if (extruder_id == EXTRUDER_ID_UNKNOWN) {
         if (!object->layers().empty()) {
-            extruder_id = object->layers().front()->get_region(0)->region().config().infill_extruder - 1;
+            extruder_id = configured_extruder_index(object->layers().front().region(0).region().config().infill_extruder);
         } else {
-            extruder_id = object->default_region_config(object->print()->default_region_config()).infill_extruder - 1;
+            extruder_id = configured_extruder_index(object->default_region_config(object->print()->default_region_config()).infill_extruder);
         }
     }
-    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_id);
+    if (extruder_id == EXTRUDER_ID_UNKNOWN) {
+        // get biggest used for the print.
+        double biggest_nzl= 0 ;
+        for (extruder_index_t extr_id : object->object_extruders()) {
+            double new_nzl = object->print()->config().nozzle_diameter.get_at(extr_id);
+            if (new_nzl > biggest_nzl) {
+                extruder_id = extr_id;
+                biggest_nzl = new_nzl;
+            }
+        }
+    }
+    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_config_index(extruder_id));
     const ConfigOptionFloatOrPercent& width = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_width;
     const ConfigOptionFloatOrPercent& spacing = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_spacing;
     float max_height = 0.f;
@@ -615,12 +662,12 @@ Flow support_material_flow(const PrintObject* object, float layer_height)
         max_height = Flow::auto_extrusion_width(frSupportMaterialInterface, nzd);
     } else {
         // If user set a manual value, use it.
-        max_height = float(width.get_abs_value(nzd));
+        max_height = float(width.get_effective_value(nzd));
     }
     if (layer_height <= 0) { // get default layer height for material interface
-        layer_height = object->config().support_material_layer_height.get_abs_value(nzd);
+        layer_height = object->config().support_material_layer_height.get_effective_value(nzd);
         if (layer_height == 0) {
-            layer_height = object->print()->config().max_layer_height.get_abs_value(extruder_id, nzd);
+            layer_height = object->print()->config().max_layer_height.get_effective_value(nzd, extruder_config_index(extruder_id));
             if (layer_height == 0 || !object->print()->config().max_layer_height.is_enabled()) {
                 layer_height = nzd * 0.75;
             }
@@ -635,7 +682,7 @@ Flow support_material_flow(const PrintObject* object, float layer_height)
         // if object->config().support_material_extruder == 0 (which means to not trigger tool change, but use the current extruder instead), get_at will return the 0th component.
         float(nzd),
         layer_height,
-        extruder_id < 0 ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_id), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
+        extruder_id == EXTRUDER_ID_UNKNOWN ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_config_index(extruder_id)), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
         // bridge_flow_ratio
         0.f);
 }
@@ -654,12 +701,12 @@ Flow support_material_1st_layer_flow(const PrintObject *object, float layer_heig
     if (layer_height <= 0.f && !object->print()->config().nozzle_diameter.empty()){
         slice_height = (float)object->get_first_layer_height();
     }
-    int extruder_id = object->config().support_material_extruder.value -1;
-    if (extruder_id < 0) {
+    extruder_index_t extruder_id = configured_extruder_index(object->config().support_material_extruder.value);
+    if (extruder_id == EXTRUDER_ID_UNKNOWN) {
         if (!object->layers().empty()) {
-            extruder_id = object->layers().front()->get_region(0)->region().config().infill_extruder - 1;
+            extruder_id = configured_extruder_index(object->layers().front().region(0).region().config().infill_extruder);
         } else {
-            extruder_id = object->default_region_config(object->print()->default_region_config()).infill_extruder - 1;
+            extruder_id = configured_extruder_index(object->default_region_config(object->print()->default_region_config()).infill_extruder);
         }
     }
     return Flow::new_from_config_width(
@@ -667,25 +714,25 @@ Flow support_material_1st_layer_flow(const PrintObject *object, float layer_heig
         // The width parameter accepted by new_from_config_width is of type ConfigOptionFloatOrPercent, the Flow class takes care of the percent to value substitution.
         (width.value > 0) ? width : object->config().extrusion_width,
         (spacing.value > 0) ? spacing : object->config().extrusion_spacing, // can be used if first_layer_extrusion_width is phony
-        float(print_config.nozzle_diameter.get_at(extruder_id)),
+        float(print_config.nozzle_diameter.get_at(extruder_config_index(extruder_id))),
         slice_height,
-        extruder_id < 0 ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_id), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
+        extruder_id == EXTRUDER_ID_UNKNOWN ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_config_index(extruder_id)), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
         // bridge_flow_ratio
         0.f);
 }
 
 Flow support_material_interface_flow(const PrintObject* object, float layer_height)
 {
-    int extruder_id = object->config().support_material_interface_extruder.value - 1;
-    if (extruder_id < 0) {
+    extruder_index_t extruder_id = configured_extruder_index(object->config().support_material_interface_extruder.value);
+    if (extruder_id == EXTRUDER_ID_UNKNOWN) {
         assert(!object->layers().empty() || object->num_printing_regions() > 0);
         if (!object->layers().empty()) {
-            extruder_id = object->layers().front()->get_region(0)->region().config().infill_extruder - 1;
+            extruder_id = configured_extruder_index(object->layers().front().region(0).region().config().infill_extruder);
         } else {
-            extruder_id = object->default_region_config(object->print()->default_region_config()).infill_extruder - 1;
+            extruder_id = configured_extruder_index(object->default_region_config(object->print()->default_region_config()).infill_extruder);
         }
     }
-    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_id);
+    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_config_index(extruder_id));
     const ConfigOptionFloatOrPercent& width = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_width;
     const ConfigOptionFloatOrPercent& spacing = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_spacing;
     float max_height = 0.f;
@@ -694,12 +741,12 @@ Flow support_material_interface_flow(const PrintObject* object, float layer_heig
         max_height = Flow::auto_extrusion_width(frSupportMaterialInterface, nzd);
     } else {
         // If user set a manual value, use it.
-        max_height = float(width.get_abs_value(nzd));
+        max_height = float(width.get_effective_value(nzd));
     }
     if (layer_height <= 0) { // get default layer height for material interface
-        layer_height = object->config().support_material_interface_layer_height.get_abs_value(nzd);
+        layer_height = object->config().support_material_interface_layer_height.get_effective_value(nzd);
         if (layer_height == 0) {
-            layer_height = object->print()->config().max_layer_height.get_abs_value(extruder_id, nzd);
+            layer_height = object->print()->config().max_layer_height.get_effective_value(nzd, extruder_config_index(extruder_id));
             if (layer_height == 0 || !object->print()->config().max_layer_height.is_enabled()) {
                 layer_height = nzd * 0.75;
             }
@@ -714,18 +761,18 @@ Flow support_material_interface_flow(const PrintObject* object, float layer_heig
         // if object->config().support_material_interface_extruder == 0 (which means to not trigger tool change, but use the current extruder instead), get_at will return the 0th component.
         float(nzd),
         layer_height,
-        extruder_id < 0 ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_id), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
+        extruder_id == EXTRUDER_ID_UNKNOWN ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_config_index(extruder_id)), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
         // bridge_flow_ratio
         0.f);
 }
 
 Flow raft_flow(const PrintObject* object, float layer_height)
 {
-    int extruder_id = object->config().support_material_interface_extruder.value - 1;
-    if (extruder_id < 0) {
-        extruder_id = object->layers().front()->get_region(0)->region().config().perimeter_extruder - 1;
+    extruder_index_t extruder_id = configured_extruder_index(object->config().support_material_interface_extruder.value);
+    if (extruder_id == EXTRUDER_ID_UNKNOWN) {
+        extruder_id = configured_extruder_index(object->layers().front().region(0).region().config().perimeter_extruder);
     }
-    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_id);
+    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_config_index(extruder_id));
     const ConfigOptionFloatOrPercent& width = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_width;
     const ConfigOptionFloatOrPercent& spacing = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_spacing;
     float max_height = 0.f;
@@ -734,12 +781,12 @@ Flow raft_flow(const PrintObject* object, float layer_height)
         max_height = Flow::auto_extrusion_width(frSupportMaterial, nzd);
     } else {
         // If user set a manual value, use it.
-        max_height = float(width.get_abs_value(nzd));
+        max_height = float(width.get_effective_value(nzd));
     }
     if (layer_height <= 0) { // get default layer height for material interface
-        layer_height = object->config().raft_interface_layer_height.get_abs_value(nzd);
+        layer_height = object->config().raft_interface_layer_height.get_effective_value(nzd);
         if (layer_height == 0) {
-            layer_height = object->print()->config().max_layer_height.get_abs_value(extruder_id, nzd);
+            layer_height = object->print()->config().max_layer_height.get_effective_value(nzd, extruder_config_index(extruder_id));
             if (layer_height == 0 || !object->print()->config().max_layer_height.is_enabled()) {
                 layer_height = nzd * 0.75;
             }
@@ -754,18 +801,18 @@ Flow raft_flow(const PrintObject* object, float layer_height)
         // if object->config().support_material_interface_extruder == 0 (which means to not trigger tool change, but use the current extruder instead), get_at will return the 0th component.
         float(nzd),
         layer_height,
-        extruder_id < 0 ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_id), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
+        extruder_id == EXTRUDER_ID_UNKNOWN ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_config_index(extruder_id)), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
         // bridge_flow_ratio
         0.f);
 }
 
 Flow raft_interface_flow(const PrintObject* object, float layer_height)
 {
-    int extruder_id = object->config().support_material_interface_extruder.value - 1;
-    if (extruder_id < 0) {
-        extruder_id = object->layers().front()->get_region(0)->region().config().infill_extruder - 1;
+    extruder_index_t extruder_id = configured_extruder_index(object->config().support_material_interface_extruder.value);
+    if (extruder_id == EXTRUDER_ID_UNKNOWN) {
+        extruder_id = configured_extruder_index(object->layers().front().region(0).region().config().infill_extruder);
     }
-    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_id);
+    double nzd = object->print()->config().nozzle_diameter.get_at(extruder_config_index(extruder_id));
     const ConfigOptionFloatOrPercent& width = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_width;
     const ConfigOptionFloatOrPercent& spacing = (object->config().support_material_extrusion_width.value > 0) ? object->config().support_material_extrusion_width : object->config().extrusion_spacing;
     float max_height = 0.f;
@@ -774,12 +821,12 @@ Flow raft_interface_flow(const PrintObject* object, float layer_height)
         max_height = Flow::auto_extrusion_width(frSupportMaterialInterface, nzd);
     } else {
         // If user set a manual value, use it.
-        max_height = float(width.get_abs_value(nzd));
+        max_height = float(width.get_effective_value(nzd));
     }
     if (layer_height <= 0) { // get default layer height for material interface
-        layer_height = object->config().raft_interface_layer_height.get_abs_value(nzd);
+        layer_height = object->config().raft_interface_layer_height.get_effective_value(nzd);
         if (layer_height == 0) {
-            layer_height = object->print()->config().max_layer_height.get_abs_value(extruder_id, nzd);
+            layer_height = object->print()->config().max_layer_height.get_effective_value(nzd, extruder_config_index(extruder_id));
             if (layer_height == 0 || !object->print()->config().max_layer_height.is_enabled()) {
                 layer_height = nzd * 0.75;
             }
@@ -794,7 +841,7 @@ Flow raft_interface_flow(const PrintObject* object, float layer_height)
         // if object->config().support_material_interface_extruder == 0 (which means to not trigger tool change, but use the current extruder instead), get_at will return the 0th component.
         float(nzd),
         layer_height,
-        extruder_id < 0 ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_id), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
+        extruder_id == EXTRUDER_ID_UNKNOWN ? 1 : object->config().get_computed_value("filament_max_overlap", extruder_config_index(extruder_id)), //if can get an extruder, then use its param, or use full overlap if we don't know the extruder id.
         // bridge_flow_ratio
         0.f);
 }

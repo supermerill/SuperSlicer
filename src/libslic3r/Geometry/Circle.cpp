@@ -1,10 +1,14 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2022 Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "Circle.hpp"
 
-#include "../Polygon.hpp"
+#include "libslic3r/Polygon.hpp"
+#include "libslic3r/PointUtils.hpp"
 
 #include <numeric>
 #include <random>
@@ -16,7 +20,7 @@ Point circle_center_taubin_newton(const Points::const_iterator& input_begin, con
 {
     Vec2ds tmp;
     tmp.reserve(std::distance(input_begin, input_end));
-    std::transform(input_begin, input_end, std::back_inserter(tmp), [] (const Point& in) { return unscale(in); } );
+    std::transform(input_begin, input_end, std::back_inserter(tmp), [] (const Point& in) { return unscale_p(in); } );
     Vec2d center = circle_center_taubin_newton(tmp.cbegin(), tmp.end(), cycles);
 	return Point::new_scale(center.x(), center.y());
 }
@@ -245,7 +249,7 @@ bool ArcCircle::try_create_circle(const Point& p1, const Point& p2, const Point&
 
     //BBS: use area of triangle to judge whether three points are almostly on one line
     //Because the point is scale_ once, so area should scale_ twice.
-    if (fabs((y1 - y2) * (x1 - x3) - (y1 - y3) * (x1 - x2)) <= scale_(scale_(Parallel_area_threshold)))
+    if (fabs((y1 - y2) * (x1 - x3) - (y1 - y3) * (x1 - x2)) <= scale_d(scale_d(Parallel_area_threshold)))
         return false;
 
     double a = x1 * (y2 - y3) - y1 * (x2 - x3) + x2 * y3 - x3 * y2;

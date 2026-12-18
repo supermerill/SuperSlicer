@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2021 Jason Scurtu @xarbit
 ///|/ Copyright (c) 2019 John Drake @foxox
@@ -8,7 +9,11 @@
 ///|/ Copyright (c) 2014 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* MainFrame connects application menus to Plater actions. Menu availability reads
+   Plater's cached exporter suitability; it does not run a provider query. */
 #include "MainFrame.hpp"
 
 #include <wx/debug.h>
@@ -29,17 +34,19 @@
 #include <boost/log/trivial.hpp>
 
 #include "libslic3r/Polygon.hpp"
-#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Time.hpp"
 
-#include "../Utils/Process.hpp"
+#include "slic3r/Utils/Process.hpp"
 #include "3DScene.hpp"
 #include "GLCanvas3D.hpp"
 #include "GUI_ObjectList.hpp"
 #include "I18N.hpp"
 #include "InstanceCheck.hpp"
+#include "Jobs/Worker.hpp"
 #include "Mouse3DController.hpp"
 #include "Plater.hpp"
 #include "PrintHostDialogs.hpp"
@@ -57,7 +64,6 @@
 #include "MsgDialog.hpp"
 #include "Notebook.hpp"
 #include "GUI_Factories.hpp"
-#include "GUI_ObjectList.hpp"
 #include "GalleryDialog.hpp"
 #include "NotificationManager.hpp"
 #include "Preferences.hpp"
@@ -66,6 +72,27 @@
 #include <dbt.h>
 #include <shlobj.h>
 #endif // _WIN32
+
+/*
+MainFrame owns the application's main windows and menus. Construction connects
+menu commands to Plater actions; update handlers decide which commands are
+available from current GUI state. The frame requests work from Plater rather
+than running slicing or a file exporter from a menu callback.
+
+Representative direct calls (branches are not a timeline):
+
+    MainFrame::MainFrame()
+        |-- init_tabpanel()
+        |-- init_menubar_as_gcodeviewer()
+        |-- update_layout()
+        |-- Bind()
+        `-- update_ui_from_settings()
+
+    MainFrame::update_menubar()
+        |-- printer_technology()
+        |-- SetItemLabel()
+        `-- m_menubar->EnableTop()
+*/
 
 namespace Slic3r {
 namespace GUI {
@@ -132,7 +159,9 @@ static wxIcon main_frame_icon(GUI_App::EAppMode app_mode)
     }
     return wxIcon(path, wxBITMAP_TYPE_ICO);
 #else // _WIN32
-    return wxIcon(Slic3r::var(app_mode == GUI_App::EAppMode::Editor ? SLIC3R_APP_KEY "_128px.png" : GCODEVIEWER_APP_KEY "_128px.png"), wxBITMAP_TYPE_PNG);
+    wxIcon icon;
+    icon.CopyFromBitmap(get_bmp_bundle(wxGetApp().dark_icon_name(), 128)->GetBitmap(wxSize(128, 128)));
+    return icon;
 #endif // _WIN32
 }
 
@@ -145,6 +174,7 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxDEFAULT_FRAME_S
 {
     // Fonts were created by the DPIFrame constructor for the monitor, on which the window opened.
     wxGetApp().update_fonts(this);
+    this->SetFont(wxGetApp().normal_font());
 /*
 #ifndef __WXOSX__ // Don't call SetFont under OSX to avoid name cutting in ObjectList 
     this->SetFont(this->normal_font());
@@ -242,6 +272,15 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxDEFAULT_FRAME_S
         //std::cout << "Not closing!\n";
         //event.Veto();
         //return;
+
+        // The dialog of the inputs of an export is modal and a child of this window: the window cannot be destroyed under it.
+        // The dialog is asked to cancel, the closing is refused for now and asked again, with the same force, once the dialog
+        // (and the windows it opened) have returned.
+        if (m_plater != nullptr && m_plater->close_export_inputs_dialog([this, force = !event.CanVeto()]() { Close(force); }, !event.CanVeto(), true)) {
+            if (event.CanVeto())
+                event.Veto();
+            return;
+        }
 
         if (event.CanVeto() && m_plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(true)) {
             // prevents to open the save dirty project dialog
@@ -912,6 +951,7 @@ void MainFrame::shutdown()
 #endif // _WIN32
 
     if (m_plater != nullptr) {
+
         m_plater->get_ui_job_worker().cancel_all();
 
         //close calibration dialog if opened
@@ -1023,11 +1063,11 @@ void MainFrame::update_title()
         // m_plater->get_project_filename() produces file name including path, but excluding extension.
         // Don't try to remove the extension, it would remove part of the file name after the last dot!
         wxString project = from_path(into_path(m_plater->get_project_filename()).filename());
-//        wxString dirty_marker = (!m_plater->model().objects.empty() && m_plater->is_project_dirty()) ? "*" : "";
+//        wxString dirty_marker = (!m_plater->model().objects().empty() && m_plater->is_project_dirty()) ? "*" : "";
         wxString dirty_marker = m_plater->is_project_dirty() ? "*" : "";
         if (!dirty_marker.empty() || !project.empty()) {
             if (!dirty_marker.empty() && project.empty()) {
-                if (!m_plater->model().objects.empty())
+                if (!m_plater->model().objects().empty())
                     project = m_plater->get_project_filename();
                 if (project.empty())
                     project = _L("Untitled");
@@ -1390,7 +1430,7 @@ bool MainFrame::can_start_new_project() const
     return m_plater && (!m_plater->get_project_filename(".3mf").IsEmpty() || 
                         GetTitle().StartsWith('*')||
                         wxGetApp().has_current_preset_changes() || 
-                        !m_plater->model().objects.empty() );
+                        !m_plater->model().objects().empty() );
 }
 
 bool MainFrame::can_save() const
@@ -1426,7 +1466,7 @@ bool MainFrame::save_project_as(const wxString& filename)
 
 bool MainFrame::can_export_model() const
 {
-    return (m_plater != nullptr) && !m_plater->model().objects.empty();
+    return (m_plater != nullptr) && !m_plater->model().objects().empty();
 }
 
 bool MainFrame::can_export_toolpaths() const
@@ -1436,7 +1476,7 @@ bool MainFrame::can_export_toolpaths() const
 
 bool MainFrame::can_export_supports() const
 {
-    if ((m_plater == nullptr) || (m_plater->printer_technology() != ptSLA) || m_plater->model().objects.empty())
+    if ((m_plater == nullptr) || (m_plater->printer_technology() != ptSLA) || m_plater->model().objects().empty())
         return false;
 
     bool can_export = false;
@@ -1457,7 +1497,7 @@ bool MainFrame::can_export_gcode() const
     if (m_plater == nullptr)
         return false;
 
-    if (m_plater->model().objects.empty())
+    if (m_plater->model().objects().empty())
         return false;
 
     if (m_plater->is_export_gcode_scheduled())
@@ -1470,25 +1510,27 @@ bool MainFrame::can_export_gcode() const
 
 bool MainFrame::can_send_gcode() const
 {
-    if (m_plater && ! m_plater->model().objects.empty())
+    if (m_plater && ! m_plater->model().objects().empty())
         if (const DynamicPrintConfig *cfg = wxGetApp().preset_bundle->physical_printers.get_selected_printer_config(); cfg)
             if (const auto *print_host_opt = cfg->option<ConfigOptionString>("print_host"); print_host_opt)
                 return ! print_host_opt->value.empty();
     return false;
 }
 
+// Read GUI readiness and cached exporter suitability before checking connected drives; no QUERY or export is started, and absent models, scheduled exports or unsuitable FFF providers disable the menu action.
 bool MainFrame::can_export_gcode_sd() const
 {
 	if (m_plater == nullptr)
 		return false;
 
-	if (m_plater->model().objects.empty())
+	if (m_plater->model().objects().empty())
 		return false;
 
 	if (m_plater->is_export_gcode_scheduled())
 		return false;
 
-	// TODO:: add other filters
+	if (!m_plater->supports_removable_media_export())
+		return false;
 
 	return wxGetApp().removable_drive_manager()->status().has_removable_drives;
 }
@@ -1501,7 +1543,7 @@ bool MainFrame::can_eject() const
 bool MainFrame::can_slice() const
 {
     bool bg_proc = wxGetApp().app_config->get_bool("background_processing");
-    return (m_plater != nullptr) ? !m_plater->model().objects.empty() && !bg_proc : false;
+    return (m_plater != nullptr) ? !m_plater->model().objects().empty() && !bg_proc : false;
 }
 
 bool MainFrame::can_change_view() const
@@ -1522,7 +1564,7 @@ bool MainFrame::can_change_view() const
 
 bool MainFrame::can_select() const
 {
-    return (m_plater != nullptr) && !m_plater->model().objects.empty();
+    return (m_plater != nullptr) && !m_plater->model().objects().empty();
 }
 
 bool MainFrame::can_deselect() const
@@ -1537,12 +1579,12 @@ bool MainFrame::can_delete() const
 
 bool MainFrame::can_delete_all() const
 {
-    return (m_plater != nullptr) && !m_plater->model().objects.empty();
+    return (m_plater != nullptr) && !m_plater->model().objects().empty();
 }
 
 bool MainFrame::can_reslice() const
 {
-    return (m_plater != nullptr) && !m_plater->model().objects.empty();
+    return (m_plater != nullptr) && !m_plater->model().objects().empty();
 }
 
 void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
@@ -1810,18 +1852,22 @@ void MainFrame::init_menubar_as_editor()
         append_menu_item(import_menu, wxID_ANY, _L("Import STL/3MF/STEP/OBJ/AM&F") + dots + "\tCtrl+I", _L("Load a model"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->add_model(); }, "import_plater", nullptr,
             [this](){return m_plater != nullptr; }, this);
-        
+
         append_menu_item(import_menu, wxID_ANY, _L("Import STL (Imperial Units)"), _L("Load an model saved with imperial units"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->add_model(true); }, "import_plater", nullptr,
             [this](){return m_plater != nullptr; }, this);
-        
+
         append_menu_item(import_menu, wxID_ANY, _L("Import SLA Archive") + dots, _L("Load an SLA archive"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->import_sl1_archive(); }, "import_plater", nullptr,
             [this](){return m_plater != nullptr && m_plater->get_ui_job_worker().is_idle(); }, this);
-    
+
         append_menu_item(import_menu, wxID_ANY, _L("Import ZIP Archive") + dots, _L("Load a ZIP archive"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->import_zip_archive(); }, "import_plater", nullptr,
             [this]() {return m_plater != nullptr; }, this);
+
+        append_menu_item(import_menu, wxID_ANY, _L("Import HFP") + dots + "\tCtrl+P", _L("Load a .hfp file to your model."),
+            [this](wxCommandEvent&) { if (m_plater) m_plater->load_model_hueforge(); }, "import_plater", nullptr,
+            [this](){return m_plater != nullptr; }, this);
 
         import_menu->AppendSeparator();
         append_menu_item(import_menu, wxID_ANY, _L("Import &Config") + dots + "\tCtrl+L", _L("Load exported configuration file"),
@@ -1966,11 +2012,11 @@ void MainFrame::init_menubar_as_editor()
 #ifdef __APPLE__
         append_menu_item(editMenu, wxID_ANY, _L("Re&load from Disk") + dots + "\tCtrl+Shift+R",
             _L("Reload the platter from disk"), [this](wxCommandEvent&) { m_plater->reload_all_from_disk(); },
-            "", nullptr, [this]() {return !m_plater->model().objects.empty(); }, this);
+            "", nullptr, [this]() {return !m_plater->model().objects().empty(); }, this);
 #else
         append_menu_item(editMenu, wxID_ANY, _L("Re&load from Disk") + "\t" + "F5",
             _L("Reload the plater from disk"), [this](wxCommandEvent&) { m_plater->reload_all_from_disk(); },
-            "", nullptr, [this]() {return !m_plater->model().objects.empty(); }, this);
+            "", nullptr, [this]() {return !m_plater->model().objects().empty(); }, this);
 #endif // __APPLE__
 
         editMenu->AppendSeparator();
@@ -2302,7 +2348,7 @@ void MainFrame::export_config(bool to_prusa)
     if (!file.IsEmpty()) {
         wxGetApp().app_config->update_config_dir(get_dir_name(file));
         m_last_config = file;
-        config.save(file.ToUTF8().data(), to_prusa);
+        config.save(file.ToUTF8().data(), ConfigWriteTarget::GCode, to_prusa);
     }
 }
 

@@ -5,6 +5,7 @@
  * MIT licensed
  */
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,23 @@
 #define DELIMITERS   DELIMITER PR_DELIMITER MT_DELIMITER
 #define VALID_CHARS  NUMBERS ALPHA DELIMITERS
 
-static const size_t MAX_SIZE     = sizeof(char) * 255;
+/*
+ * This library parses and compares versions for C callers. Each parsed
+ * version owns its counters and suffixes. Parsing builds a temporary result
+ * so a failed call cannot damage a live version.
+ *
+ *   semver_parse validates the input, copies it to a local 256-byte buffer,
+ *     and parses into a temporary version.
+ *     semver_is_valid checks length and characters; failure returns -1 early.
+ *     parse_slice splits '+' metadata first so its hyphens stay in metadata.
+ *     parse_slice then splits '-' prerelease.
+ *     semver_parse_version validates and allocates counters.
+ *       read_counters parses two to four decimal groups.
+ *     semver_free releases the temporary result on failure, or the caller's
+ *       previous fields before moving the temporary result on success.
+ *   semver_count_version calls read_counters directly without allocating.
+ */
+enum { MAX_SIZE = 255 };
 static const int MAX_SAFE_INT = (unsigned int) -1 >> 1;
 
 #ifdef _WIN32
@@ -102,147 +119,85 @@ parse_int (const char *s) {
 }
 
 /*
- * Return a string allocated on the heap with the content from sep to end and
- * terminate buf at sep.
+ * Split the caller's writable copy buf at the first sep. *out must be NULL
+ * on entry. If sep is absent, leave buf and *out unchanged and return 0.
+ * Reject an empty suffix, a leading, trailing or doubled dot, or any '+' in
+ * the suffix; on error or allocation failure, leave buf and *out unchanged
+ * and return -1. On success, replace sep in buf with NUL, store a malloc'ed
+ * copy of the suffix in *out (caller frees with free) and return 0.
  */
-static char *
-parse_slice (char *buf, char sep) {
-  char *pr, *part;
-  size_t plen;
+static int
+parse_slice (char *buf, char sep, char **out) {
+  char *split = strchr(buf, sep);
+  if (split == NULL) return 0;
+  const char *suffix = split + 1;
+  size_t len = strlen(suffix);
+  if (!len || suffix[0] == '.' || suffix[len - 1] == '.' ||
+      strstr(suffix, "..") || strchr(suffix, '+')) return -1;
 
-  /* Find separator in buf */
-  pr = strchr(buf, sep);
-  if (pr == NULL) return NULL;
-  /* Length from separator to end of buf */
-  plen = strlen(pr);
-
-  /* Copy from buf into new string */
-  part = calloc(plen + 1, sizeof(*part));
-  if (part == NULL) return NULL;
-  memcpy(part, pr + 1, plen);
-  /* Null terminate new string */
-  part[plen] = '\0';
-
-  /* Terminate buf where separator was */
-  *pr = '\0';
-
-  return part;
+  *out = malloc(len + 1);
+  if (*out == NULL) return -1;
+  memcpy(*out, suffix, len + 1);
+  *split = '\0';
+  return 0;
 }
-
-/**
- * Parses a string as semver expression.
- *
- * Returns:
- *
- * `0` - Parsed successfully
- * `-1` - In case of error
- */
 
 int
 semver_parse (const char *str, semver_t *ver) {
-  int valid, res;
-  size_t len;
-  char *buf;
-  valid = semver_is_valid(str);
-  if (!valid) return -1;
-
-  len = strlen(str);
-  buf = calloc(len + 1, sizeof(*buf));
-  if (buf == NULL) return -1;
+  semver_t parsed = {0};
+  char buf[MAX_SIZE + 1];
+  if (!semver_is_valid(str)) return -1;
   strcpy(buf, str);
-
-  ver->metadata = parse_slice(buf, MT_DELIMITER[0]);
-  ver->prerelease = parse_slice(buf, PR_DELIMITER[0]);
-
-  res = semver_parse_version(buf, ver);
-  free(buf);
-#if DEBUG > 0
-  printf("[debug] semver.c %s = %d.%d.%d, %s %s\n", str, ver->major, ver->minor, ver->patch, ver->prerelease, ver->metadata);
-#endif
-  return res;
+  if (parse_slice(buf, '+', &parsed.metadata) ||
+      parse_slice(buf, '-', &parsed.prerelease) ||
+      semver_parse_version(buf, &parsed)) {
+    semver_free(&parsed);
+    return -1;
+  }
+  semver_free(ver);
+  *ver = parsed;
+  return 0;
 }
 
-/**
- * count he numbezr of int
- */
+/* Read two to four dot-separated decimal groups (0..INT_MAX) into the
+ * caller's four-element array and return the count. On error, return -1;
+ * the caller must ignore any values already written. */
+static int
+read_counters(const char *str, int values[4]) {
+  int count = 0;
+  for (;;) {
+    int value = 0;
+    if (count == 4 || *str < '0' || *str > '9') return -1;
+    do {
+      int digit = *str++ - '0';
+      /* Check before multiplying so an oversized group never overflows. */
+      if (value > (INT_MAX - digit) / 10) return -1;
+      value = value * 10 + digit;
+    } while (*str >= '0' && *str <= '9');
+    values[count++] = value;
+    if (*str == '\0') return count >= 2 ? count : -1;
+    if (*str++ != '.') return -1;
+  }
+}
+
 int
 semver_count_version(const char* str) {
-    size_t len;
-    int index, value;
-    char* slice, * next, * endptr;
-    slice = (char*)str;
-    index = 0;
-
-    while (slice != NULL && index++ < 4) {
-        next = strchr(slice, DELIMITER[0]);
-        if (next == NULL)
-            len = strlen(slice);
-        else
-            len = next - slice;
-        if (len > SLICE_SIZE) return -1;
-
-        /* Cast to integer and store */
-        value = strtol(slice, &endptr, 10);
-        if (endptr != next && *endptr != '\0') return -1;
-
-        /* Continue with the next slice */
-        if (next == NULL)
-            slice = NULL;
-        else
-            slice = next + 1;
-    }
-
-    // Major and minor versions are mandatory, patch version is not mandatory.
-    return index;
+  int values[4];
+  return read_counters(str, values);
 }
-
-/**
- * Parses a given string as semver expression.
- *
- * Returns:
- *
- * `0` - Parsed successfully
- * `-1` - Parse error or invalid
- */
 
 int
 semver_parse_version (const char *str, semver_t *ver) {
-  size_t len;
-  int index, value;
-  char *slice, *next, *endptr;
-  slice = (char *) str;
-  index = 0;
-  if (ver->counters) {
-      free(ver->counters);
-      ver->counters = NULL;
-  }
-  ver->counter_size = semver_count_version(str);
-  if (ver->counter_size != 0) {
-      ver->counters = malloc(ver->counter_size * sizeof(int));
-
-      while (slice != NULL && index++ < 4) {
-          next = strchr(slice, DELIMITER[0]);
-          if (next == NULL)
-              len = strlen(slice);
-          else
-              len = next - slice;
-          if (len > SLICE_SIZE) return -1;
-
-          /* Cast to integer and store */
-          value = strtol(slice, &endptr, 10);
-          if (endptr != next && *endptr != '\0') return -1;
-
-          ver->counters[index - 1] = value;
-
-          /* Continue with the next slice */
-          if (next == NULL)
-              slice = NULL;
-          else
-              slice = next + 1;
-      }
-  }
-  // Major and minor versions are mandatory, patch version is not mandatory.
-  return (index >= 2) ? 0 : -1;
+  int values[4];
+  int count = read_counters(str, values);
+  if (count < 0) return -1;
+  int *counters = malloc(count * sizeof(int));
+  if (!counters) return -1;
+  memcpy(counters, values, count * sizeof(int));
+  free(ver->counters);
+  ver->counters = counters;
+  ver->counter_size = count;
+  return 0;
 }
 
 static int
@@ -497,23 +452,17 @@ semver_satisfies (semver_t x, semver_t y, const char *op) {
   return 0;
 }
 
-/**
- * Free heep allocated memory of a given semver.
- * This is just a convenient function that you
- * should call when you're done.
- */
-
 void
 semver_free (semver_t *x) {
-  if (x->metadata) {
+  if (x->metadata != NULL) {
     free(x->metadata);
     x->metadata = NULL;
   }
-  if (x->prerelease) {
+  if (x->prerelease != NULL) {
     free(x->prerelease);
     x->prerelease = NULL;
   }
-  if (x->counters) {
+  if (x->counters != NULL) {
       x->counter_size = 0;
       free(x->counters);
       x->counters = NULL;
@@ -582,15 +531,6 @@ static int
 has_valid_length (const char *s) {
   return strlen(s) <= MAX_SIZE;
 }
-
-/**
- * Checks if a given semver string is valid
- *
- * Returns:
- *
- * `1` - Valid expression
- * `0` - Invalid
- */
 
 int
 semver_is_valid (const char *s) {
@@ -683,13 +623,15 @@ semver_t
 semver_copy(const semver_t *ver) {
   semver_t res = *ver;
   if (ver->metadata != NULL) {
-    res.metadata = strdup(ver->metadata);
+    res.metadata = semver_strdup(ver->metadata);
   }
   if (ver->prerelease != NULL) {
-      res.prerelease = strdup(ver->prerelease);
+      res.prerelease = semver_strdup(ver->prerelease);
   }
-  if (ver->counters) {
+  if (ver->counters != NULL) {
       res.counters = semver_intdup(ver->counters, ver->counter_size);
+      if (res.counters == NULL)
+          res.counter_size = 0;
   }
   return res;
 }

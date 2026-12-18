@@ -13,13 +13,17 @@ jobs:
     steps:
     - uses: actions/checkout@v3
     - uses: ilammy/msvc-dev-cmd@v1
+    - uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: "5.42"
+        distribution: strawberry
     - name: mkdir in deps
       run: mkdir deps/build
     - name: dep cache
       id: cache-action
       uses: actions/cache@v3
       with:
-        key: win_2.7
+        key: win_2.7.63
         path: deps/build/destdir
     - if: steps.cache-action.outputs.cache-hit != 'true'
       name: build deps if new cache
@@ -38,6 +42,10 @@ jobs:
     - name: update submodule profiles
       working-directory: ./resources/profiles
       run: git submodule update --init
+    - uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: "5.42"
+        distribution: strawberry
     - name: change date in version
       shell: powershell
       run: |
@@ -47,7 +55,7 @@ jobs:
       id: cache-action
       uses: actions/cache@v3
       with:
-        key: win_2.7
+        key: win_2.7.63
         path: deps/build/destdir
     - run: dir deps
     - run: dir deps/build
@@ -108,7 +116,13 @@ jobs:
       shell: cmd
       run: |
         xcopy /RCYIE ..\resources package\resources
+        xcopy /RYIE src\Release\resources\plugins package\resources\plugins
         del /S /Q package\resources\localization\*.so
+    - name: copy profiles from registered github repositories
+      working-directory: ./build
+      shell: cmd
+      run: |
+        python ..\src\platform\download_vendor_bundles.py package/resources
     - name: copy dll & exe
       working-directory: ./build
       shell: cmd
@@ -125,7 +139,7 @@ jobs:
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
-        name: rc_win64
+        name: rc_${{ github.event.repository.name }}-win64
         path: build/package/
 
 # MSI CREATION (need files from the slic3r build, can't be its own step)
@@ -161,8 +175,8 @@ jobs:
     - name: Generate installer version
       shell: powershell
       run: |
-        $fullVersion = (Get-Content version.inc | Select-String -Pattern 'set\(SLIC3R_VERSION_FULL \"(.*?)\"\)' | ForEach-Object { $_.Matches.Groups[1].Value })
-        $env:InstallerVersion = "$fullVersion" -replace '\.0', '.'
+        $fullVersion = (Get-Content version.inc | Select-String -Pattern 'set\(SLIC3R_RC_VERSION_DOTS \"(.*?)\"\)' | ForEach-Object { $_.Matches.Groups[1].Value })
+        $env:InstallerVersion = "$fullVersion" -replace '\.[0-9]([+-].+)?', '.0'
         echo "InstallerVersion=$env:InstallerVersion" >> $env:GITHUB_ENV
         $env:ReleaseSuffix = ""
         echo "ReleaseSuffix=$env:ReleaseSuffix" >> $env:GITHUB_ENV

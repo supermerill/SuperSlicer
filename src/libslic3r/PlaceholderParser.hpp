@@ -1,20 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_PlaceholderParser_hpp_
 #define slic3r_PlaceholderParser_hpp_
 
-#include "libslic3r.h"
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <string_view>
 #include <vector>
-#include "PrintConfig.hpp"
+
+#include "Config/ConfigDef.hpp"
+#include "libslic3r.h"
 
 namespace Slic3r {
+
+class DynamicPrintConfig;
 
 class PlaceholderParser
 {
@@ -29,6 +35,10 @@ public:
         // If defined, then this dictionary is used by the scripts to define user variables and persist them
         // between PlaceholderParser evaluations.
         std::unique_ptr<DynamicConfig>  global_config;
+        // Optional caller-owned masks for output options (nullptr disables tracking). Keys are
+        // borrowed pointers valid during evaluation; vectors have one entry per option element
+        // and are never resized. Successful writes set entries to 1 even if unchanged.
+        std::map<const ConfigOption *, std::vector<int>> *output_assignments = nullptr;
     };
     
     PlaceholderParser(const DynamicConfig *external_config = nullptr);
@@ -63,8 +73,8 @@ public:
 
     // Fill in the template using a macro processing language.
     // Throws Slic3r::PlaceholderParserError on syntax or runtime error.
-    std::string process(const std::string &templ, unsigned int current_extruder_id, const DynamicConfig *config_override, DynamicConfig *config_outputs, ContextData *context) const;
-    std::string process(const std::string &templ, unsigned int current_extruder_id = 0, const DynamicConfig *config_override = nullptr, ContextData *context = nullptr) const
+    std::string process(const std::string &templ, extruder_index_t current_extruder_id, const DynamicConfig *config_override, DynamicConfig *config_outputs, ContextData *context) const;
+    std::string process(const std::string &templ, extruder_index_t current_extruder_id = 0, const DynamicConfig *config_override = nullptr, ContextData *context = nullptr) const
         { return this->process(templ, current_extruder_id, config_override, nullptr /* config_outputs */, context); }
 
     // Evaluate a boolean expression using the full expressive power of the PlaceholderParser boolean expression syntax.

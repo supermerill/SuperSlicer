@@ -1,9 +1,11 @@
+#/|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 #/|/ Copyright (c) Prusa Research 2018 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Lukáš Hejl @hejllukas, Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, David Kocík @kocikdav, Vojtěch Král @vojtechkral
 #/|/ Copyright (c) BambuStudio 2023 manch1n @manch1n
 #/|/ Copyright (c) 2023 Mimoja @Mimoja
 #/|/ Copyright (c) 2022 ole00 @ole00
 #/|/
 #/|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+#/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 #/|/
 cmake_minimum_required(VERSION 3.13)
 project(libslic3r)
@@ -42,7 +44,763 @@ set(SLIC3R_SOURCES
     Algorithm/PathSorting.hpp
     Algorithm/RegionExpansion.hpp
     Algorithm/RegionExpansion.cpp
-    AnyPtr.hpp
+	AnyPtr.hpp
+	Api/host/ApiHostUtils.hpp
+	Api/host/ExportInputs.cpp
+	Api/host/ExportInputs.hpp
+	Api/host/GCodeExportMetadata.cpp
+	Api/host/GCodeExportMetadata.hpp
+	Api/host/GCodeExportObjects.cpp
+	Api/host/GCodeExportObjects.hpp
+	Api/host/GCodeReaderResultBuilder.cpp
+	Api/host/GCodeReaderResultBuilder.hpp
+	Api/host/GCodeReaderService.cpp
+	Api/host/GCodeReaderService.hpp
+	Api/host/GCodeScriptProcessor.cpp
+	Api/host/GCodeScriptProcessor.hpp
+	Api/host/GCodeThumbnailEncoder.cpp
+	Api/host/GCodeThumbnailRenderer.cpp
+	Api/host/GCodeThumbnailRenderer.hpp
+	Api/host/ClipperShapes.cpp
+	Api/host/ClipperShapes.hpp
+	Api/host/InfillBridgeFlow.cpp
+	Api/host/InfillBridgeFlow.hpp
+	Api/host/Orchestrator.cpp
+	Api/host/Orchestrator.hpp
+	Api/host/Plugin.cpp
+	Api/host/Plugin.hpp
+	Api/host/PluginCallContext.cpp
+	Api/host/PluginCallContext.hpp
+	Api/host/StepSelectorTraits.hpp
+	Api/host/slic3r_bridge_detector.cpp
+	Api/host/slic3r_clipper.cpp
+	Api/host/slic3r_config.cpp
+	Api/host/slic3r_config_def.cpp
+	Api/host/slic3r_config_option.cpp
+	Api/host/slic3r_data_tree.cpp
+	Api/host/slic3r_extrusion_entity.cpp
+	Api/host/slic3r_extrusion_split.cpp
+	Api/host/slic3r_extrusion_polyline.cpp
+	Api/host/slic3r_extrusion_property.cpp
+	Api/host/slic3r_geometry.cpp
+	Api/host/slic3r_mesh_queries.cpp
+	Api/host/slic3r_orchestrator.cpp
+	Api/host/slic3r_plugin.cpp
+	Api/host/slic3r_printing_plan.cpp
+	Api/host/slic3r_utils.cpp
+	Api/host/slic3r_volume.cpp
+	Api/host/steps/LayerHeightStep.cpp
+	Api/host/steps/LayerHeightStep.hpp
+	Api/host/steps/PostSlicingStep.cpp
+	Api/host/steps/PostSlicingStep.hpp
+	Api/host/steps/SlicingStep.cpp
+	Api/host/steps/SlicingStep.hpp
+	Api/host/steps/SupportDemandStep.cpp
+	Api/host/steps/SupportDemandStep.hpp
+	Api/internal/ArcPolylineAccess.hpp
+	Api/internal/ExtrusionPropertyAccess.hpp
+	Api/internal/LayerAccess.hpp
+	Api/internal/LayerIslandAccess.hpp
+	Api/internal/LayerRegionAccess.hpp
+	Api/internal/PrintAccess.hpp
+	Api/internal/PrintObjectAccess.hpp
+	Api/plugin/c/slic3r_bridge.h
+	Api/plugin/c/slic3r_bridge_detector.h
+	Api/plugin/c/slic3r_clipper.h
+	Api/plugin/c/slic3r_config.h
+	Api/plugin/c/slic3r_config_def.h
+	Api/plugin/c/slic3r_config_option.h
+	Api/plugin/c/slic3r_config_option_type.h
+	Api/plugin/c/slic3r_config_types.h
+	Api/plugin/c/slic3r_data_tree.h
+	Api/plugin/c/slic3r_def.h
+	Api/plugin/c/slic3r_extrusion_entity.h
+	Api/plugin/c/slic3r_extrusion_polyline.h
+	Api/plugin/c/slic3r_extrusion_property.h
+	Api/plugin/c/slic3r_extrusions.h
+	Api/plugin/c/slic3r_geometry_types.h
+	Api/plugin/c/slic3r_geometry.h
+	Api/plugin/c/slic3r_gcode_firmware.h
+	Api/plugin/c/slic3r_gcode_reader.h
+	Api/plugin/c/slic3r_gcode_thumbnail.h
+	Api/plugin/c/slic3r_gcode_script.h
+	Api/plugin/c/slic3r_mesh_queries.h
+	Api/plugin/c/slic3r_orchestrator.h
+	Api/plugin/c/slic3r_plugin.h
+	Api/plugin/c/slic3r_plugin_api_version_entries.inc
+	Api/plugin/c/slic3r_pipeline_interface.h
+	Api/plugin/c/slic3r_perimeter_generation_module.h
+	Api/plugin/c/slic3r_infill_recipe_modifier.h
+	Api/plugin/c/slic3r_infill_pattern.h
+	Api/plugin/c/slic3r_plugin_call_context.h
+	Api/plugin/c/slic3r_plugin_register_version.h
+	Api/plugin/c/slic3r_plugin_types.h
+	Api/plugin/c/slic3r_printing_plan.h
+	Api/plugin/c/slic3r_slicing_step.h
+	Api/plugin/c/slic3r_utils.h
+	Api/plugin/c/slic3r_volume.h
+	Api/plugin/c/steps/slic3r_step_bridge_detector.h
+	Api/plugin/c/steps/slic3r_step_common.h
+	Api/plugin/c/steps/slic3r_step_extrusion_edit.h
+	Api/plugin/c/steps/slic3r_step_extrusion_simplification.h
+	Api/plugin/c/steps/slic3r_step_finalize_slicing.h
+	Api/plugin/c/steps/slic3r_step_gcode.h
+	Api/plugin/c/steps/slic3r_step_gcode_export.h
+	Api/plugin/c/steps/slic3r_step_gcode_firmware.h
+	Api/plugin/c/steps/slic3r_step_gcode_reader.h
+	Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h
+	Api/plugin/c/steps/slic3r_step_infill.h
+	Api/plugin/c/steps/slic3r_step_infill_group.h
+	Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h
+	Api/plugin/c/steps/slic3r_step_layer_height.h
+	Api/plugin/c/steps/slic3r_step_layer_stiching.h
+	Api/plugin/c/steps/slic3r_step_ordering.h
+	Api/plugin/c/steps/slic3r_step_perimeter.h
+	Api/plugin/c/steps/slic3r_step_post_infill.h
+	Api/plugin/c/steps/slic3r_step_post_perimeter.h
+	Api/plugin/c/steps/slic3r_step_post_slicing.h
+	Api/plugin/c/steps/slic3r_step_pre_infill.h
+	Api/plugin/c/steps/slic3r_step_pre_perimeter.h
+	Api/plugin/c/steps/slic3r_step_seam_placer.h
+	Api/plugin/c/steps/slic3r_step_slicing.h
+	Api/plugin/c/steps/slic3r_step_support.h
+	Api/plugin/c/steps/slic3r_step_support_demand.h
+	Api/plugin/c/steps/slic3r_step_support_spot.h
+	Api/plugin/c/steps/slic3r_step_support_toolpath.h
+	Api/plugin/c/steps/slic3r_step_surface_generation.h
+	Api/plugin/c/steps/slic3r_step_skirt_brim.h
+	Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h
+	Api/plugin/c/steps/slic3r_step_wipetower.h
+	Api/plugin/cpp/BridgeDetectorViews.hpp
+	Api/plugin/cpp/ConfigViews.hpp
+	Api/plugin/cpp/AuxiliaryLayerHelpers.cpp
+	Api/plugin/cpp/AuxiliaryLayerHelpers.hpp
+	Api/plugin/cpp/ClipperViews.hpp
+	Api/plugin/cpp/ConfigDefinitionViews.hpp
+	Api/plugin/cpp/DataTreeViews.hpp
+	Api/plugin/cpp/DeferredCallbackException.hpp
+	Api/plugin/cpp/SurfaceViews.hpp
+	Api/plugin/cpp/ExtrusionTreeVisitors.hpp
+	Api/plugin/cpp/ExtrusionViews.hpp
+	Api/plugin/cpp/GeometryViews.hpp
+	Api/plugin/cpp/GuiRuleHelpers.hpp
+	Api/plugin/cpp/PluginPropertyKey.hpp
+	Api/plugin/cpp/PolygonOps.hpp
+	Api/plugin/cpp/PropertyDataViews.hpp
+	Api/plugin/cpp/properties/BridgeProperties.hpp
+	Api/plugin/cpp/properties/DataTreeProperties.hpp
+	Api/plugin/cpp/properties/ExtrusionProperties.hpp
+	Api/plugin/cpp/properties/PrintingExtrusionScopeProperty.hpp
+	Api/plugin/cpp/gcode/EncodableState.hpp
+	Api/plugin/cpp/gcode/GCodeExporterPlugin.hpp
+	Api/plugin/cpp/gcode/GCodeExportMetadataViews.hpp
+	Api/plugin/cpp/gcode/GCodeFilePublisher.cpp
+	Api/plugin/cpp/gcode/GCodeFilePublisher.hpp
+	Api/plugin/cpp/gcode/GCodePrivateFile.cpp
+	Api/plugin/cpp/gcode/GCodePrivateFile.hpp
+	Api/plugin/cpp/gcode/GCodeTextEnvelope.cpp
+	Api/plugin/cpp/gcode/GCodeTextEnvelope.hpp
+	Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.cpp
+	Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.hpp
+	Api/plugin/cpp/gcode/DefaultExtruder.cpp
+	Api/plugin/cpp/gcode/DefaultExtruder.hpp
+	Api/plugin/cpp/gcode/DefaultGCodeFirmwareSession.cpp
+	Api/plugin/cpp/gcode/DefaultGCodeFirmwareSession.hpp
+	Api/plugin/cpp/gcode/SingleAccelerationRegisterGCodeFirmwareSession.cpp
+	Api/plugin/cpp/gcode/SingleAccelerationRegisterGCodeFirmwareSession.hpp
+	Api/plugin/cpp/gcode/ExtrusionAxisState.cpp
+	Api/plugin/cpp/gcode/ExtrusionAxisState.hpp
+	Api/plugin/cpp/gcode/FanState.cpp
+	Api/plugin/cpp/gcode/FanState.hpp
+	Api/plugin/cpp/gcode/Gantry.cpp
+	Api/plugin/cpp/gcode/Gantry.hpp
+	Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp
+	Api/plugin/cpp/gcode/GCodeReaderPlugin.hpp
+	Api/plugin/cpp/gcode/GCodeReaderService.hpp
+	Api/plugin/cpp/gcode/GCodeWriterViews.hpp
+	Api/plugin/cpp/gcode/GCodeStateTracker.hpp
+	Api/plugin/cpp/gcode/GCodeFormatter.cpp
+	Api/plugin/cpp/gcode/GCodeFormatter.hpp
+	Api/plugin/cpp/gcode/GCodeLineParser.cpp
+	Api/plugin/cpp/gcode/GCodeLineParser.hpp
+	Api/plugin/cpp/gcode/GCodePreamble.cpp
+	Api/plugin/cpp/gcode/GCodePreamble.hpp
+	Api/plugin/cpp/gcode/GCodeScriptProcessorViews.hpp
+	Api/plugin/cpp/gcode/GCodeThumbnailViews.hpp
+	Api/plugin/cpp/gcode/HeaterState.cpp
+	Api/plugin/cpp/gcode/HeaterState.hpp
+	Api/plugin/cpp/gcode/MachineEnvelope.cpp
+	Api/plugin/cpp/gcode/MachineEnvelope.hpp
+	Api/plugin/cpp/gcode/PressureAdvanceState.cpp
+	Api/plugin/cpp/gcode/PressureAdvanceState.hpp
+	Api/plugin/cpp/gcode/Printer.cpp
+	Api/plugin/cpp/gcode/Printer.hpp
+	Api/plugin/cpp/gcode/Tool.cpp
+	Api/plugin/cpp/gcode/Tool.hpp
+	Api/plugin/cpp/KDTreeIndirect.hpp
+	Api/plugin/cpp/LayerExtrusionEditPlugin.hpp
+	Api/plugin/cpp/LayerHeightLimits.hpp
+	Api/plugin/cpp/LineDistancer.hpp
+	Api/plugin/cpp/MeshQueryViews.hpp
+	Api/plugin/cpp/OrderingEngine.hpp
+	Api/plugin/cpp/OrchestratorViews.hpp
+	Api/plugin/cpp/PerimeterStepViews.hpp
+	Api/plugin/cpp/InfillRecipeModifier.hpp
+	Api/plugin/cpp/InfillPattern.hpp
+	Api/plugin/cpp/PluginBase.hpp
+	Api/plugin/cpp/PluginCall.hpp
+	Api/plugin/cpp/PluginPipeline.hpp
+	Api/plugin/cpp/PluginContext.hpp
+	Api/plugin/cpp/PrintingEntityPropertyTraversal.hpp
+	Api/plugin/cpp/PrintingExtrusionScopeViews.hpp
+	Api/plugin/cpp/PrintingPlanViews.hpp
+	Api/plugin/cpp/PrintingPlanTimeEstimator.cpp
+	Api/plugin/cpp/PrintingPlanTimeEstimator.hpp
+	Api/plugin/cpp/PrintHelpers.cpp
+	Api/plugin/cpp/PrintHelpers.hpp
+	Api/plugin/cpp/RegionSettingsViews.hpp
+	Api/plugin/cpp/SeamPlacerViews.cpp
+	Api/plugin/cpp/SeamPlacerViews.hpp
+	Api/plugin/cpp/SkirtBrimStepViews.hpp
+	Api/plugin/cpp/StringHelpers.hpp
+	Api/plugin/cpp/TemperatureTargets.cpp
+	Api/plugin/cpp/TemperatureTargets.hpp
+	Api/plugin/cpp/VolumeViews.hpp
+	Api/plugin/cpp/Views.cpp
+	Api/plugin/cpp/Views.hpp
+	Plugins/BridgeDetector.cpp
+	Plugins/BridgeDetector.hpp
+	Plugins/Common/ClipperHelpers.hpp
+	Plugins/Common/ExtrusionTreeReverse.cpp
+	Plugins/Common/ExtrusionTreeReverse.hpp
+	Plugins/Common/PluginEdgeGrid.cpp
+	Plugins/Common/PluginEdgeGrid.hpp
+	Plugins/Common/PolygonWorkBuffers.hpp
+	Plugins/Common/ResidualGapFill.cpp
+	Plugins/Common/ResidualGapFill.hpp
+	Plugins/Common/WorkBuffers.hpp
+	Plugins/GCode/Exporter/BambuGCodeExporter.cpp
+	Plugins/GCode/Exporter/BambuGCodeExporter.hpp
+	Plugins/GCode/Exporter/BinaryGCodeExporter.cpp
+	Plugins/GCode/Exporter/BinaryGCodeExporter.hpp
+	Plugins/GCode/Exporter/DefaultGCodeExporter.cpp
+	Plugins/GCode/Exporter/DefaultGCodeExporter.hpp
+	Plugins/GCode/Exporter/GCodeExporterShared.hpp
+	Plugins/GCode/Firmware/BambuGCodeFirmware.cpp
+	Plugins/GCode/Firmware/BambuGCodeFirmware.hpp
+	Plugins/GCode/Firmware/BuiltinGCodeFirmwares.cpp
+	Plugins/GCode/Firmware/BuiltinGCodeFirmwares.hpp
+	Plugins/GCode/Firmware/KlipperGCodeFirmware.cpp
+	Plugins/GCode/Firmware/KlipperGCodeFirmware.hpp
+	Plugins/GCode/Firmware/Marlin1GCodeFirmware.cpp
+	Plugins/GCode/Firmware/Marlin1GCodeFirmware.hpp
+	Plugins/GCode/Firmware/Marlin2GCodeFirmware.cpp
+	Plugins/GCode/Firmware/Marlin2GCodeFirmware.hpp
+	Plugins/GCode/Firmware/PrusaGCodeFirmware.cpp
+	Plugins/GCode/Firmware/PrusaGCodeFirmware.hpp
+	Plugins/GCode/Firmware/RepRapGCodeFirmware.cpp
+	Plugins/GCode/Firmware/RepRapGCodeFirmware.hpp
+	Plugins/GCode/Firmware/SprinterGCodeFirmware.cpp
+	Plugins/GCode/Firmware/SprinterGCodeFirmware.hpp
+	Plugins/GCode/Reader/BambuGCodeReader.cpp
+	Plugins/GCode/Reader/BambuGCodeReader.hpp
+	Plugins/GCode/Reader/BambuGCodeReaderItems.hpp
+	Plugins/GCode/Reader/DefaultGCodeReader.cpp
+	Plugins/GCode/Reader/DefaultGCodeReader.hpp
+	Plugins/GCode/Reader/KlipperGCodeReader.cpp
+	Plugins/GCode/Reader/KlipperGCodeReader.hpp
+	Plugins/GCode/Reader/Marlin1GCodeReader.cpp
+	Plugins/GCode/Reader/Marlin1GCodeReader.hpp
+	Plugins/GCode/Reader/Marlin2GCodeReader.cpp
+	Plugins/GCode/Reader/Marlin2GCodeReader.hpp
+	Plugins/GCode/Reader/MarlinGCodeReaderBase.cpp
+	Plugins/GCode/Reader/MarlinGCodeReaderBase.hpp
+	Plugins/GCode/Reader/PrusaGCodeReader.cpp
+	Plugins/GCode/Reader/PrusaGCodeReader.hpp
+	Plugins/GCode/Reader/RepRapGCodeReader.cpp
+	Plugins/GCode/Reader/RepRapGCodeReader.hpp
+	Plugins/GCode/Reader/RepRapGCodeReaderState.cpp
+	Plugins/GCode/Reader/RepRapGCodeReaderState.hpp
+	Plugins/GCode/Reader/SprinterGCodeReader.cpp
+	Plugins/GCode/Reader/SprinterGCodeReader.hpp
+	Plugins/GCode/Thumbnail/BuiltinGCodeThumbnails.cpp
+	Plugins/GCode/Thumbnail/BuiltinGCodeThumbnails.hpp
+	Plugins/GCode/FeatureGCode.cpp
+	Plugins/GCode/FeatureGCode.hpp
+	Plugins/GCode/CustomGCodePerPrintZ.cpp
+	Plugins/GCode/CustomGCodePerPrintZ.hpp
+	Plugins/GCode/CustomGCodePerPrintZOrdering.cpp
+	Plugins/GCode/CustomGCodePerPrintZRecord.cpp
+	Plugins/GCode/CustomGCodePerPrintZRecord.hpp
+	Plugins/GCode/PostProcessScripts.cpp
+	Plugins/GCode/PostProcessScripts.hpp
+	Plugins/GCode/PrintingPlanFileWriter.cpp
+	Plugins/GCode/PrintingPlanFileWriter.hpp
+	Plugins/GCode/SettingsGCodeScripts.cpp
+	Plugins/GCode/SettingsGCodeScripts.hpp
+	Plugins/GuiRulesCore.cpp
+	Plugins/GuiRulesCore.hpp
+	Plugins/GuiRulesExample.cpp
+	Plugins/GuiRulesExample.hpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveCubicPattern.cpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveCubicPattern.hpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveFill.cpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveFill.hpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveHooks.cpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveOctree.cpp
+	Plugins/Infill/AdaptiveCubic/AdaptiveOctree.hpp
+	Plugins/Infill/AdaptiveCubic/AdaptivePaths.hpp
+	Plugins/Infill/AdaptiveCubic/AdaptivePreparation.cpp
+	Plugins/Infill/AdaptiveCubic/AdaptivePreparation.hpp
+	Plugins/Infill/ArachneInfill.cpp
+	Plugins/Infill/ArachneInfill.hpp
+	Plugins/Infill/ArchimedeanChordsPattern.cpp
+	Plugins/Infill/ConcentricPattern.cpp
+	Plugins/Infill/ConcentricPattern.hpp
+	Plugins/Infill/InfillChaining.cpp
+	Plugins/Infill/InfillPaths.hpp
+	Plugins/Infill/Lightning/LightningDistanceField.cpp
+	Plugins/Infill/Lightning/LightningDistanceField.hpp
+	Plugins/Infill/Lightning/LightningFill.cpp
+	Plugins/Infill/Lightning/LightningFill.hpp
+	Plugins/Infill/Lightning/LightningGenerator.cpp
+	Plugins/Infill/Lightning/LightningGenerator.hpp
+	Plugins/Infill/Lightning/LightningGeometry.hpp
+	Plugins/Infill/Lightning/LightningLayer.cpp
+	Plugins/Infill/Lightning/LightningLayer.hpp
+	Plugins/Infill/Lightning/LightningPattern.cpp
+	Plugins/Infill/Lightning/LightningPattern.hpp
+	Plugins/Infill/Lightning/LightningPreparation.cpp
+	Plugins/Infill/Lightning/LightningPreparation.hpp
+	Plugins/Infill/Lightning/LightningTreeNode.cpp
+	Plugins/Infill/Lightning/LightningTreeNode.hpp
+	Plugins/Infill/BridgeClearance.cpp
+	Plugins/Infill/BridgeClearance.hpp
+	Plugins/Infill/BridgeSurfaceVolume.cpp
+	Plugins/Infill/BridgeSurfaceVolume.hpp
+	Plugins/Infill/BridgeVolume.cpp
+	Plugins/Infill/BridgeVolume.hpp
+	Plugins/Infill/DefaultInfillGenerator.cpp
+	Plugins/Infill/DefaultInfillGenerator.hpp
+	Plugins/Infill/EnsuringPattern.cpp
+	Plugins/Infill/EnsuringPattern.hpp
+	Plugins/Infill/GyroidPattern.cpp
+	Plugins/Infill/GyroidPattern.hpp
+	Plugins/Infill/HilbertCurvePattern.cpp
+	Plugins/Infill/Honeycomb3DPattern.cpp
+	Plugins/Infill/HoneycombPattern.cpp
+	Plugins/Infill/InternalBridgeAnchors.cpp
+	Plugins/Infill/InternalBridgeAnchors.hpp
+	Plugins/Infill/LinePattern.cpp
+	Plugins/Infill/OctagramSpiralPattern.cpp
+	Plugins/Infill/PatternPluginHelpers.hpp
+	Plugins/Infill/PostFullFillVolume.cpp
+	Plugins/Infill/PostFullFillVolume.hpp
+	Plugins/Infill/Rectilinear/RectilinearConnect.hpp
+	Plugins/Infill/Rectilinear/RectilinearFills.cpp
+	Plugins/Infill/Rectilinear/RectilinearFills.hpp
+	Plugins/Infill/Rectilinear/RectilinearPatterns.cpp
+	Plugins/Infill/Rectilinear/RectilinearPatterns.hpp
+	Plugins/Infill/Rectilinear/RectilinearSawtooth.cpp
+	Plugins/Infill/Rectilinear/RectilinearSawtooth.hpp
+	Plugins/Infill/Rectilinear/RectilinearWithPerimeter.cpp
+	Plugins/Infill/Rectilinear/RectilinearWithPerimeter.hpp
+	Plugins/Infill/PostInfillGapFill.cpp
+	Plugins/Infill/PostInfillGapFill.hpp
+	Plugins/Infill/SimpleInfillPatterns.hpp
+	Plugins/Infill/SmoothPattern.cpp
+	Plugins/Infill/SmoothPattern.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/DefaultZoneContributors.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/DefaultZoneContributors.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/TravelZones.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/TravelZones.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/ZonePlanner.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/ZonePlanner.hpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/AvoidCrossingInput.cpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/AvoidCrossingInput.hpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/CompatibilityPlanner.cpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/CompatibilityPlanner.hpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/LayerInputCache.hpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/PerimeterCrossing.cpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/PerimeterCrossing.hpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelBoundary.cpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelBoundary.hpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelRouter.cpp
+	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelRouter.hpp
+	Plugins/LayerExtrusionEdit/CoolingSlowdown.cpp
+	Plugins/LayerExtrusionEdit/CoolingSlowdown.hpp
+	Plugins/LayerExtrusionEdit/CreateRetraction.cpp
+	Plugins/LayerExtrusionEdit/CreateRetraction.hpp
+	Plugins/LayerExtrusionEdit/CreateRetractionLift.cpp
+	Plugins/LayerExtrusionEdit/CreateRetractionLift.hpp
+	Plugins/LayerExtrusionEdit/CreateRetractionWipe.cpp
+	Plugins/LayerExtrusionEdit/CreateRetractionWipe.hpp
+	Plugins/LayerExtrusionEdit/CreateToolChange.cpp
+	Plugins/LayerExtrusionEdit/CreateToolChange.hpp
+	Plugins/LayerExtrusionEdit/CreateTransitionScope.cpp
+	Plugins/LayerExtrusionEdit/CreateTransitionScope.hpp
+	Plugins/LayerExtrusionEdit/DefaultAcceleration.cpp
+	Plugins/LayerExtrusionEdit/DefaultAcceleration.hpp
+	Plugins/LayerExtrusionEdit/DefaultFan.cpp
+	Plugins/LayerExtrusionEdit/DefaultFan.hpp
+	Plugins/LayerExtrusionEdit/DefaultLayerEntryState.cpp
+	Plugins/LayerExtrusionEdit/DefaultLayerEntryState.hpp
+	Plugins/LayerExtrusionEdit/DefaultSpeed.cpp
+	Plugins/LayerExtrusionEdit/DefaultSpeed.hpp
+	Plugins/LayerExtrusionEdit/DefaultTemperature.cpp
+	Plugins/LayerExtrusionEdit/DefaultTemperature.hpp
+	Plugins/LayerExtrusionEdit/DefaultTravel.cpp
+	Plugins/LayerExtrusionEdit/DefaultTravel.hpp
+	Plugins/LayerExtrusionEdit/DefaultTravelDeceleration.cpp
+	Plugins/LayerExtrusionEdit/DefaultTravelDeceleration.hpp
+	Plugins/LayerExtrusionEdit/DynamicFan.cpp
+	Plugins/LayerExtrusionEdit/DynamicFan.hpp
+	Plugins/LayerExtrusionEdit/FirstLayerFlow.cpp
+	Plugins/LayerExtrusionEdit/FirstLayerFlow.hpp
+	Plugins/LayerExtrusionEdit/ExtrusionScopeHelpers.cpp
+	Plugins/LayerExtrusionEdit/ExtrusionScopeHelpers.hpp
+	Plugins/LayerExtrusionEdit/FanCooling.cpp
+	Plugins/LayerExtrusionEdit/FanCooling.hpp
+	Plugins/LayerExtrusionEdit/FanSpeedup.cpp
+	Plugins/LayerExtrusionEdit/FanSpeedup.hpp
+	Plugins/LayerExtrusionEdit/FanSpeedup/FanSpeedupTree.hpp
+	Plugins/LayerExtrusionEdit/FanSpeedup/FanTimeline.hpp
+	Plugins/LayerExtrusionEdit/FanTreeHelpers.cpp
+	Plugins/LayerExtrusionEdit/FanTreeHelpers.hpp
+	Plugins/LayerExtrusionEdit/FirstLayerFan.cpp
+	Plugins/LayerExtrusionEdit/FirstLayerFan.hpp
+	Plugins/LayerExtrusionEdit/ExtrusionProcessParameterHelpers.cpp
+	Plugins/LayerExtrusionEdit/ExtrusionProcessParameterHelpers.hpp
+	Plugins/LayerExtrusionEdit/NoTravelRouting.cpp
+	Plugins/LayerExtrusionEdit/NoTravelRouting.hpp
+	Plugins/LayerExtrusionEdit/RegionalProcessParameterHelpers.cpp
+	Plugins/LayerExtrusionEdit/RegionalProcessParameterHelpers.hpp
+	Plugins/LayerExtrusionEdit/SlowdownSolver.cpp
+	Plugins/LayerExtrusionEdit/SlowdownSolver.hpp
+	Plugins/LayerExtrusionEdit/ToolChangeRetract.cpp
+	Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp
+	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.cpp
+	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.hpp
+	Plugins/LayerExtrusionEdit/TravelPhaseHelpers.cpp
+	Plugins/LayerExtrusionEdit/TravelPhaseHelpers.hpp
+	Plugins/Ordering/AdvancedExtrusionTreeOrdering.cpp
+	Plugins/Ordering/AdvancedExtrusionTreeOrdering.hpp
+	Plugins/Ordering/ExtrusionTreeOrderingGeometry.cpp
+	Plugins/Ordering/ExtrusionTreeOrderingGeometry.hpp
+	Plugins/Ordering/DefaultOrdering.cpp
+	Plugins/Ordering/DefaultOrdering.hpp
+	Plugins/Ordering/DefaultExtrusionTreeOrdering.cpp
+	Plugins/Ordering/DefaultExtrusionTreeOrdering.hpp
+	Plugins/Ordering/KDTreeOrderingEngine.cpp
+	Plugins/Ordering/KDTreeOrderingEngine.hpp
+	Plugins/Ordering/NearestNeighborOrderingEngine.cpp
+	Plugins/Ordering/NearestNeighborOrderingEngine.hpp
+	Plugins/Ordering/ByLayerPlanBuilder.cpp
+	Plugins/Ordering/ByObjectPlanBuilder.cpp
+	Plugins/Ordering/IslandStacks.cpp
+	Plugins/Ordering/IslandStacks.hpp
+	Plugins/Ordering/ObjectInstanceCatalog.hpp
+	Plugins/Ordering/ObjectInstanceCatalog.cpp
+	Plugins/Ordering/DefaultToolGroupOrdering.cpp
+	Plugins/Ordering/PlanBuilderCommon.cpp
+	Plugins/Ordering/PlanBuilderCommon.hpp
+	Plugins/Ordering/PrintingExtrusionPreSort.cpp
+	Plugins/Ordering/PrintingExtrusionPreSort.hpp
+	Plugins/Ordering/XYSerpentineExtrusionTreeOrdering.cpp
+	Plugins/Ordering/XYSerpentineExtrusionTreeOrdering.hpp
+	Plugins/Ordering/WipeIntoFirstOrdering.cpp
+	Plugins/Ordering/FirstLayerPrimingOrdering.cpp
+	Plugins/PrintingPlan/EntryPointProperty.h
+	Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h
+	Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h
+	Plugins/SeamPlacer/AlignedSeamPlacer.cpp
+	Plugins/SeamPlacer/AlignedSeamPlacer.hpp
+	Plugins/SeamPlacer/ContiguousSeamPlacer.cpp
+	Plugins/SeamPlacer/ContiguousSeamPlacer.hpp
+	Plugins/SeamPlacer/CostSeamPlacer.cpp
+	Plugins/SeamPlacer/CostSeamPlacer.hpp
+	Plugins/SeamPlacer/FixedDirectionSeamPlacer.cpp
+	Plugins/SeamPlacer/FixedDirectionSeamPlacer.hpp
+	Plugins/SeamPlacer/RandomSeamPlacer.cpp
+	Plugins/SeamPlacer/RandomSeamPlacer.hpp
+	Plugins/SeamPlacer/SeamCandidatePreparation.cpp
+	Plugins/SeamPlacer/SeamCandidatePreparation.hpp
+	Plugins/SeamPlacer/SeamCostModel.cpp
+	Plugins/SeamPlacer/SeamCostModel.hpp
+	Plugins/SeamPlacer/SeamPlacementConstraints.cpp
+	Plugins/SeamPlacer/SeamPlacementConstraints.hpp
+	Plugins/SeamPlacer/SeamPlacerRouter.cpp
+	Plugins/SeamPlacer/SeamPlacerRouter.hpp
+	Plugins/SeamPlacer/SeamTrackPreparation.cpp
+	Plugins/SeamPlacer/SeamTrackPreparation.hpp
+	Plugins/SkirtBrim/AdhesionLayerHelpers.cpp
+	Plugins/SkirtBrim/AdhesionLayerHelpers.hpp
+	Plugins/SkirtBrim/DefaultBrimGenerator.cpp
+	Plugins/SkirtBrim/DefaultBrimGenerator.hpp
+	Plugins/SkirtBrim/DefaultBrimSkirtTrim.cpp
+	Plugins/SkirtBrim/DefaultBrimSkirtTrim.hpp
+	Plugins/SkirtBrim/DefaultSkirtGenerator.cpp
+	Plugins/SkirtBrim/DefaultSkirtGenerator.hpp
+	Plugins/Slicing/MaxOverhangThreshold.cpp
+	Plugins/Slicing/MaxOverhangThreshold.hpp
+	Plugins/Slicing/OverhangSlopeFill.cpp
+	Plugins/Slicing/OverhangSlopeFill.hpp
+	Plugins/Slicing/SliceVolume.cpp
+	Plugins/Slicing/SliceVolume.hpp
+	Plugins/Slicing/StandardLayerHeightGenerator.cpp
+	Plugins/Slicing/StandardLayerHeightGenerator.hpp
+	Plugins/Slicing/VaseMultiIslandConnector.cpp
+	Plugins/Slicing/VaseMultiIslandConnector.hpp
+	Plugins/ElephantFootCompensation.cpp
+	Plugins/ElephantFootCompensation.hpp
+	Plugins/HoleSizeCompensation.cpp
+	Plugins/HoleSizeCompensation.hpp
+	Plugins/XYSizeCompensation.cpp
+	Plugins/XYSizeCompensation.hpp
+	Plugins/XYSizeCompensationHelpers.cpp
+	Plugins/XYSizeCompensationHelpers.hpp
+	Plugins/Perimeter/ArachnePerimeterGenerator.cpp
+	Plugins/Perimeter/ArachnePerimeterGenerator.hpp
+	Plugins/Perimeter/ClassicPerimeterGenerator.cpp
+	Plugins/Perimeter/ClassicPerimeterGenerator.hpp
+	Plugins/Perimeter/ExtraPerimeterBelowArea.cpp
+	Plugins/Perimeter/ExtraPerimeterBelowArea.hpp
+	Plugins/Perimeter/ExtraPerimeterCount.cpp
+	Plugins/Perimeter/ExtraPerimeterCount.hpp
+	Plugins/Perimeter/ExtraPerimeterOddLayer.cpp
+	Plugins/Perimeter/ExtraPerimeterOddLayer.hpp
+	Plugins/Perimeter/DetectOverhang.cpp
+	Plugins/Perimeter/DetectOverhang.hpp
+	Plugins/Perimeter/ExtraPerimetersOnOverhangs.cpp
+	Plugins/Perimeter/ExtraPerimetersOnOverhangs.hpp
+	Plugins/Perimeter/FuzzySkin.cpp
+	Plugins/Perimeter/FuzzySkin.hpp
+	Plugins/Perimeter/LoopDirection.cpp
+	Plugins/Perimeter/LoopDirection.hpp
+	Plugins/Perimeter/MarkFirstLoop.cpp
+	Plugins/Perimeter/MarkFirstLoop.hpp
+	Plugins/Perimeter/OnlyOnePerimeterFirstLayer.cpp
+	Plugins/Perimeter/OnlyOnePerimeterFirstLayer.hpp
+	Plugins/Perimeter/OnlyOnePerimeterOnTop.cpp
+	Plugins/Perimeter/OnlyOnePerimeterOnTop.hpp
+	Plugins/Perimeter/RemoveGapFillOnOverhangs.cpp
+	Plugins/Perimeter/RemoveGapFillOnOverhangs.hpp
+	Plugins/Perimeter/SeparateHoleContour.cpp
+	Plugins/Perimeter/SeparateHoleContour.hpp
+	Plugins/Perimeter/SimplePerimeterGenerator.cpp
+	Plugins/Perimeter/SimplePerimeterGenerator.hpp
+	Plugins/PluginActivationConfig.cpp
+	Plugins/PluginActivationConfig.hpp
+	Plugins/PluginApiCompatibility.cpp
+	Plugins/PluginApiCompatibility.hpp
+	Plugins/PluginBinaryMetadata.hpp
+	Plugins/PluginLoader.cpp
+	Plugins/PluginLoader.hpp
+	Plugins/PluginPackageBinary.cpp
+	Plugins/PluginPackageBinary.hpp
+	Plugins/PluginPackageChangelog.cpp
+	Plugins/PluginPackageChangelog.hpp
+	Plugins/PluginPackageName.cpp
+	Plugins/PluginPackageName.hpp
+	Plugins/PluginRepository.cpp
+	Plugins/PluginRepository.hpp
+	Plugins/Surface/BridgeGeometry.cpp
+	Plugins/Surface/BridgeGeometry.hpp
+	Plugins/Surface/BridgePreparation.cpp
+	Plugins/Surface/BridgePreparation.hpp
+	Plugins/Surface/BridgeRows.cpp
+	Plugins/Surface/BridgeRows.hpp
+	Plugins/Surface/CleanInfillSurfaces.cpp
+	Plugins/Surface/CleanInfillSurfaces.hpp
+	Plugins/Surface/InitialTypedSurfaceBuilder.cpp
+	Plugins/Surface/InitialTypedSurfaceBuilder.hpp
+	Plugins/Surface/InfillRegionCompatibilitySplitter.cpp
+	Plugins/Surface/InfillRegionCompatibilitySplitter.hpp
+	Plugins/Surface/SolidShells.cpp
+	Plugins/Surface/SolidShells.hpp
+	Plugins/Surface/TopSurfaceExpansion.cpp
+	Plugins/Surface/TopSurfaceExpansion.hpp
+	Plugins/Support/Common/ClipperResults.cpp
+	Plugins/Support/Common/ClipperResults.hpp
+	Plugins/Support/Common/ExtrusionLines.hpp
+	Plugins/Support/Common/PatternService.hpp
+	Plugins/Support/Common/PerimeterFill.cpp
+	Plugins/Support/Common/PerimeterFill.hpp
+	Plugins/Support/Common/SupportBridgeStrokes.cpp
+	Plugins/Support/Common/SupportBridgeStrokes.hpp
+	Plugins/Support/Common/SupportCloseZ.hpp
+	Plugins/Support/Common/SupportColumns.cpp
+	Plugins/Support/Common/SupportColumns.hpp
+	Plugins/Support/Common/SupportCounters.cpp
+	Plugins/Support/Common/SupportCounters.hpp
+	Plugins/Support/Common/SupportDemand.cpp
+	Plugins/Support/Common/SupportDemand.hpp
+	Plugins/Support/Common/SupportInterfaces.cpp
+	Plugins/Support/Common/SupportInterfaces.hpp
+	Plugins/Support/Common/SupportLayers.hpp
+	Plugins/Support/Common/SupportParams.cpp
+	Plugins/Support/Common/SupportParams.hpp
+	Plugins/Support/Common/SupportPaths.cpp
+	Plugins/Support/Common/SupportPaths.hpp
+	Plugins/Support/Common/SupportPublication.cpp
+	Plugins/Support/Common/SupportPublication.hpp
+	Plugins/Support/Common/SupportSettings.cpp
+	Plugins/Support/Common/SupportSettings.hpp
+	Plugins/Support/Common/SupportToolpathRoles.cpp
+	Plugins/Support/Common/SupportToolpathRoles.hpp
+	Plugins/Support/Common/SupportZPlacement.cpp
+	Plugins/Support/Common/SupportZPlacement.hpp
+	Plugins/Support/Filled/FilledSupportGenerator.cpp
+	Plugins/Support/Filled/FilledSupportGenerator.hpp
+	Plugins/Support/Filled/SupportFamilyFilled.cpp
+	Plugins/Support/Filled/SupportFamilyFilled.hpp
+	Plugins/Support/Grid/GridSupportGenerator.cpp
+	Plugins/Support/Grid/GridSupportGenerator.hpp
+	Plugins/Support/Grid/SupportFamilyGrid.cpp
+	Plugins/Support/Grid/SupportFamilyGrid.hpp
+	Plugins/Support/SupportDemandBridgeRemoval.cpp
+	Plugins/Support/SupportDemandBridgeRemoval.hpp
+	Plugins/Support/SupportDemandBridgeInfillRemoval.cpp
+	Plugins/Support/SupportDemandBridgeInfillRemoval.hpp
+	Plugins/Support/SupportDemandBuildplateOnly.cpp
+	Plugins/Support/SupportDemandBuildplateOnly.hpp
+	Plugins/Support/SupportDemandModifiers.cpp
+	Plugins/Support/SupportDemandModifiers.hpp
+	Plugins/Support/SupportDemandOverhangs.cpp
+	Plugins/Support/SupportDemandOverhangs.hpp
+	Plugins/Support/SupportDemandPainting.cpp
+	Plugins/Support/SupportDemandPainting.hpp
+	Plugins/Support/Toolpath/BranchIslandClass.cpp
+	Plugins/Support/Toolpath/BranchIslandClass.hpp
+	Plugins/Support/Toolpath/BranchSheathPaths.cpp
+	Plugins/Support/Toolpath/BranchSheathPaths.hpp
+	Plugins/Support/Toolpath/LegacySupportPaths.cpp
+	Plugins/Support/Toolpath/LegacySupportPaths.hpp
+	Plugins/Support/Toolpath/SupportInterfaceGapFill.cpp
+	Plugins/Support/Toolpath/SupportInterfaceGapFill.hpp
+	Plugins/Support/Toolpath/SupportToolpathBranch.cpp
+	Plugins/Support/Toolpath/SupportToolpathBranch.hpp
+	Plugins/Support/Toolpath/SupportToolpathLegacy.cpp
+	Plugins/Support/Toolpath/SupportToolpathLegacy.hpp
+	Plugins/Support/Tree/SupportFamilyTree.cpp
+	Plugins/Support/Tree/SupportFamilyTree.hpp
+	Plugins/Support/Tree/TreeBranchMesh.cpp
+	Plugins/Support/Tree/TreeBranchMesh.hpp
+	Plugins/Support/Tree/TreeElements.hpp
+	Plugins/Support/Tree/TreeGeometry.cpp
+	Plugins/Support/Tree/TreeGeometry.hpp
+	Plugins/Support/Tree/TreeRouting.cpp
+	Plugins/Support/Tree/TreeRouting.hpp
+	Plugins/Support/Tree/TreeSettings.cpp
+	Plugins/Support/Tree/TreeSettings.hpp
+	Plugins/Support/Tree/TreeSmoothing.cpp
+	Plugins/Support/Tree/TreeSmoothing.hpp
+	Plugins/Support/Tree/TreeSupportGenerator.cpp
+	Plugins/Support/Tree/TreeSupportGenerator.hpp
+	Plugins/Support/Tree/TreeVolumes.cpp
+	Plugins/Support/Tree/TreeVolumes.hpp
+	Plugins/Support/Tree/TreeZPlanner.cpp
+	Plugins/Support/Tree/TreeZPlanner.hpp
+	Plugins/WipeTower/ToolChangeRetract.cpp
+	Plugins/WipeTower/ToolChangeRetract.hpp
+	Plugins/WipeTower/ToolChangeUnretract.cpp
+	Plugins/WipeTower/ToolChangeUnretract.hpp
+	Plugins/WipeTower/ToolChangeWipe.cpp
+	Plugins/WipeTower/ToolChangeWipe.hpp
+	Plugins/WipeTower/TowerContourProperty.hpp
+	Plugins/WipeTower/WipeTowerLayout.cpp
+	Plugins/WipeTower/WipeTowerLayout.hpp
+	Plugins/WipeTower/WipeTowerManager.cpp
+	Plugins/WipeTower/WipeTowerManager.hpp
+	Printing/PrintingPlan.cpp
+	Printing/PrintingPlan.hpp
+	Printing/PrintingPlanFacts.cpp
+	Printing/PrintingPlanFacts.hpp
+	Steps/StepDetectSupportSpots.cpp
+	Steps/StepDetectSupportSpots.hpp
+	Steps/StepSkirtBrim.cpp
+	Steps/StepSkirtBrim.hpp
+	Steps/StepExtrusionEdition.cpp
+	Steps/StepExtrusionEdition.hpp
+	Steps/StepExtrusionOrdering.cpp
+	Steps/StepExtrusionOrdering.hpp
+	Steps/StepExtrusionSimplification.cpp
+	Steps/StepExtrusionSimplification.hpp
+	Steps/StepFinalizeSlicing.cpp
+	Steps/StepFinalizeSlicing.hpp
+	Steps/StepGenerateGcode.cpp
+	Steps/StepGenerateGcode.hpp
+	Steps/InfillPatternService.cpp
+	Steps/InfillPatternService.hpp
+	Steps/StepGenerateInfill.cpp
+	Steps/StepGenerateInfill.hpp
+	Steps/StepGeneratePerimeter.cpp
+	Steps/StepGeneratePerimeter.hpp
+	Steps/StepGenerateSupport.cpp
+	Steps/StepGenerateSupport.hpp
+	Steps/StepGenerateWipeTower.cpp
+	Steps/StepGenerateWipeTower.hpp
+	Steps/StepGroupInfillRegions.cpp
+	Steps/StepGroupInfillRegions.hpp
+	Steps/StepLayerExtrusionEdition.cpp
+	Steps/StepLayerExtrusionEdition.hpp
+	Steps/StepLayerHeightGeneration.cpp
+	Steps/StepLayerHeightGeneration.hpp
+	Steps/StepLayerStiching.cpp
+	Steps/StepLayerStiching.hpp
+	Steps/StepPostInfillGeneration.cpp
+	Steps/StepPostInfillGeneration.hpp
+	Steps/StepPostPerimeterGeneration.cpp
+	Steps/StepPostPerimeterGeneration.hpp
+	Steps/StepPostSlicing.cpp
+	Steps/StepPostSlicing.hpp
+	Steps/PipelineProgress.cpp
+	Steps/PipelineProgress.hpp
+	Steps/StepPipeline.cpp
+	Steps/StepPipeline.hpp
+	Steps/StepPrepareForPeriemters.cpp
+	Steps/StepPrepareForPeriemters.hpp
+	Steps/StepPrepareInfill.cpp
+	Steps/StepPrepareInfill.hpp
+	Steps/StepExport.cpp
+	Steps/StepExport.hpp
+	Steps/StepReadGeneratedGcode.cpp
+	Steps/StepReadGeneratedGcode.hpp
+	Steps/StepSlicing.cpp
+	Steps/StepSlicing.hpp
+	Steps/StepRunner.hpp
+	Steps/StepSupportDemand.cpp
+	Steps/StepSupportDemand.hpp
+	Steps/StepSupportToolpath.cpp
+	Steps/StepSupportToolpath.hpp
+	Steps/StepSurfaceGeneration.cpp
+	Steps/StepSurfaceGeneration.hpp
+	Steps/SupportPatternCallbacks.hpp
+	Updater/Http.cpp
+	Updater/Http.hpp
+	Updater/PluginReleaseService.cpp
+	Updater/PluginReleaseService.hpp
+	Updater/PluginUpdater.cpp
+	Updater/PluginUpdater.hpp
+	Updater/PresetUpdater.cpp
+	Updater/PresetUpdater.hpp
+	Updater/RepositoryCacheIO.cpp
+	Updater/RepositoryCacheIO.hpp
+	Updater/RepositoryChangelogService.cpp
+	Updater/RepositoryChangelogService.hpp
+	Updater/RepositoryPackageCache.cpp
+	Updater/RepositoryPackageCache.hpp
+	Updater/RepositoryTagService.cpp
+	Updater/RepositoryTagService.hpp
+	Updater/RepositoryUpdater.cpp
+	Updater/RepositoryUpdater.hpp
+	Updater/UpdaterHttp.cpp
+	Updater/UpdaterHttp.hpp
+	Updater/UpdaterError.hpp
+	Updater/UpdaterOperationExecutor.cpp
+	Updater/UpdaterOperationExecutor.hpp
     BoundingBox.cpp
     BoundingBox.hpp
     BridgeDetector.cpp
@@ -59,8 +817,17 @@ set(SLIC3R_SOURCES
     ClipperZUtils.hpp
     Color.cpp
     Color.hpp
-    Config.cpp
-    Config.hpp
+    Config/ConfigDef.cpp
+    Config/ConfigDef.hpp
+    Config/ConfigOption.cpp
+    Config/ConfigOption.hpp
+    Config/ConfigSnapshotSerialization.cpp
+    Config/ConfigSnapshotSerialization.hpp
+    Config/GuiRuleRegistry.cpp
+    Config/GuiRuleRegistry.hpp
+    Config/GuiRuleTexts.cpp
+    Config/GuiRuleTexts.hpp
+    ContainerUtils.hpp
     CSGMesh/CSGMesh.hpp
     CSGMesh/SliceCSGMesh.hpp
     CSGMesh/ModelToCSGMesh.hpp
@@ -68,6 +835,7 @@ set(SLIC3R_SOURCES
     CSGMesh/VoxelizeCSGMesh.hpp
     CSGMesh/TriangleMeshAdapter.hpp
     CSGMesh/CSGMeshCopy.hpp
+    DataTreeFwd.hpp
     EdgeGrid.cpp
     EdgeGrid.hpp
     ElephantFootCompensation.cpp
@@ -78,7 +846,6 @@ set(SLIC3R_SOURCES
     enum_bitmask.hpp
     ExPolygon.cpp
     ExPolygon.hpp
-    ExPolygonSerialize.hpp
     ExPolygonsIndex.cpp
     ExPolygonsIndex.hpp
     Extruder.cpp
@@ -87,11 +854,23 @@ set(SLIC3R_SOURCES
     ExtrusionEntity.hpp
     ExtrusionEntityCollection.cpp
     ExtrusionEntityCollection.hpp
+    ExtrusionEntityVisitors.cpp
+    ExtrusionEntityVisitors.hpp
+    ExtrusionGeometryUnits.cpp
+    ExtrusionGeometryUnits.hpp
+    ExtrusionProperty.cpp
+    ExtrusionProperty.hpp
     ExtrusionRole.cpp
     ExtrusionRole.hpp
     ExtrusionSimulator.cpp
     ExtrusionSimulator.hpp
+    Config/FFFPrintConfig.cpp
+    Config/FFFPrintConfig.hpp
     FileParserError.hpp
+    FilesystemTransaction.cpp
+    FilesystemTransaction.hpp
+	ScopedTemporaryFile.hpp
+    FilesystemTransactionTest.hpp
     Fill/Fill.cpp
     Fill/Fill3DHoneycomb.cpp
     Fill/Fill3DHoneycomb.hpp
@@ -105,8 +884,6 @@ set(SLIC3R_SOURCES
     Fill/FillEnsuring.hpp
     Fill/FillHoneycomb.cpp
     Fill/FillHoneycomb.hpp
-    Fill/FillGyroid.cpp
-    Fill/FillGyroid.hpp
     Fill/FillPlanePath.cpp
     Fill/FillPlanePath.hpp
     Fill/FillLine.cpp
@@ -117,8 +894,8 @@ set(SLIC3R_SOURCES
     Fill/Lightning/DistanceField.hpp
     Fill/Lightning/Generator.cpp
     Fill/Lightning/Generator.hpp
-    Fill/Lightning/Layer.cpp
-    Fill/Lightning/Layer.hpp
+    Fill/Lightning/LightningLayer.cpp
+    Fill/Lightning/LightningLayer.hpp
     Fill/Lightning/TreeNode.cpp
     Fill/Lightning/TreeNode.hpp
     Fill/FillRectilinear.cpp
@@ -132,8 +909,14 @@ set(SLIC3R_SOURCES
     Format/3mf.hpp
     Format/AMF.cpp
     Format/AMF.hpp
+    Format/BambuConfigExport.cpp
+    Format/BambuConfigExport.hpp
     Format/BBConfig.cpp
     Format/BBConfig.hpp
+    Format/CustomVariables.cpp
+    Format/CustomVariables.hpp
+    Format/OrcaConfigKeys.cpp
+    Format/OrcaConfigKeys.hpp
     Format/bbs_3mf.hpp
     Format/bbs_3mf.cpp
     Format/OBJ.cpp
@@ -152,6 +935,8 @@ set(SLIC3R_SOURCES
     Format/SL1.cpp
     Format/SL1_SVG.hpp
     Format/SL1_SVG.cpp
+    Format/HFP.cpp
+    Format/HFP.hpp
     Format/AnycubicSLA.hpp
     Format/AnycubicSLA.cpp
     Format/CWS.hpp
@@ -168,8 +953,6 @@ set(SLIC3R_SOURCES
     GCode/Thumbnails.hpp
     GCode/ConflictChecker.cpp
     GCode/ConflictChecker.hpp
-    GCode/CoolingBuffer.cpp
-    GCode/CoolingBuffer.hpp
     GCode/ExtrusionProcessor.cpp
     GCode/ExtrusionProcessor.hpp
     GCode/FanMover.cpp
@@ -196,14 +979,14 @@ set(SLIC3R_SOURCES
     GCode/SeamPlacer.hpp
     #GCode/SmoothPath.cpp
     #GCode/SmoothPath.hpp
+    GCode/TemperatureMover.cpp
+    GCode/TemperatureMover.hpp
     GCode/ToolOrdering.cpp
     GCode/ToolOrdering.hpp
     GCode/Wipe.cpp
     GCode/Wipe.hpp
-    GCode/WipeTower.cpp
-    GCode/WipeTower.hpp
-    GCode/WipeTowerIntegration.cpp
-    GCode/WipeTowerIntegration.hpp
+    GCode/WipeTower2.cpp
+    GCode/WipeTower2.hpp
     GCode/GCodeProcessor.cpp
     GCode/GCodeProcessor.hpp
     GCode/AvoidCrossingPerimeters.cpp
@@ -243,6 +1026,7 @@ set(SLIC3R_SOURCES
     Layer.cpp
     Layer.hpp
     LayerRegion.cpp
+    LayerRegion.hpp
     libslic3r.h
     "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h"
     Line.cpp
@@ -322,8 +1106,10 @@ set(SLIC3R_SOURCES
     MultiPoint.cpp
     MultiPoint.hpp
     MutablePriorityQueue.hpp
+    NativeAdhesionLayerHelpers.hpp
     NormalUtils.cpp
     NormalUtils.hpp
+    NumericUtils.hpp
     NSVGUtils.cpp
     NSVGUtils.hpp
     ObjectID.cpp
@@ -332,10 +1118,17 @@ set(SLIC3R_SOURCES
     PerimeterGenerator.hpp
     PlaceholderParser.cpp
     PlaceholderParser.hpp
+    PluginProperty.cpp
+    PluginProperty.hpp
+    PropertyStorage.cpp
+    PropertyStorage.hpp
     Platform.cpp
     Platform.hpp
     Point.cpp
     Point.hpp
+    PointSerialize.hpp
+    PointUtils.cpp
+    PointUtils.hpp
     Polygon.cpp
     Polygon.hpp
     MutablePolygon.cpp
@@ -344,30 +1137,43 @@ set(SLIC3R_SOURCES
     PolygonTrimmer.hpp
     Polyline.cpp
     Polyline.hpp
-    Preset.cpp
-    Preset.hpp
-    PresetBundle.cpp
-    PresetBundle.hpp
+    Config/Preset.cpp
+    Config/Preset.hpp
+    Config/PresetBundle.cpp
+    Config/PresetBundle.hpp
     PrincipalComponents2D.hpp
     PrincipalComponents2D.cpp
-    AppConfig.cpp
-    AppConfig.hpp
+    Config/AppConfig.cpp
+    Config/AppConfig.hpp
+    UiLayoutMerger.cpp
+    UiLayoutMerger.hpp
     Print.cpp
     Print.hpp
     PrintApply.cpp
+    PrintRecords.cpp
+    PrintRecords.hpp
     PrintBase.cpp
     PrintBase.hpp
-    PrintConfig.cpp
-    PrintConfig.hpp
+    PrintStatus.cpp
+    PrintStatus.hpp
+    Config/PrintConfig.cpp
+    Config/PrintConfig.hpp
     PrintObject.cpp
+    PrintObject.hpp
+    PrintObjectRegion.cpp
+    PrintObjectRegion.hpp
     PrintObjectSlice.cpp
     PrintRegion.cpp
+    PrintRegion.hpp
     PointGrid.hpp
     PNGReadWrite.hpp
     PNGReadWrite.cpp
     QuadricEdgeCollapse.cpp
     QuadricEdgeCollapse.hpp
+    RegionSettings.cpp
+    RegionSettings.hpp
     Semver.cpp
+    Semver.hpp
     ShortEdgeCollapse.cpp
     ShortEdgeCollapse.hpp
     ShortestPath.cpp
@@ -422,6 +1228,8 @@ set(SLIC3R_SOURCES
     TriangulateWall.hpp
     utils.cpp
     Utils.hpp
+    Utils/ASCIIFolding.cpp
+    Utils/ASCIIFolding.hpp
     Time.cpp
     Time.hpp
     Timer.cpp
@@ -434,9 +1242,14 @@ set(SLIC3R_SOURCES
     TriangleSetSampling.hpp
     TriangleSelectorWrapper.cpp
     TriangleSelectorWrapper.hpp
+    TypeTraits.hpp
+    WipeTowerFootprint.cpp
+    WipeTowerFootprint.hpp
     MTUtils.hpp
     Zipper.hpp
     Zipper.cpp
+    Orient.cpp
+    Orient.hpp
     MinAreaBoundingBox.hpp
     MinAreaBoundingBox.cpp
     miniz_extension.hpp
@@ -470,8 +1283,11 @@ set(SLIC3R_SOURCES
     SLA/AGGRaster.hpp
     SLA/RasterToPolygons.hpp
     SLA/RasterToPolygons.cpp
+    SLA/SLAPrintConfig.cpp
+    SLA/SLAPrintConfig.hpp
     SLA/ConcaveHull.hpp
     SLA/ConcaveHull.cpp
+    SLA/DrainHole.hpp
     SLA/Hollowing.hpp
     SLA/Hollowing.cpp
     SLA/JobController.hpp
@@ -533,10 +1349,27 @@ set(SLIC3R_SOURCES
     StaticMap.hpp
 )
 
+add_subdirectory(Api/plugin)
+list(REMOVE_ITEM SLIC3R_SOURCES ${SLIC3R_PLUGIN_SDK_CPP_SOURCES})
 add_library(libslic3r STATIC ${SLIC3R_SOURCES})
+target_link_libraries(libslic3r slic3r_plugin_sdk_cpp_objects)
+
+# Only the data-tree host reads this switch; scope it so toggling rebuilds one file.
+if (SLIC3R_STRICT_FREEZE)
+    set_source_files_properties(Api/host/slic3r_data_tree.cpp
+        PROPERTIES COMPILE_DEFINITIONS SLIC3R_STRICT_FREEZE=1)
+endif()
+
+if (SLIC3R_BUILD_TESTS)
+    set_property(SOURCE Plugins/Infill/AdaptiveCubic/AdaptiveCubicPattern.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS SLIC3R_INFILL_TESTING)
+    target_compile_definitions(libslic3r PUBLIC SLIC3R_PLUGIN_REPOSITORY_TESTING)
+    target_compile_definitions(libslic3r PRIVATE SLIC3R_FILESYSTEM_TRANSACTION_TESTING)
+endif()
 
 if (WIN32)
     target_compile_definitions(libslic3r PUBLIC NOMINMAX)
+    target_compile_definitions(libslic3r PRIVATE SLIC3R_HOST_EXPORTS)
 endif()
 
 foreach(_source IN ITEMS ${SLIC3R_SOURCES})
@@ -617,6 +1450,8 @@ target_link_libraries(libslic3r
     JPEG::JPEG
     qoi
     LibBGCode::bgcode_convert
+    quickdigest5
+    libcurl
     )
 
 if (APPLE)

@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2020 Paul Arden @ardenpm
 ///|/ Copyright (c) 2019 Matthias Urlichs @smurfix
@@ -5,16 +6,22 @@
 ///|/ Copyright (c) Slic3r 2014 - 2016 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "PlaceholderParser.hpp"
-#include "Exception.hpp"
-#include "Flow.hpp"
-#include "Utils.hpp"
+
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
-#include <sstream>
 #include <map>
+#include <sstream>
+
+#include "Exception.hpp"
+#include "Flow.hpp"
+#include "Config/PrintConfig.hpp"
+#include "Utils.hpp"
+
 #ifdef _MSC_VER
     #include <cstdlib>  // provides **_environ
 #else
@@ -274,6 +281,7 @@ namespace client
         void                set_i_lite(int v) { assert(this->type() != TYPE_STRING); Data tmp; tmp.i = v; m_data.set(tmp); m_type = TYPE_INT; }
         int                 as_i() const { return this->type() == TYPE_INT ? this->i() : int(this->d()); }
         int                 as_i_rounded() const { return this->type() == TYPE_INT ? this->i() : int(std::round(this->d())); }
+        int                 as_i_ceiled() const { return this->type() == TYPE_INT ? this->i() : int(std::ceil(this->d())); }
         double&             d()       { return m_data.d; }
         double              d() const { return m_data.d; }
         void                set_d(double v) { this->reset(); this->set_d_lite(v); }
@@ -381,6 +389,24 @@ namespace client
                 return expr(static_cast<int>(std::round(this->d())), start_pos, this->it_range.end());
             default:
                 this->throw_exception("Cannot round a non-numeric value.");
+            }
+            assert(false);
+            // Suppress compiler warnings.
+            return expr();
+        }
+
+        expr ceil(const Iterator start_pos) const
+        { 
+            switch (this->type()) {
+            case TYPE_EMPTY:
+                // Inside an if / else block to be skipped.
+                return expr();
+            case TYPE_INT:
+                return expr(this->i(), start_pos, this->it_range.end());
+            case TYPE_DOUBLE:
+                return expr(static_cast<int>(std::ceil(this->d())), start_pos, this->it_range.end());
+            default:
+                this->throw_exception("Cannot ceil a non-numeric value.");
             }
             assert(false);
             // Suppress compiler warnings.
@@ -795,7 +821,7 @@ namespace client
         mutable DynamicConfig   *config_outputs         = nullptr;
         // Local variables, read / write
         mutable DynamicConfig    config_local;
-        size_t                   current_extruder_id    = 0;
+        extruder_index_t         current_extruder_id    = 0;
         // Random number generator and optionally global variables.
         PlaceholderParser::ContextData *context_data    = nullptr;
         // If false, the macro_processor will evaluate a full macro.
@@ -879,27 +905,27 @@ namespace client
                     if (!static_cast<const ConfigOptionFloatOrPercent*>(raw_opt)->percent)
                         return static_cast<const ConfigOptionFloatOrPercent*>(raw_opt)->value;
                     // Get option definition.
-                    opt_def = print_config_def.get(opt_key);
+                    opt_def = PrintConfigDef::instance().get(opt_key);
                     cast_opt = static_cast<const ConfigOptionFloatOrPercent*>(raw_opt);
                     assert(opt_def != nullptr);
                 }
                 if (raw_opt->type() == coPercent) {
                     // Get option definition.
-                    opt_def = print_config_def.get(opt_key);
+                    opt_def = PrintConfigDef::instance().get(opt_key);
                     assert(opt_def != nullptr);
                     cast_opt = static_cast<const ConfigOptionPercent*>(raw_opt);
                 }
                 if (opt_def != nullptr) {
                     //if over no other key, it's most probably a simple %
                     if (opt_def->ratio_over == "")
-                        return cast_opt->get_abs_value(1);
+                        return cast_opt->get_effective_value(1);
                     // Compute absolute value over the absolute value of the base option.
                     //FIXME there are some ratio_over chains, which end with empty ratio_with.
                     // For example, XXX_extrusion_width parameters are not handled by get_abs_value correctly.
                     if (!opt_def->ratio_over.empty() && opt_def->ratio_over != "depends")
-                        return cast_opt->get_abs_value(this->get_computed_value(opt_def->ratio_over));
+                        return cast_opt->get_effective_value(this->get_computed_value(opt_def->ratio_over));
 
-                    std::stringstream ss; ss << "ConfigBase::get_abs_value(): " << opt_key << " has no valid ratio_over to compute of";
+                    std::stringstream ss; ss << "ConfigBase::get_effective_value(): " << opt_key << " has no valid ratio_over to compute of";
                     throw ConfigurationError(ss.str());
                 }
             } else {
@@ -914,23 +940,23 @@ namespace client
                         if (!opt_fl_per->get_at(current_extruder_id).percent)
                             return opt_fl_per->get_at(current_extruder_id).value;
 
-                        const ConfigOptionDef* opt_def = print_config_def.get(opt_key);
+                        const ConfigOptionDef* opt_def = PrintConfigDef::instance().get(opt_key);
                         if (!opt_def->ratio_over.empty() && opt_def->ratio_over != "depends")
-                            return opt_fl_per->get_abs_value(current_extruder_id, this->get_computed_value(opt_def->ratio_over));
-                        std::stringstream ss; ss << "ConfigBase::get_abs_value(): " << opt_key << " has no valid ratio_over to compute of";
+                            return opt_fl_per->get_effective_value(this->get_computed_value(opt_def->ratio_over), current_extruder_id);
+                        std::stringstream ss; ss << "ConfigBase::get_effective_value(): " << opt_key << " has no valid ratio_over to compute of";
                         throw ConfigurationError(ss.str());
                     }
                     if (raw_opt->type() == coPercents) {
                         const ConfigOptionPercents* opt_per = static_cast<const ConfigOptionPercents*>(raw_opt);
-                        const ConfigOptionDef* opt_def = print_config_def.get(opt_key);
+                        const ConfigOptionDef* opt_def = PrintConfigDef::instance().get(opt_key);
                         if (!opt_def->ratio_over.empty() && opt_def->ratio_over != "depends")
-                            return opt_per->get_abs_value(current_extruder_id, this->get_computed_value(opt_def->ratio_over));
-                        std::stringstream ss; ss << "ConfigBase::get_abs_value(): " << opt_key << " has no valid ratio_over to compute of";
+                            return opt_per->get_effective_value(this->get_computed_value(opt_def->ratio_over), current_extruder_id);
+                        std::stringstream ss; ss << "ConfigBase::get_effective_value(): " << opt_key << " has no valid ratio_over to compute of";
                         throw ConfigurationError(ss.str());
                     }
                 }
             }
-            std::stringstream ss; ss << "ConfigBase::get_abs_value(): " << opt_key << " has not a valid option type for get_abs_value()";
+            std::stringstream ss; ss << "ConfigBase::get_effective_value(): " << opt_key << " has not a valid option type for get_effective_value()";
             throw ConfigurationError(ss.str());
         }
 
@@ -1142,9 +1168,9 @@ namespace client
                     output.set_d(opt.opt->get_float());
                 } else {
                 	// Resolve dependencies using the "ratio_over" link to a parent value.
-                    const ConfigOptionDef  *opt_def = print_config_def.get(opt_key);
+                    const ConfigOptionDef  *opt_def = PrintConfigDef::instance().get(opt_key);
 			        assert(opt_def != nullptr);
-			        double v = opt.opt->get_float() * 0.01; // percent to ratio
+			        double v = opt.opt->get_float(); // a percent gives its ratio
                     if (opt_def) for (;;) {
 			        	const ConfigOption *opt_parent = opt_def->ratio_over.empty() ? nullptr : ctx->resolve_symbol(opt_def->ratio_over);
 			        	if (opt_parent == nullptr)
@@ -1165,7 +1191,7 @@ namespace client
 			        	//	v *= 0.01; // percent to ratio
 			        	//}
 		        		//// Continue one level up in the "ratio_over" hierarchy.
-				        //opt_def = print_config_def.get(opt_def->ratio_over);
+				        //opt_def = PrintConfigDef::instance().get(opt_def->ratio_over);
 				        //assert(opt_def != nullptr);
 			        }
                     output.set_d(v);
@@ -1308,6 +1334,7 @@ namespace client
             default:
                 ctx->throw_exception("Unsupported output scalar variable type", lhs.it_range);
             }
+            trace_assignment(ctx, lhs, true);
         }
 
         static void vector_variable_element_assign_scalar(const MyContext *ctx, OptWithPos &lhs, const expr &rhs)
@@ -1361,6 +1388,7 @@ namespace client
             default:
                 ctx->throw_exception("Unsupported output vector variable type", lhs.it_range);
             }
+            trace_assignment(ctx, lhs, false);
         }
 
         static void vector_variable_assign_expr_with_count(const MyContext *ctx, OptWithPos &lhs, const expr &rhs_count, const expr &rhs_value)
@@ -1402,6 +1430,7 @@ namespace client
             }
             default: assert(false);
             }
+            trace_assignment(ctx, lhs, true);
         }
 
         static void variable_value(const MyContext *ctx, OptWithPos &opt, expr &output)
@@ -1428,6 +1457,31 @@ namespace client
             } else {
                 assert(opt.opt->is_scalar());
                 output.set_b(opt.opt->is_enabled());
+            }
+            output.it_range = opt.it_range;
+        }
+
+        // Return a boolean value, true if the scalar variable referenced by "opt" or "opt[index]" is enabled.
+        static void interpolate_graph(const MyContext *ctx, OptWithPos &opt, expr &valeur,  expr &output)
+        {
+            if (ctx->skipping()) {
+            } else if (opt.opt->is_vector()) {
+                if (! opt.has_index())
+                    ctx->throw_exception("Referencing a vector variable when scalar is expected", opt.it_range);
+                if (opt.opt->size() == 0)
+                    ctx->throw_exception("Indexing an empty vector variable", opt.it_range);
+                if (opt.opt->type() != coGraphs)
+                    ctx->throw_exception("Interpolate on a variable that isn't a graph", opt.it_range);
+                expr::throw_if_not_numeric(valeur);
+                double val_x = valeur.type() == expr::Type::TYPE_DOUBLE ? (valeur.as_d()) : (valeur.as_i() * 1.);
+                output.set_d(((ConfigOptionGraphs*)opt.opt)->get_at(opt.index).interpolate(val_x));
+            } else {
+                assert(opt.opt->is_scalar());
+                if (opt.opt->type() != coGraph)
+                    ctx->throw_exception("Interpolate on a variable that isn't a graph", opt.it_range);
+                expr::throw_if_not_numeric(valeur);
+                double val_x = valeur.type() == expr::Type::TYPE_DOUBLE ? (valeur.as_d()) : (valeur.as_i() * 1.);
+                output.set_d(((ConfigOptionGraph*)opt.opt)->value.interpolate(val_x));
             }
             output.it_range = opt.it_range;
         }
@@ -1484,7 +1538,22 @@ namespace client
             out.it_range = it_range;
         }
 
-        // Decoding a scalar variable symbol "opt", assigning it a value of "param".
+        // Mark a successful write to a tracked output, including writes that leave the value unchanged.
+        static void trace_assignment(const MyContext *ctx, const OptWithPos &lhs, bool whole_option)
+        {
+            if (ctx->skipping() || !ctx->context_data || !ctx->context_data->output_assignments)
+                return;
+            auto &assignments = *ctx->context_data->output_assignments;
+            const auto found = assignments.find(lhs.opt);
+            if (found == assignments.end())
+                return;
+            if (whole_option)
+                std::fill(found->second.begin(), found->second.end(), 1);
+            else if (size_t(lhs.index) < found->second.size())
+                found->second[lhs.index] = 1;
+        }
+
+        // Assign a scalar value to a scalar variable or one element of a vector.
         static void scalar_variable_assign_scalar_expression(const MyContext *ctx, OptWithPos &opt, const expr &param)
         {
             if (! ctx->skipping()) {
@@ -1639,6 +1708,7 @@ namespace client
             }
             default: assert(false);
             }
+            trace_assignment(ctx, lhs, true);
         }
 
         static void vector_variable_new_from_initializer_list(
@@ -1726,6 +1796,7 @@ namespace client
                 }
             }
             const_cast<ConfigOption*>(lhs.opt)->set(*rhs.opt);
+            trace_assignment(ctx, lhs, true);
         }
 
         static bool vector_variable_new_from_copy(
@@ -1795,8 +1866,12 @@ namespace client
         static void evaluate_index(expr &expr_index, int &output)
         {
             if (expr_index.type() != expr::TYPE_EMPTY) {
-                if (expr_index.type() != expr::TYPE_INT)                
-                    expr_index.throw_exception("Non-integer index is not allowed to address a vector variable.");
+                if (expr_index.type() != expr::TYPE_INT) {
+                    //allow fake int inside double (for custom variables)
+                    if (expr_index.type() != expr::TYPE_DOUBLE || expr_index.i() != expr_index.d()) {
+                        expr_index.throw_exception("Non-integer index is not allowed to address a vector variable.");
+                    }
+                }
                 output = expr_index.i();
             }
         }
@@ -2163,6 +2238,8 @@ namespace client
                 { out = value.unary_integer(out.it_range.begin()); }
         static void round(expr &value, expr &out)
                 { out = value.round(out.it_range.begin()); }
+        static void ceil(expr &value, expr &out)
+                { out = value.ceil(out.it_range.begin()); }
         // For indicating "no optional parameter".
         static void noexpr(expr &out) { out.reset(); }
 
@@ -2431,8 +2508,11 @@ namespace client
                                                                     [ px::bind(&expr::digits<true>, _val, _2, _3) ]
                 |   (kw["int"]   > '(' > conditional_expression(_r1) > ')') [ px::bind(&FactorActions::to_int,  _1, _val) ]
                 |   (kw["round"] > '(' > conditional_expression(_r1) > ')') [ px::bind(&FactorActions::round,   _1, _val) ]
+                |   (kw["ceil"] > '(' > conditional_expression(_r1) > ')') [ px::bind(&FactorActions::ceil,   _1, _val) ]
                 |   (kw["is_nil"] > '(' > variable_reference(_r1) > ')') [px::bind(&MyContext::is_nil_test, _r1, _1, _val)] // Deprecated same as !is_enabled
                 |   (kw["is_enabled"] > '(' > variable_reference(_r1) > ')') [px::bind(&MyContext::is_enabled_test, _r1, _1, _val)]
+                |   (kw["interpolate"] > '(' > variable_reference(_r1) > ',' > conditional_expression(_r1) > ')') 
+                                                        [ px::bind(&MyContext::interpolate_graph, _r1, _1, _2, _val) ]
                 |   (kw["one_of"] > '(' > one_of(_r1) > ')')        [ _val = _1 ]
                 |   (kw["empty"] > '(' > variable_reference(_r1) > ')') [px::bind(&MyContext::is_vector_empty, _r1, _1, _val)]
                 |   (kw["size"] > '(' > variable_reference(_r1) > ')') [px::bind(&MyContext::vector_size, _r1, _1, _val)]
@@ -2516,12 +2596,14 @@ namespace client
                 ("endif")
                 ("false")
                 ("global")
+                ("interpolate")
                 ("interpolate_table")
                 ("min")
                 ("max")
                 ("random")
                 ("repeat")
                 ("round")
+                ("ceil")
                 ("not")
                 ("one_of")
                 ("or")
@@ -2540,6 +2622,7 @@ namespace client
                 debug(text_block);
                 debug(macros);
                 debug(if_else_output);
+                debug(interpolate_graph);
                 debug(interpolate_table);
 //                debug(switch_output);
                 debug(legacy_variable_expansion);
@@ -2612,6 +2695,7 @@ namespace client
         qi::rule<Iterator, expr(const MyContext*), qi::locals<expr>, skipper> one_of;
         qi::rule<Iterator, expr(const MyContext*, const expr &param), skipper> one_of_list;
         // Evaluating the "interpolate_table" expression.
+        qi::rule<Iterator, expr(const MyContext*), skipper> interpolate_graph;
         qi::rule<Iterator, expr(const MyContext*), qi::locals<expr>, skipper> interpolate_table;
         qi::rule<Iterator, InterpolateTableContext(const MyContext*, const expr &param), skipper> interpolate_table_list;
 
@@ -2639,8 +2723,10 @@ static std::string process_macro(const std::string &templ, client::MyContext &co
     return output;
 }
 
-std::string PlaceholderParser::process(const std::string &templ, unsigned int current_extruder_id, const DynamicConfig *config_override, DynamicConfig *config_outputs, ContextData *context_data) const
+std::string PlaceholderParser::process(const std::string &templ, const extruder_index_t current_extruder_id, const DynamicConfig *config_override, DynamicConfig *config_outputs, ContextData *context_data) const
 {
+    if (current_extruder_id < EXTRUDER_ID_UNKNOWN)
+        throw PlaceholderParserError("Invalid current extruder index");
     client::MyContext context;
     context.external_config 	= this->external_config();
     context.config              = &this->config();

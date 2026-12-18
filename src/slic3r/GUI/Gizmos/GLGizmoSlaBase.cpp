@@ -1,15 +1,20 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/libslic3r.h"
+
 #include "GLGizmoSlaBase.hpp"
+
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/SLAPrint.hpp"
+
 #include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
-
 namespace Slic3r {
 namespace GUI {
 
@@ -30,7 +35,7 @@ void GLGizmoSlaBase::reslice_until_step(SLAPrintObjectStep step, bool postpone_e
             const Selection& selection = m_parent.get_selection();
             const int object_idx = selection.get_object_idx();
             if (object_idx >= 0 && !selection.is_wipe_tower())
-                wxGetApp().plater()->reslice_SLA_until_step(step, *wxGetApp().plater()->model().objects[object_idx], postpone_error_messages);
+                wxGetApp().plater()->reslice_SLA_until_step(step, wxGetApp().plater()->model().objects()[object_idx], postpone_error_messages);
         }
     });
 }

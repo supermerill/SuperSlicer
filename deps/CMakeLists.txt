@@ -24,7 +24,12 @@
 # therefore, unfortunatelly, the installation cannot be copied/moved elsewhere without re-installing wxWidgets.
 #
 cmake_minimum_required(VERSION 3.12)
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version" FORCE)
+endif()
 project(Slic3r-deps)
+
+option(SLIC3R_BUILD_REST_SERVER "Build dependencies for the standalone REST server" OFF)
 
 # timestamp of the extracted content from archive set to the extraction date. OLD to set to the timestamp from the archive.
 if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
@@ -100,21 +105,8 @@ else ()
 endif ()
 
 if (APPLE)
-    if (CMAKE_OSX_DEPLOYMENT_TARGET)
-        set(DEP_OSX_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-        dep_message(STATUS "OS X Deployment Target: ${DEP_OSX_TARGET}")
-    else ()
-        # Attempt to infer the SDK version from the CMAKE_OSX_SYSROOT,
-        # this is done because wxWidgets need the min version explicitly set
-        string(REGEX MATCH "[0-9]+[.][0-9]+[.]sdk$" DEP_OSX_TARGET "${CMAKE_OSX_SYSROOT}")
-        string(REGEX MATCH "^[0-9]+[.][0-9]+" DEP_OSX_TARGET "${DEP_OSX_TARGET}")
-
-        if (NOT DEP_OSX_TARGET)
-            message(FATAL_ERROR "Could not determine OS X SDK version. Please use -DCMAKE_OSX_DEPLOYMENT_TARGET=<version>")
-        endif ()
-
-        dep_message(STATUS "OS X Deployment Target (inferred from SDK): ${DEP_OSX_TARGET}")
-    endif ()
+    set(DEP_OSX_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    dep_message(STATUS "OS X Deployment Target: ${DEP_OSX_TARGET}")
 
     # This ensures dependencies don't use SDK features which are not available in the version specified by Deployment target
     # That can happen when one uses a recent SDK but specifies an older Deployment target
@@ -139,6 +131,7 @@ dep_message(STATUS "Found external package definitions: ${FOUND_PACKAGES}")
 # Current list of all required dependencies for PS (top level)
 set(REQUIRED_PACKAGES
     Boost
+    Argon2
     Catch2
     Cereal
     CURL
@@ -154,6 +147,10 @@ set(REQUIRED_PACKAGES
     ZLIB
     LibBGCode
 )
+
+if (NOT SLIC3R_BUILD_REST_SERVER)
+    list(REMOVE_ITEM REQUIRED_PACKAGES Argon2)
+endif ()
 
 set(${PROJECT_NAME}_PLATFORM_PACKAGES "" CACHE STRING "Select packages which are provided by the platform" )
 set(SYSTEM_PROVIDED_PACKAGES OpenGL)
@@ -266,6 +263,7 @@ if (DEP_DEBUG AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
   execute_process(
     COMMAND ${CMAKE_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR} -G${CMAKE_GENERATOR} 
       -DCMAKE_BUILD_TYPE=Debug
+      -DSLIC3R_BUILD_REST_SERVER:BOOL=${SLIC3R_BUILD_REST_SERVER}
       -DDEP_WX_GTK3=${DEP_WX_GTK3}
       -D${PROJECT_NAME}_DEP_DOWNLOAD_DIR=${${PROJECT_NAME}_DEP_DOWNLOAD_DIR}
       -D${PROJECT_NAME}_DEP_INSTALL_PREFIX=${${PROJECT_NAME}_DEP_INSTALL_PREFIX}

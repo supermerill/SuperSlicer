@@ -1,20 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_SceneRaycaster_hpp_
 #define slic3r_SceneRaycaster_hpp_
 
-#include "MeshUtils.hpp"
-#include "GLModel.hpp"
-#include <vector>
-#include <string>
+#include <memory>
 #include <optional>
+#include <vector>
+
+#include "libslic3r/Point.hpp"
+
+#if ENABLE_RAYCAST_PICKING_DEBUG
+#include "GLModel.hpp"
+#endif
 
 namespace Slic3r {
 namespace GUI {
 
 struct Camera;
+class ClippingPlane;
+class MeshRaycaster;
 
 class SceneRaycasterItem
 {

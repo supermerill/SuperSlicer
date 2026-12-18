@@ -1,19 +1,44 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "OG_CustomCtrl.hpp"
-#include "OptionsGroup.hpp"
-#include "Plater.hpp"
-#include "GUI_App.hpp"
-#include "libslic3r/AppConfig.hpp"
+
+#include <boost/algorithm/string/split.hpp>
 
 #include <wx/utils.h>
-#include <boost/algorithm/string/split.hpp>
-#include "libslic3r/Utils.hpp"
-#include "I18N.hpp"
-#include "format.hpp"
 
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "format.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "OptionsGroup.hpp"
+#include "Plater.hpp"
+
+/*
+Render and interact with an options group's custom row layout. OG_CustomCtrl
+draws row text, icons and state indicators, lays out the group's child fields,
+and turns mouse/keyboard events into the group's editing actions. Field objects
+own value parsing and validation; this panel does not serialize preset values.
+
+The wxWidgets parent owns the controls. Rebuild layout when visibility, labels
+or field size changes, and perform drawing and widget interaction on the UI thread.
+
+Representative direct calls (branches are not a timeline):
+
+    OG_CustomCtrl::CtrlLine::render()
+        |-- render_separator()
+        |-- draw_mode_bmp()
+        |-- draw_act_bmps()
+        |-- draw_edit_bmp()
+        |-- draw_text()
+        `-- draw_blinking_bmp()
+*/
 namespace Slic3r { namespace GUI {
 
 static bool is_point_in_rect(const wxPoint& pt, const wxRect& rect)
@@ -77,6 +102,9 @@ OG_CustomCtrl::OG_CustomCtrl(   wxWindow*            parent,
 
 void OG_CustomCtrl::init_ctrl_lines()
 {
+    if (opt_group->title == "Between objects G-code (for sequential printing)") {
+        std::cout << "aofuhazfon\n";
+    }
     const std::vector<Line>& og_lines = opt_group->get_lines();
     for (const Line& line : og_lines)
     {
@@ -95,8 +123,8 @@ void OG_CustomCtrl::init_ctrl_lines()
 
         // if we have a single option with no label, no sidetext just add it directly to sizer
         if (option_set.size() == 1 && opt_group->title_width == 0 && option_set.front().opt.full_width &&
-            option_set.front().opt.sidetext.size() == 0 && option_set.front().side_widget == nullptr &&
-            line.get_extra_widgets().size() == 0)
+            (option_set.front().opt.sidetext.empty() || option_set.front().opt.sidetext_is_file_filter()) &&
+            option_set.front().side_widget == nullptr && line.get_extra_widgets().size() == 0)
         {
             height = m_bmp_blinking_sz.GetHeight() + m_v_gap;
             ctrl_lines.emplace_back(CtrlLine(height, this, line, true));
@@ -110,7 +138,7 @@ void OG_CustomCtrl::init_ctrl_lines()
         else
         {
             height = m_bmp_blinking_sz.GetHeight() + m_v_gap;
-            ctrl_lines.emplace_back(CtrlLine(height, this, line, opt_group->no_title, opt_group->staticbox));
+            ctrl_lines.emplace_back(CtrlLine(height, this, line, opt_group->no_title && !line.label.empty(), opt_group->staticbox));
         }
     }
 }
@@ -183,8 +211,10 @@ wxPoint OG_CustomCtrl::get_pos(const Line& line, Field* field_in/* = nullptr*/)
 
             // If we have a single option with no sidetext
             const std::vector<Option>& option_set = line.get_options();
-            if (option_set.size() == 1 && option_set.front().opt.sidetext.size() == 0 &&
-                option_set.front().side_widget == nullptr && line.get_extra_widgets().size() == 0)
+            if (option_set.size() == 1 &&
+                (option_set.front().opt.sidetext.empty() || option_set.front().opt.sidetext_is_file_filter()) &&
+                option_set.front().opt.label.size() == 0 && option_set.front().side_widget == nullptr &&
+                line.get_extra_widgets().size() == 0)
             {
                 Field *field = opt_group->get_field(
                     OptionKeyIdx{option_set.front().opt_key, option_set.front().opt_idx});
@@ -210,7 +240,7 @@ wxPoint OG_CustomCtrl::get_pos(const Line& line, Field* field_in/* = nullptr*/)
                 if (is_multioption_line && !option.label.empty()) {
                     std::string opt_label = (option.label.empty() || option.label.back() != '_') ? option.label : option.label.substr(0, option.label.size() - 1);
                     // FIXME: 'Top' & 'Bottom'  require localization with context 'Layers'
-                    label =  _(opt_label);
+                    label = I18N::translate_in_domain(opt_label, option.translation_domain, option.untranslated);
                     bool no_dots = label.empty() || option.label.back() == '_';
                     if (!no_dots)
                         label += ":";
@@ -284,8 +314,9 @@ wxPoint OG_CustomCtrl::get_pos(const Line& line, Field* field_in/* = nullptr*/)
                 if (option_set.size() == 1 && option_set.front().opt.full_width)
                     break;
 
-                // add sidetext if any
-                if ((!option.sidetext.empty() || opt_group->sidetext_width > 0 || option.sidetext_width > 0) && option.sidetext_width != 0)
+                // add sidetext if any (the sidetext of a path is a file filter, not a text to show)
+                const bool has_sidetext = !option.sidetext.empty() && !option.sidetext_is_file_filter();
+                if ((has_sidetext || opt_group->sidetext_width > 0 || option.sidetext_width > 0) && option.sidetext_width != 0)
                     h_pos += (option.sidetext_width > 0 ? option.sidetext_width : opt_group->sidetext_width)* m_em_unit + m_h_gap;
 
                 if (opt.opt_key != option_set.back().opt_key || opt.opt_idx != option_set.back().opt_idx) //! instead of (opt != option_set.back())
@@ -330,20 +361,33 @@ void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
 
     for (CtrlLine& line : ctrl_lines) {
         line.is_focused = false;
-        wxString *str_tooltip;
-        size_t idx = 0;
-        for (; idx < line.rects_tooltip.size(); ++idx) {
-            line.is_focused = is_point_in_rect(pos, line.rects_tooltip[idx].first);
+        CtrlLine::TooltipArea *hovered_area = nullptr;
+        for (size_t idx = 0; idx < line.rects_tooltip.size(); ++idx) {
+            line.is_focused = is_point_in_rect(pos, line.rects_tooltip[idx].rect);
             if (line.is_focused) {
-                str_tooltip = &line.rects_tooltip[idx].second;
+                hovered_area = &line.rects_tooltip[idx];
                 break;
             }
         }
         if (line.is_focused) {
             if (!suppress_hyperlinks && !line.og_line.label_path.empty())
                 tooltip = OptionsGroup::get_url(line.og_line.label_path) +"\n\n";
-            if(str_tooltip)
-                tooltip += *str_tooltip;
+            if (hovered_area != nullptr)
+                tooltip += hovered_area->tooltip;
+            // A field disabled by the GUI activation rules explains itself: the
+            // reason is appended after the normal tooltip.
+            if (hovered_area != nullptr && hovered_area->has_option && opt_group != nullptr && opt_group->m_disabled_reason_provider) {
+                const OptionKeyIdx opt_key_idx{hovered_area->opt_key, hovered_area->opt_idx};
+                Field *field = opt_group->get_field(opt_key_idx);
+                if (field != nullptr && !field->is_widget_enabled()) {
+                    const wxString reason = opt_group->m_disabled_reason_provider(opt_key_idx);
+                    if (!reason.IsEmpty()) {
+                        if (!tooltip.IsEmpty())
+                            tooltip += "\n\n";
+                        tooltip += reason;
+                    }
+                }
+            }
             break;
         }
 
@@ -695,7 +739,6 @@ void OG_CustomCtrl::CtrlLine::render_separator(wxDC& dc, wxCoord v_pos)
     dc.SetPen(old_pen);
 }
 
-//TODO push string manipulation out of the render loop (tooltip replace, adding ':')
 void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
 {
     if (is_separator()) {
@@ -745,7 +788,8 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
         is_url_string = !suppress_hyperlinks && !og_line.label_path.empty();
         wxString opt_label = (og_line.label.empty() || og_line.label.Last() != '_') ? og_line.label : og_line.label.substr(0, og_line.label.size() - 1);
         bool no_dots = og_line.label.empty() || og_line.label.Last() == '_' || is_multiline;
-        h_pos = draw_text(dc, wxPoint(h_pos, v_pos), (no_dots ? opt_label : opt_label + ':'), og_line.label_tooltip , text_clr, ctrl->opt_group->title_width * ctrl->m_em_unit, is_url_string);
+        h_pos = draw_text(dc, wxPoint(h_pos, v_pos), (no_dots ? opt_label : opt_label + ':'), og_line.label_tooltip , text_clr, ctrl->opt_group->title_width * ctrl->m_em_unit, is_url_string, false,
+                          option_set.front().opt_key, option_set.front().opt_idx);
     }
 
     // If there's a widget, build it and set result to the correct position.
@@ -764,8 +808,10 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
     // so we need a horizontal sizer to arrange these things
 
     // If we have a single option with no sidetext just add it directly to the grid sizer
-    if (option_set.size() == 1 && option_set.front().opt.sidetext.size() == 0 &&
-        option_set.front().side_widget == nullptr && og_line.get_extra_widgets().size() == 0)
+    if (option_set.size() == 1 &&
+        (option_set.front().opt.sidetext.empty() || option_set.front().opt.sidetext_is_file_filter()) &&
+        option_set.front().opt.label.size() == 0 && option_set.front().side_widget == nullptr &&
+        og_line.get_extra_widgets().size() == 0)
     {
         if (front_field) {
             if (front_field && front_field->has_undo_ui())
@@ -775,8 +821,14 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
             else
                 h_pos += 2 * blinking_button_width;
             // update width for full_width fields
-            if (option_set.front().opt.full_width && front_field->getWindow())
-                front_field->getWindow()->SetSize(ctrl->GetSize().x - h_pos, -1);
+            if (option_set.front().opt.full_width && front_field->getWindow()) {
+                // A field with controls after the main one (the button of a path) leaves room for them, and they move
+                // to follow the main control.
+                const int extra_width = front_field->extra_width();
+                front_field->getWindow()->SetSize(ctrl->GetSize().x - h_pos - (extra_width > 0 ? extra_width + ctrl->m_h_gap : 0), -1);
+                if (extra_width > 0 && front_field->getSizer())
+                    ctrl->correct_widgets_position(front_field->getSizer(), og_line, front_field);
+            }
         }
         return;
     }
@@ -791,14 +843,14 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
         ConfigOptionDef option = opt.opt;
 
         //tooltip for labels
-        wxString option_tooltip = _(option.tooltip);
+        wxString option_tooltip = I18N::translate_in_domain(option.tooltip, option.translation_domain, option.untranslated);
         update_Slic3r_string(option_tooltip);
 
         // add label if any
         if (is_multioption_line && !option.label.empty()) {
             std::string opt_label = (option.label.empty() || option.label.back() != '_') ? option.label : option.label.substr(0, option.label.size() - 1);
             // FIXME: 'Top' & 'Bottom'  require localization with context 'Layers'
-            wxString label = _(opt_label);
+            wxString label = I18N::translate_in_domain(opt_label, option.translation_domain, option.untranslated);
             bool no_dots = label.empty() || option.label.back() == '_';
             if (!no_dots)
                 label += ":";
@@ -818,7 +870,8 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
                     is_url_string = false;
                 else if (opt == option_set.front())
                     is_url_string = !suppress_hyperlinks && !og_line.label_path.empty();
-                h_pos = draw_text(dc, wxPoint(h_pos, v_pos), label, option_tooltip, field ? field->label_color() : nullptr, width, is_url_string, !field->m_opt.aligned_label_left);
+                h_pos = draw_text(dc, wxPoint(h_pos, v_pos), label, option_tooltip, field ? field->label_color() : nullptr, width, is_url_string, !field->m_opt.aligned_label_left,
+                                  opt.opt_key, opt.opt_idx);
             }
         }
 
@@ -846,9 +899,10 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord v_pos)
         if (option_set.size() == 1 && option_set.front().opt.full_width)
             break;
 
-        // add sidetext if any
-        if ( (!option.sidetext.empty() || ctrl->opt_group->sidetext_width > 0 || option.sidetext_width > 0 ) && option.sidetext_width != 0)
-            h_pos = draw_text(dc, wxPoint(h_pos, v_pos), _(option.sidetext), option_tooltip, nullptr, (option.sidetext_width > 0 ? option.sidetext_width : ctrl->opt_group->sidetext_width ) * ctrl->m_em_unit);
+        // add sidetext if any (the sidetext of a path is a file filter, not a text to show)
+        const bool has_sidetext = !option.sidetext.empty() && !option.sidetext_is_file_filter();
+        if ( (has_sidetext || ctrl->opt_group->sidetext_width > 0 || option.sidetext_width > 0 ) && option.sidetext_width != 0)
+            h_pos = draw_text(dc, wxPoint(h_pos, v_pos), has_sidetext ? I18N::translate_in_domain(option.sidetext, option.translation_domain, option.untranslated) : wxString(), option_tooltip, nullptr, (option.sidetext_width > 0 ? option.sidetext_width : ctrl->opt_group->sidetext_width ) * ctrl->m_em_unit);
 
         if (opt.opt_key != option_set.back().opt_key || opt.opt_idx != option_set.back().opt_idx) //! istead of (opt != option_set.back())
             h_pos += lround(0.6 * ctrl->m_em_unit);
@@ -881,7 +935,8 @@ wxCoord OG_CustomCtrl::CtrlLine::draw_mode_bmp(wxDC& dc, wxCoord v_pos)
     return get_bitmap_size(bmp, ctrl).GetWidth() + ctrl->m_h_gap;
 }
 
-wxCoord    OG_CustomCtrl::CtrlLine::draw_text(wxDC& dc, wxPoint pos, const wxString& text, const wxString& tooltip, const wxColour* color, int width, bool is_url/* = false*/, bool align_right/* = false*/)
+wxCoord    OG_CustomCtrl::CtrlLine::draw_text(wxDC& dc, wxPoint pos, const wxString& text, const wxString& tooltip, const wxColour* color, int width, bool is_url/* = false*/, bool align_right/* = false*/,
+                                              const std::string& opt_key/* = std::string()*/, int32_t opt_idx/* = -1*/)
 {
     wxString multiline_text;
     if (width > 0 && dc.GetTextExtent(text).x > width) {
@@ -917,7 +972,8 @@ wxCoord    OG_CustomCtrl::CtrlLine::draw_text(wxDC& dc, wxPoint pos, const wxStr
         wxPoint draw_pos = pos;
         if (align_right && width > 0)
             draw_pos.x += width - text_width;
-        rects_tooltip.emplace_back(wxRect{draw_pos, wxSize(text_width, text_height)}, tooltip);
+        rects_tooltip.emplace_back(TooltipArea{
+            wxRect{draw_pos, wxSize(text_width, text_height)}, tooltip, opt_key, opt_idx, !opt_key.empty() });
 
         wxColour old_clr = dc.GetTextForeground();
         wxFont old_font = dc.GetFont();

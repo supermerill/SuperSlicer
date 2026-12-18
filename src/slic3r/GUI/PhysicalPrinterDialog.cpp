@@ -1,43 +1,69 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "PhysicalPrinterDialog.hpp"
-#include "PresetComboBoxes.hpp"
 
 #include <cstddef>
-#include <vector>
 #include <string>
+#include <vector>
+
 #include <boost/algorithm/string.hpp>
 #include <boost/log/trivial.hpp>
 
+#include <wx/button.h>
 #include <wx/sizer.h>
+#include <wx/statbox.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
-#include <wx/button.h>
-#include <wx/statbox.h>
 #include <wx/wupdlock.h>
 
 #include "libslic3r/libslic3r.h"
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 
-#include "GUI.hpp"
-#include "GUI_App.hpp"
-#include "MainFrame.hpp"
-#include "format.hpp"
-#include "Tab.hpp"
-#include "wxExtensions.hpp"
-#include "PrintHostDialogs.hpp"
-#include "../Utils/ASCIIFolding.hpp"
-#include "../Utils/PrintHost.hpp"
-#include "../Utils/FixModelByWin10.hpp"
-#include "../Utils/UndoRedo.hpp"
-#include "RemovableDriveManager.hpp"
 #include "BitmapCache.hpp"
 #include "BonjourDialog.hpp"
+#include "format.hpp"
+#include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "MainFrame.hpp"
 #include "MsgDialog.hpp"
+#include "PresetComboBoxes.hpp"
+#include "PrintHostDialogs.hpp"
+#include "RemovableDriveManager.hpp"
+#include "libslic3r/Utils/ASCIIFolding.hpp"
+#include "slic3r/Utils/FixModelByWin10.hpp"
+#include "slic3r/Utils/PrintHost.hpp"
+#include "slic3r/Utils/UndoRedo.hpp"
+#include "Tab.hpp"
+#include "wxExtensions.hpp"
 
+/*
+Edit a physical printer's connection details and associated printer presets.
+The dialog builds typed settings controls, validates the edited values and
+updates the selected physical-printer record when the user accepts. Preset rows
+manage associations; they do not copy or regenerate a sliced Print.
+
+Discovery, file selection and connection-related prompts use modal UI owned by
+this dialog. Cancelled edits must not be mistaken for accepted configuration.
+The owning preset collections keep the saved records after the dialog closes.
+
+Representative direct calls (branches are not a timeline):
+
+    PhysicalPrinterDialog::OnOK()
+        |-- m_printer.reset_presets()
+        |-- m_printer.add_preset()
+        |-- m_printer.set_name()
+        |-- printers.save_printer()
+        |-- printers.select_printer()
+        |-- select_preset()
+        `-- update_preset_choice()
+*/
 namespace Slic3r {
 namespace GUI {
 
@@ -779,7 +805,7 @@ void PhysicalPrinterDialog::update_host_type(bool printer_change)
 // TODO: review if it's good this time. supermerill/SuperSlicer#2395 f5afec0                                   
     assert(ht->m_opt.enum_def->labels().size() == ht->m_opt.enum_def->values().size());
     for (size_t i = 0; i < ht->m_opt.enum_def->labels().size(); ++ i) {
-        wxString label = _(ht->m_opt.enum_def->label(i));
+        wxString label = I18N::translate_in_domain(ht->m_opt.enum_def->label(i), ht->m_opt.translation_domain);
         if (const std::string &value = ht->m_opt.enum_def->value(i);
             value == "prusalink") {
             link.label = label;
@@ -798,9 +824,11 @@ void PhysicalPrinterDialog::update_host_type(bool printer_change)
     choice->set_values(types);
     int32_t index_in_choice = (printer_change ? std::clamp(last_in_conf - ((int32_t)ht->m_opt.enum_def->values().size() - (int32_t)types.size()), 0, (int32_t)ht->m_opt.enum_def->values().size() - 1) : last_in_conf);
     choice->set_any_value(index_in_choice, false);
-    if (link.supported && link.label == _(ht->m_opt.enum_def->label(index_in_choice)))
+    if (link.supported &&
+        link.label == I18N::translate_in_domain(ht->m_opt.enum_def->label(index_in_choice), ht->m_opt.translation_domain))
         m_config->set_key_value("host_type", new ConfigOptionEnum<PrintHostType>(htPrusaLink));
-    else if (connect.supported && connect.label == _(ht->m_opt.enum_def->label(index_in_choice)))
+    else if (connect.supported &&
+             connect.label == I18N::translate_in_domain(ht->m_opt.enum_def->label(index_in_choice), ht->m_opt.translation_domain))
         m_config->set_key_value("host_type", new ConfigOptionEnum<PrintHostType>(htPrusaConnect));
     else {
         int host_type = std::clamp(index_in_choice + ((int)ht->m_opt.enum_def->values().size() - (int)types.size()), 0, (int)ht->m_opt.enum_def->values().size() - 1);

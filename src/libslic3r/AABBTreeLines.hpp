@@ -1,19 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Pavel Mikuš @Godrak
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef SRC_LIBSLIC3R_AABBTREELINES_HPP_
 #define SRC_LIBSLIC3R_AABBTREELINES_HPP_
 
-#include "Point.hpp"
-#include "Utils.hpp"
-#include "libslic3r.h"
-#include "libslic3r/AABBTreeIndirect.hpp"
-#include "libslic3r/Line.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+#include "libslic3r/AABBTreeIndirect.hpp"
+#include "libslic3r/Line.hpp"
+#include "libslic3r.h"
+#include "Point.hpp"
 
 namespace Slic3r { namespace AABBTreeLines {
 
@@ -76,10 +81,16 @@ inline std::tuple<int, int> coordinate_aligned_ray_hit_count(size_t             
             //  then we want to get value of intersection[ coordinate]
             //  val_c = line.a[c] + t * (line.b[c] - line.a[c]);
             //  Note that ray and line may overlap, when  (line.b[oc] - line.a[oc]) is zero
-            //  In that case, we return negative number
+            //  In that case, we use line.a as the intersection point
             Floating distance_oc = line.b[other_coordinate] - line.a[other_coordinate];
-            Floating t     = (ray_origin[other_coordinate] - line.a[other_coordinate]) / distance_oc;
-            Floating val_c = line.a[coordinate] + t * (line.b[coordinate] - line.a[coordinate]);
+            Floating val_c;
+            if (std::abs(distance_oc) < (std::is_floating_point<Scalar>::value ? EPSILON : SCALED_EPSILON)) {
+                // Line is nearly degenerate (parallel to ray), use line.a as intersection point
+                val_c = line.a[coordinate];
+            } else {
+                Floating t = (ray_origin[other_coordinate] - line.a[other_coordinate]) / distance_oc;
+                val_c = line.a[coordinate] + t * (line.b[coordinate] - line.a[coordinate]);
+            }
             if (ray_origin[coordinate] > val_c) {
                 return {1, 0};
             } else if (ray_origin[coordinate] < val_c) {

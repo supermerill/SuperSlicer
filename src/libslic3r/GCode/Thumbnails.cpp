@@ -1,17 +1,41 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "Thumbnails.hpp"
-#include "../miniz_extension.hpp"
-#include "../format.hpp"
 
-#include <qoi/qoi.h>
-#include <jpeglib.h>
-#include <jerror.h>
+#include "Thumbnails.hpp"
+
+#include <string>
 
 #include <boost/algorithm/string.hpp>
-#include <string>
+
+#include "libslic3r/format.hpp"
+#include "libslic3r/miniz_extension.hpp"
+
+#include "jerror.h"
+#include "jpeglib.h"
+#include "qoi/qoi.h"
+
+/*
+Compress thumbnail pixels into the image formats used by G-code exporters.
+compress_thumbnail() selects the format-specific encoder; each result owns the
+encoded buffer and releases it through the allocator required by its codec.
+The input ThumbnailData remains the caller's image and is not an output file.
+
+PNG, JPEG and QOI produce compressed images. The BIQU path produces the printer's
+special thumbnail representation. Pixel orientation and codec-specific buffer
+handling are resolved here so callers can consume one completed result.
+
+Representative direct calls (branches are not a timeline):
+
+    compress_thumbnail()
+        |-- compress_thumbnail_png()
+        |-- compress_thumbnail_jpg()
+        |-- compress_thumbnail_qoi()
+        `-- compress_thumbnail_biqu()
+*/
 
 namespace Slic3r::GCodeThumbnails {
 
@@ -128,7 +152,12 @@ std::unique_ptr<CompressedImageBuffer> compress_thumbnail_jpg(const ThumbnailDat
     auto out = std::make_unique<CompressedJPG>();
     out->data = malloc(compressed_data_size);
     out->size = size_t(compressed_data_size);
-    ::memcpy(out->data, (const void*)compressed_data.data(), out->size);
+    // After jpeg_finish_compress(), compressed_data_ptr and compressed_data_size describe the real output. When the
+    // output outgrew the initial buffer (very small images), libjpeg moved it to a buffer allocated with malloc() and
+    // left the initial one untouched: copy from the returned pointer, then free() that buffer.
+    ::memcpy(out->data, (const void*)compressed_data_ptr, out->size);
+    if (compressed_data_ptr != compressed_data.data())
+        free(compressed_data_ptr);
     return out;
 }
 
@@ -236,16 +265,16 @@ std::pair<GCodeThumbnailDefinitionsList, ThumbnailErrors> make_and_check_thumbna
 
 std::pair<GCodeThumbnailDefinitionsList, ThumbnailErrors> make_and_check_thumbnail_list(const ConfigBase& config)
 {
-    // ??? Unit tests or command line slicing may not define "thumbnails" or "thumbnails_format".
-    // ??? If "thumbnails_format" is not defined, export to PNG.
-
-    // generate thumbnails data to process it
-    assert(config.option<ConfigOptionPoints>("thumbnails"));
-    assert(config.option<ConfigOptionEnum<GCodeThumbnailsFormat>>("thumbnails_format"));
-    if (const auto thumbnails_value = config.option<ConfigOptionPoints>("thumbnails"))
-        return make_and_check_thumbnail_list(thumbnails_value->get_values(), config.option<ConfigOptionEnum<GCodeThumbnailsFormat>>("thumbnails_format")->value);
-
-    return {};
+    const ConfigOptionPoints *sizes = config.option<ConfigOptionPoints>("thumbnails");
+    if (sizes == nullptr || sizes->get_values().empty()) return {};
+    const ConfigOption *selected = config.option("thumbnails_format");
+    const std::string id = selected ? selected->serialize() : "PNG";
+    GCodeThumbnailsFormat format;
+    if (id == "PNG") format = GCodeThumbnailsFormat::PNG;
+    else if (id == "JPG") format = GCodeThumbnailsFormat::JPG;
+    else if (id == "QOI") format = GCodeThumbnailsFormat::QOI;
+    else throw std::invalid_argument("Thumbnail provider is not supported by binary G-code: " + id);
+    return make_and_check_thumbnail_list(sizes->get_values(), format);
 }
 
 std::string get_error_string(const ThumbnailErrors& errors)

@@ -1,19 +1,21 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "FillBedJob.hpp"
-
-#include "libslic3r/Model.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-
-#include "slic3r/GUI/GUI_App.hpp"
-#include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/GLCanvas3D.hpp"
-#include "slic3r/GUI/GUI_ObjectList.hpp"
 
 #include <numeric>
 
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Model.hpp"
+
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI_ObjectList.hpp"
+#include "slic3r/GUI/Plater.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -27,7 +29,7 @@ void FillBedJob::prepare()
     if (m_object_idx == -1)
         return;
 
-    ModelObject *model_object = m_plater->model().objects[m_object_idx];
+    ModelObject *model_object = &m_plater->model().objects()[m_object_idx];
     if (model_object->instances.empty())
         return;
 
@@ -46,7 +48,7 @@ void FillBedJob::prepare()
 
     Points bedpts = get_bed_shape(*m_plater->config());
 
-    auto &objects = m_plater->model().objects;
+    ModelObjectPtrs objects = m_plater->model().object_ptrs();
     BoundingBox bedbb = get_extents(bedpts);
 
     for (size_t idx = 0; idx < objects.size(); ++idx)
@@ -64,7 +66,7 @@ void FillBedJob::prepare()
     if (auto wt = get_wipe_tower_arrangepoly(*m_plater))
         m_unselected.emplace_back(std::move(*wt));
 
-    double sc = scaled<double>(1.) * scaled(1.);
+    double sc = scale_d(1.) * scale_d(1.);
 
     ExPolygon poly = m_selected.front().poly;
     double poly_area = poly.area() / sc;
@@ -91,7 +93,7 @@ void FillBedJob::prepare()
         ap.bed_idx = arrangement::UNARRANGED;
         auto m = mi->get_transformation();
         ap.setter = [this, m](const ArrangePolygon &p) {
-            ModelObject *mo = m_plater->model().objects[m_object_idx];
+            ModelObject *mo = &m_plater->model().objects()[m_object_idx];
             ModelInstance *inst = mo->add_instance(m);
             inst->apply_arrange_result(p.translation.cast<double>(), p.rotation);
         };
@@ -174,7 +176,7 @@ void FillBedJob::finalize(bool canceled, std::exception_ptr &eptr)
     if (m_object_idx == -1)
         return;
 
-    ModelObject *model_object = m_plater->model().objects[m_object_idx];
+    ModelObject *model_object = &m_plater->model().objects()[m_object_idx];
     if (model_object->instances.empty())
         return;
 

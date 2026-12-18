@@ -1,22 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Pavel Mikuš @Godrak, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, David Kocík @kocikdav, Roman Beránek @zavorka, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2021 Justin Schuh @jschuh
 ///|/ Copyright (c) Slic3r 2013 - 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Utils.hpp"
-#include "I18N.hpp"
 
 #include <atomic>
-#include <locale>
-#include <ctime>
-#include <cstdarg>
 #include <cstdio>
+#include <ctime>
+#include <locale>
+#include <mutex>
 
+#include <cstdarg>
+
+#include "format.hpp"
+#include "I18N.hpp"
+#include "libslic3r.h"
 #include "Platform.hpp"
 #include "Time.hpp"
-#include "format.hpp"
-#include "libslic3r.h"
 
 #ifdef WIN32
 	#include <windows.h>
@@ -177,6 +181,31 @@ std::string var(const std::string &file_name)
     return file.string();
 }
 
+static boost::filesystem::path g_binary_file;
+
+void set_binary_file(const boost::filesystem::path &file)
+{
+    g_binary_file = file;
+}
+
+const boost::filesystem::path& binary_file()
+{
+    return g_binary_file;
+}
+
+
+static boost::filesystem::path g_install_path;
+
+void set_install_path(const boost::filesystem::path &file)
+{
+    g_install_path = file;
+}
+
+const boost::filesystem::path& install_path()
+{
+    return g_install_path;
+}
+
 static std::string g_resources_dir;
 
 void set_resources_dir(const std::string &dir)
@@ -239,54 +268,63 @@ void set_data_dir(const std::string &dir)
 
 const std::string& data_dir()
 {
+    assert(!g_data_dir.empty());
     return g_data_dir;
 }
+
+bool has_data_dir() { return !g_data_dir.empty(); }
 
 std::string custom_shapes_dir()
 {
     return (boost::filesystem::path(g_data_dir) / "shapes").string();
 }
 
-static std::atomic<bool> debug_out_path_called(false);
+namespace {
+// Create the shared trace directory before any caller receives a path into it.
+constexpr const char *debug_out_prefix = "out/";
+const char *prepare_debug_out_directory()
+{
+    static std::once_flag ready;
+    std::call_once(ready, [] {
+        const std::string path = boost::filesystem::system_complete(debug_out_prefix).string();
+        boost::filesystem::create_directories(path);
+        printf("Debugging output files will be written to %s\n", path.c_str());
+    });
+    return debug_out_prefix;
+}
+}
 
 std::string debug_out_path(const char *name, ...)
 {
-    static constexpr const char *SLIC3R_DEBUG_OUT_PATH_PREFIX = "out/";
-    if (!debug_out_path_called.exchange(true)) {
-        std::string path = boost::filesystem::system_complete(SLIC3R_DEBUG_OUT_PATH_PREFIX).string();
-        printf("Debugging output files will be written to %s\n", path.c_str());
-    }
+    const char *prefix = prepare_debug_out_directory();
     char buffer[2048];
     va_list args;
     va_start(args, name);
-    std::vsprintf(buffer, name, args);
+    std::vsnprintf(buffer, 2048, name, args);
     va_end(args);
-    return std::string(SLIC3R_DEBUG_OUT_PATH_PREFIX) + std::string(buffer);
+    return std::string(prefix) + std::string(buffer);
 }
 std::string debug_out_path_uniqueid(std::string name, ...) {
-    static int uniqueid = 0;
+    static std::atomic<unsigned> next_id{0};
+    const unsigned uniqueid = next_id.fetch_add(1, std::memory_order_relaxed);
     //search for .svg
     size_t dot_pos = name.find_last_of('.');
     if (dot_pos == std::string::npos) {
         name += std::string("_");
-        name += std::to_string(uniqueid++);
+        name += std::to_string(uniqueid);
         name += std::string(".svg");
     } else {
-        name = name.substr(0, dot_pos) + std::string("_") + std::to_string(uniqueid++) + name.substr(dot_pos);
+        name = name.substr(0, dot_pos) + std::string("_") + std::to_string(uniqueid) + name.substr(dot_pos);
     }
     
-    static constexpr const char *SLIC3R_DEBUG_OUT_PATH_PREFIX = "out/";
-    if (!debug_out_path_called.exchange(true)) {
-        std::string path = boost::filesystem::system_complete(SLIC3R_DEBUG_OUT_PATH_PREFIX).string();
-        printf("Debugging output files will be written to %s\n", path.c_str());
-    }
+    const char *prefix = prepare_debug_out_directory();
     char buffer[2048];
     va_list args;
     va_start(args, name);
     //name = debug_out_path(name.c_str(), args);
-    std::vsprintf(buffer, name.c_str(), args);
+    std::vsnprintf(buffer, 2048, name.c_str(), args);
     va_end(args);
-    return std::string(SLIC3R_DEBUG_OUT_PATH_PREFIX) + std::string(buffer);
+    return std::string(prefix) + std::string(buffer);
 }
 
 #ifdef _WIN32

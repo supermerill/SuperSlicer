@@ -1,40 +1,38 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "SL1.hpp"
 
-#include <boost/log/trivial.hpp>
-#include <boost/filesystem.hpp>
+#include "SL1.hpp"
 
 #include <sstream>
 
+#include <boost/algorithm/string.hpp>
+#include <boost/filesystem.hpp>
+#include <boost/filesystem/path.hpp>
+#include <boost/log/trivial.hpp>
+#include <boost/property_tree/ini_parser.hpp>
+
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/Execution/ExecutionTBB.hpp"
+#include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/MarchingSquares.hpp"
+#include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/MTUtils.hpp"
+#include "libslic3r/PNGReadWrite.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/SLA/RasterBase.hpp"
+#include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Time.hpp"
 #include "libslic3r/Zipper.hpp"
-#include "libslic3r/SLAPrint.hpp"
-#include "libslic3r/Exception.hpp"
-#include "libslic3r/MTUtils.hpp"
-#include "libslic3r/PrintConfig.hpp"
 
-#include "libslic3r/miniz_extension.hpp"
-#include "libslic3r/LocalesUtils.hpp"
-#include "libslic3r/GCode/ThumbnailData.hpp"
-
-#include "SLAArchiveReader.hpp"
 #include "SLAArchiveFormatRegistry.hpp"
+#include "SLAArchiveReader.hpp"
 #include "ZipperArchiveImport.hpp"
-
-#include "libslic3r/MarchingSquares.hpp"
-#include "libslic3r/PNGReadWrite.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/Execution/ExecutionTBB.hpp"
-
-#include "libslic3r/SLA/RasterBase.hpp"
-
-
-#include <boost/property_tree/ini_parser.hpp>
-#include <boost/filesystem/path.hpp>
-#include <boost/algorithm/string.hpp>
 
 namespace Slic3r {
 
@@ -107,26 +105,10 @@ void fill_iniconf(ConfMap &m, const SLAPrint &print)
 
 void fill_slicerconf(ConfMap &m, const SLAPrint &print)
 {
-    using namespace std::literals::string_view_literals;
-    
-    // Sorted list of config keys, which shall not be stored into the ini.
-    static constexpr auto banned_keys = { 
-		"compatible_printers"sv,
-        "compatible_prints"sv,
-        //FIXME The print host keys should not be exported to full_print_config anymore. The following keys may likely be removed.
-        "print_host"sv,
-        "printhost_apikey"sv,
-        "printhost_cafile"sv
-    };
-    
-    assert(std::is_sorted(banned_keys.begin(), banned_keys.end()));
-    auto is_banned = [](const std::string &key) {
-        return std::binary_search(banned_keys.begin(), banned_keys.end(), key);
-    };
-    
+    // The ini receives the keys allowed in G-code, except the disabled optional settings.
     auto &cfg = print.full_print_config();
     for (const std::string &key : cfg.keys())
-        if (!is_banned(key) && (cfg.option(key)->is_enabled() || !cfg.get_option_def(key)->is_optional))
+        if (cfg.writes_key(key, ConfigWriteTarget::GCode) && (cfg.option(key)->is_enabled() || !cfg.get_option_def(key)->is_optional))
             m[key] = cfg.opt_serialize(key);
     
 }
@@ -329,8 +311,8 @@ RasterParams get_raster_params(const DynamicPrintConfig &cfg)
                                             sla::RasterBase::roPortrait,
                                         {opt_mirror_x->value, opt_mirror_y->value}};
 
-    rstp.height = scaled(opt_disp_h->value);
-    rstp.width  = scaled(opt_disp_w->value);
+    rstp.height = scale_i(opt_disp_h->value);
+    rstp.width  = scale_i(opt_disp_w->value);
 
     return rstp;
 }
@@ -347,7 +329,7 @@ ExPolygons rings_to_expolygons(const std::vector<marchsq::Ring> &rings,
         pts.reserve(ring.size());
 
         for (const marchsq::Coord &crd : ring)
-            pts.emplace_back(scaled(crd.c * px_w), scaled(crd.r * px_h));
+            pts.emplace_back(scale_i(crd.c * px_w), scale_i(crd.r * px_h));
 
         polys.emplace_back(poly);
     }

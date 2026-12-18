@@ -1,12 +1,16 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2021 Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "Tesselate.hpp"
 
-#include "ExPolygon.hpp"
-
 #include <glu-libtess.h>
+
+#include "ExPolygon.hpp"
+#include "PointUtils.hpp"
 
 namespace Slic3r {
 
@@ -39,8 +43,8 @@ public:
         gluTessBeginPolygon(m_tesselator, (void*)this);
         gluTessBeginContour(m_tesselator);
         for (const Point &pt : expoly.contour.points) {
-            coords.emplace_back(unscale<double>(pt[0]));
-            coords.emplace_back(unscale<double>(pt[1]));
+            coords.emplace_back(unscaled(pt[0]));
+            coords.emplace_back(unscaled(pt[1]));
             coords.emplace_back(0.);
             gluTessVertex(m_tesselator, &coords[coords.size() - 3], &coords[coords.size() - 3]);
         }
@@ -48,8 +52,8 @@ public:
         for (const Polygon &poly : expoly.holes) {
             gluTessBeginContour(m_tesselator);
             for (const Point &pt : poly.points) {
-                coords.emplace_back(unscale<double>(pt[0]));
-                coords.emplace_back(unscale<double>(pt[1]));
+                coords.emplace_back(unscaled(pt[0]));
+                coords.emplace_back(unscaled(pt[1]));
                 coords.emplace_back(0.);
                 gluTessVertex(m_tesselator, &coords[coords.size() - 3], &coords[coords.size() - 3]);
             }
@@ -81,8 +85,8 @@ public:
             gluTessBeginContour(m_tesselator);
             size_t idx = 0;
             for (const Point &pt : expoly.contour.points) {
-                coords[idx ++] = unscale<double>(pt[0]);
-                coords[idx ++] = unscale<double>(pt[1]);
+                coords[idx ++] = unscaled(pt[0]);
+                coords[idx ++] = unscaled(pt[1]);
                 coords[idx ++] = 0.;
                 gluTessVertex(m_tesselator, &coords[idx - 3], &coords[idx - 3]);
             }
@@ -90,8 +94,8 @@ public:
             for (const Polygon &poly : expoly.holes) {
                 gluTessBeginContour(m_tesselator);
                 for (const Point &pt : poly.points) {
-                    coords[idx ++] = unscale<double>(pt[0]);
-                    coords[idx ++] = unscale<double>(pt[1]);
+                    coords[idx ++] = unscaled(pt[0]);
+                    coords[idx ++] = unscaled(pt[1]);
                     coords[idx ++] = 0.;
                     gluTessVertex(m_tesselator, &coords[idx - 3], &coords[idx - 3]);
                 }
@@ -193,13 +197,13 @@ private:
     bool            m_flipped;
 };
 
-std::vector<Vec3d> triangulate_expolygon_3d(const ExPolygon &poly, coordf_t z, bool flip)
+std::vector<Vec3d> triangulate_expolygon_3d(const ExPolygon &poly, double z, bool flip)
 {
     GluTessWrapper tess;
     return tess.tesselate3d(poly, z, flip);
 }
 
-std::vector<Vec3d> triangulate_expolygons_3d(const ExPolygons &polys, coordf_t z, bool flip)
+std::vector<Vec3d> triangulate_expolygons_3d(const ExPolygons &polys, double z, bool flip)
 {
 	GluTessWrapper tess;
     return tess.tesselate3d(polys, z, flip);
@@ -258,16 +262,16 @@ indexed_triangle_set wall_strip(const Polygon &poly, double lower_z_mm, double u
 
     ret.vertices.reserve(ret.vertices.size() + 2 *offs);
 
-       // The expression unscaled(p).cast<float>().eval() is important here
+       // The expression unscale_p(p).cast<float>().eval() is important here
        // as it ensures identical conversion of 2D scaled coordinates to float 3D
        // to that used by the tesselation. This way, the duplicated vertices in the
        // output mesh can be found with the == operator of the points.
        // its_merge_vertices will then reliably remove the duplicates.
     for (const Point &p : poly.points)
-        ret.vertices.emplace_back(to_3d(unscaled(p).cast<float>().eval(), float(lower_z_mm)));
+        ret.vertices.emplace_back(to_3d(unscale_p(p).cast<float>().eval(), float(lower_z_mm)));
 
     for (const Point &p : poly.points)
-        ret.vertices.emplace_back(to_3d(unscaled(p).cast<float>().eval(), float(upper_z_mm)));
+        ret.vertices.emplace_back(to_3d(unscale_p(p).cast<float>().eval(), float(upper_z_mm)));
 
     for (size_t i = startidx + 1; i < startidx + offs; ++i) {
         ret.indices.emplace_back(i - 1, i, i + offs - 1);

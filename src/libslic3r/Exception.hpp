@@ -1,6 +1,8 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2021 Vojtěch Bubník @bubnikv, David Kocík @kocikdav
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef _libslic3r_Exception_h_
 #define _libslic3r_Exception_h_
@@ -29,6 +31,8 @@ SLIC3R_DERIVE_EXCEPTION(ExportError,        CriticalException);
 SLIC3R_DERIVE_EXCEPTION(PlaceholderParserError, RuntimeError);
 // Runtime exception produced by Slicer. Such exception cancels the slicing process and it shall be shown in notifications.
 SLIC3R_DERIVE_EXCEPTION(SlicingError,       Exception);
+// A plugin failed to release per-Print state before its owners could be reused.
+// The failed cleanup entry stays registered so a later retry can succeed.
 #undef SLIC3R_DERIVE_EXCEPTION
 
 } // namespace Slic3r

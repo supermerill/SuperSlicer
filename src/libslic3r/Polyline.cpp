@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) Slic3r 2013 - 2016 Alessandro Ranellucci @alranel
 ///|/ Copyright (c) 2015 Maksim Derbasov @ntfshard
@@ -9,18 +10,149 @@
 ///|/ Copyright (c) 2012 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "BoundingBox.hpp"
+
 #include "Polyline.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <utility>
+
+#include "Api/internal/ArcPolylineAccess.hpp"
+#include "BoundingBox.hpp"
 #include "Exception.hpp"
 #include "ExPolygon.hpp"
 #include "Line.hpp"
 #include "Polygon.hpp"
-#include <iostream>
-#include <utility>
-#include <algorithm>
 
+/*
+Polyline operations act on scaled point sequences. ArcPolyline operations keep
+arc metadata aligned with endpoints, including diagnostic centers in Debug;
+translation preserves lengths and accepts a one-point position with no segments.
+Distance splitting walks the original segments to find the cut. Point splitting
+uses a matching vertex or projects the query onto the path. Cutting at a vertex
+copies whole segments; cutting within a segment interpolates Z. A cut inside a
+straight segment that rounds onto a vertex XY with a different interpolated Z
+keeps its own point next to that vertex.
+
+    ArcPolyline::split_at(distance)
+    |-- split_at_index(): copy whole segments if the cut rounds onto a vertex
+    `-- otherwise interpolate the cut; if p1 has over three points and its last segment is
+        shorter than SCALED_EPSILON with equal Z, replace the previous point with the last
+    ArcPolyline::split_at(point)
+    |-- split_at_index(): split directly when a vertex equals point
+    |-- point_to_path_projection(): locate the closest XY when no vertex matches
+    |-- split_at_index(): copy whole segments if the projection lands on an interior vertex
+    `-- otherwise copy segments into p1 up to the projection and interpolate the cut
+*/
 namespace Slic3r {
+
+double total_length(const Polylines &polylines)
+{
+    double total = 0;
+    for (const Polyline &pl : polylines)
+        total += pl.length();
+    return total;
+}
+
+Lines to_lines(const Polyline &poly) 
+{
+    Lines lines;
+    if (poly.points.size() >= 2) {
+        lines.reserve(poly.points.size() - 1);
+        for (Points::const_iterator it = poly.points.begin(); it != poly.points.end()-1; ++it)
+            lines.push_back(Line(*it, *(it + 1)));
+    }
+    return lines;
+}
+
+Lines to_lines(const Polylines &polys) 
+{
+    size_t n_lines = 0;
+    for (size_t i = 0; i < polys.size(); ++ i)
+        if (polys[i].points.size() > 1)
+            n_lines += polys[i].points.size() - 1;
+    Lines lines;
+    lines.reserve(n_lines);
+    for (size_t i = 0; i < polys.size(); ++ i) {
+        const Polyline &poly = polys[i];
+        for (Points::const_iterator it = poly.points.begin(); it != poly.points.end()-1; ++it)
+            lines.push_back(Line(*it, *(it + 1)));
+    }
+    return lines;
+}
+
+Polylines to_polylines(const std::vector<Points> &paths)
+{
+    Polylines out;
+    out.reserve(paths.size());
+    for (const Points &path : paths)
+        out.emplace_back(path);
+    return out;
+}
+
+Polylines to_polylines(std::vector<Points> &&paths)
+{
+    Polylines out;
+    out.reserve(paths.size());
+    for (Points &path : paths)
+        out.emplace_back(std::move(path));
+    return out;
+}
+
+void polylines_append(Polylines &dst, const Polylines &src) 
+{ 
+    dst.insert(dst.end(), src.begin(), src.end());
+}
+
+void polylines_append(Polylines &dst, Polylines &&src) 
+{
+    if (dst.empty()) {
+        dst = std::move(src);
+    } else {
+        std::move(std::begin(src), std::end(src), std::back_inserter(dst));
+        src.clear();
+    }
+}
+
+ThickPolylines to_thick_polylines(Polylines &&polylines, const coordf_t width)
+{
+    ThickPolylines out;
+    out.reserve(polylines.size());
+    for (Polyline& polyline : polylines) {
+        out.emplace_back();
+        out.back().points_width.assign(polyline.points.size(), width);
+        out.back().points = std::move(polyline.points);
+    }
+    return out;
+}
+
+bool ThickPolyline::is_valid() const
+{
+    assert(points.size() == points_width.size());
+    return this->points.size() >= 2;
+}
+
+distf_t ThickPolyline::length() const
+{
+    assert(points.size() == points_width.size());
+    return Slic3r::length(this->points);
+}
+
+void ThickPolyline::reverse()
+{
+    assert(points.size() == points_width.size());
+    std::reverse(this->points.begin(), this->points.end());
+    std::reverse(this->points_width.begin(), this->points_width.end());
+    std::swap(this->endpoints.first, this->endpoints.second);
+    start_at = StartPos(-start_at);
+}
+
+distf_t ArcPolyline::length() const
+{
+    return Geometry::ArcWelder::path_length<distf_t>(m_path);
+}
 
 const Point& Polyline::leftmost_point() const
 {
@@ -53,7 +185,7 @@ Lines Polyline::lines() const
 }
 
 // removes the given distance from the end of the polyline
-void Polyline::clip_end(coordf_t distance)
+void Polyline::clip_end(distf_t distance)
 {
     while (distance > 0) {
         Vec2d  last_point = this->last_point().cast<coordf_t>();
@@ -61,7 +193,7 @@ void Polyline::clip_end(coordf_t distance)
         if (this->points.empty())
             break;
         Vec2d  v    = this->last_point().cast<coordf_t>() - last_point;
-        coordf_t lsqr = v.squaredNorm();
+        distsqrf_t lsqr = v.squaredNorm();
         if (lsqr > distance * distance) {
             this->points.push_back(Point::round(last_point + v * (distance / sqrt(lsqr))));
             return;
@@ -71,7 +203,7 @@ void Polyline::clip_end(coordf_t distance)
 }
 
 // removes the given distance from the start of the polyline
-void Polyline::clip_start(coordf_t distance)
+void Polyline::clip_start(distf_t distance)
 {
     this->reverse();
     this->clip_end(distance);
@@ -79,14 +211,14 @@ void Polyline::clip_start(coordf_t distance)
         this->reverse();
 }
 
-void Polyline::extend_end(coordf_t distance)
+void Polyline::extend_end(distf_t distance)
 {
     // relocate last point by extending the last segment by the specified length
     Vec2d v = (this->points.back() - *(this->points.end() - 2)).cast<coordf_t>().normalized();
     this->points.back() += Point::round(v * distance);
 }
 
-void Polyline::extend_start(coordf_t distance)
+void Polyline::extend_start(distf_t distance)
 {
     // relocate first point by extending the first segment by the specified length
     Vec2d v = (this->points.front() - this->points[1]).cast<coordf_t>().normalized();
@@ -95,7 +227,7 @@ void Polyline::extend_start(coordf_t distance)
 
 /* this method returns a collection of points picked on the polygon contour
    so that they are evenly spaced according to the input distance */
-Points Polyline::equally_spaced_points(coordf_t distance) const
+Points Polyline::equally_spaced_points(distf_t distance) const
 {
     Points points;
     points.emplace_back(this->first_point());
@@ -172,7 +304,7 @@ void Polyline::split_at(const Point &point, Polyline* p1, Polyline* p2) const
     Point  prev = this->points.front();
     for (auto it = this->points.cbegin() + 1; it != this->points.cend(); ++it) {
         Point proj;
-        if (double d2 = line_alg::distance_to_squared(Line(prev, *it), point, &proj); d2 < min_dist2) {
+        if (double d2 = Line::distance_to_squared_abp(prev, *it, point, &proj); d2 < min_dist2) {
             min_dist2 = d2;
             min_point_it = it;
         }
@@ -187,6 +319,49 @@ void Polyline::split_at(const Point &point, Polyline* p1, Polyline* p2) const
     if (*min_point_it == point)
         ++ min_point_it;
     p2->points.insert(p2->points.end(), min_point_it, this->points.cend());
+}
+
+Polyline Polyline::split_at(distf_t dist) {
+    if (dist <= SCALED_EPSILON) {
+        Polyline me = *this;
+        clear();
+        return me;
+    }
+
+    Point pt_split = points.front();
+    size_t next_point_idx = 1;
+    while (dist > SCALED_EPSILON && next_point_idx < size()) {
+        distsqrf_t dist_sqr = points[next_point_idx - 1].distance_to_square(points[next_point_idx]);
+        if (dist_sqr < Slic3r::sqr(SCALED_EPSILON + dist)) {
+            dist -= std::sqrt(dist_sqr);
+            ++next_point_idx;
+        } else {
+            pt_split = Line(points[next_point_idx - 1], points[next_point_idx]).point_at(dist);;
+            dist = 0;
+            break;
+        }
+    }
+
+    if (pt_split == points.front()) {
+        if (next_point_idx < size()) {
+            // just over an existing point
+            Polyline second_part;
+            second_part.points.insert(second_part.points.end(), points.begin() + next_point_idx, points.end());
+            points.resize(next_point_idx + 1);
+            return second_part;
+        } else {
+            // too long
+            return Polyline();
+        }
+    } else {
+        // mid point
+        Polyline second_part;
+        second_part.points.push_back(pt_split);
+        second_part.points.insert(second_part.points.end(), points.begin() + next_point_idx, points.end());
+        points.resize(next_point_idx + 1);
+        points.back() = pt_split;
+        return second_part;
+    }
 }
 
 bool Polyline::is_straight() const
@@ -216,6 +391,12 @@ BoundingBox get_extents(const Polylines &polylines)
     }
     return bb;
 }
+
+Polyline reverse_polyline(const Polyline &polyline) {
+    Polyline p2 = polyline;
+    p2.reverse();
+    return p2;
+};
 
 // Return True when erase some otherwise False.
 bool remove_same_neighbor(Polyline &polyline) {
@@ -328,7 +509,7 @@ std::pair<int, Point> foot_pt(const Points &polyline, const Point &pt)
     auto  it_proj = polyline.begin();
     for (++ it; it != polyline.end(); ++ it) {
         Point foot_pt;
-        if (double d2 = line_alg::distance_to_squared(Line(prev, *it), pt, &foot_pt); d2 < d2_min) {
+        if (double d2 = Line::distance_to_squared_abp(prev, *it, pt, &foot_pt); d2 < d2_min) {
             d2_min      = d2;
             foot_pt_min = foot_pt;
             it_proj     = it;
@@ -350,7 +531,7 @@ ThickLines ThickPolyline::thicklines() const
 }
 
 // Removes the given distance from the end of the ThickPolyline
-void ThickPolyline::clip_end(coordf_t distance)
+void ThickPolyline::clip_end(distf_t distance)
 {
     assert(this->points_width.size() == this->points.size());
     if (! this->empty()) {
@@ -380,14 +561,14 @@ void ThickPolyline::clip_end(coordf_t distance)
     assert(this->points_width.size() == this->points.size());
     }
 }
-void ThickPolyline::extend_end(coordf_t distance)
+void ThickPolyline::extend_end(distf_t distance)
 {
     // relocate last point by extending the last segment by the specified length
     Vec2d v = (this->points.back() - *(this->points.end() - 2)).cast<coordf_t>().normalized();
     this->points.back() += Point::round(v * distance);
 }
 
-void ThickPolyline::extend_start(coordf_t distance)
+void ThickPolyline::extend_start(distf_t distance)
 {
     // relocate first point by extending the first segment by the specified length
     Vec2d v = (this->points.front() - this->points[1]).cast<coordf_t>().normalized();
@@ -621,6 +802,44 @@ ArcPolyline::ArcPolyline(const Geometry::ArcWelder::Path &other) : m_path(other)
     m_only_strait = not_arc(*this);
 }
 
+ArcPolyline::ArcPolyline(const ArcPolyline &other)
+    : m_path(other.m_path)
+    , m_z_offset(other.m_z_offset ? std::make_unique<std::vector<coord_t>>(*other.m_z_offset) : nullptr)
+    , m_only_strait(other.m_only_strait)
+{
+#ifdef _DEBUG
+    is_3D = other.is_3D;
+#endif
+}
+
+ArcPolyline &ArcPolyline::operator=(const ArcPolyline &other)
+{
+    if (this != &other) {
+        m_path = other.m_path;
+        m_z_offset = other.m_z_offset ? std::make_unique<std::vector<coord_t>>(*other.m_z_offset) : nullptr;
+        m_only_strait = other.m_only_strait;
+#ifdef _DEBUG
+        is_3D = other.is_3D;
+#endif
+    }
+    return *this;
+}
+
+std::vector<coord_t>& ArcPolyline::z_offsets_raw_mutable()
+{
+    if (!m_z_offset)
+        m_z_offset = std::make_unique<std::vector<coord_t>>();
+    return *m_z_offset;
+}
+
+std::vector<coord_t>& ArcPolyline::z_offsets_mutable()
+{
+    std::vector<coord_t> &z_offsets = this->z_offsets_raw_mutable();
+    if (z_offsets.empty())
+        z_offsets.resize(m_path.size(), coord_t(0));
+    return z_offsets;
+}
+
 bool ArcPolyline::has_arc() const {
     assert(not_arc(*this) == m_only_strait);
     return !m_only_strait;
@@ -628,7 +847,33 @@ bool ArcPolyline::has_arc() const {
 
 void ArcPolyline::clear() {
     m_path.clear();
+    m_z_offset.reset();
     m_only_strait = true;
+}
+
+void ArcPolyline::swap(ArcPolyline &other) {
+    m_path.swap(other.m_path);
+    m_z_offset.swap(other.m_z_offset);
+    std::swap(this->m_only_strait, other.m_only_strait);
+    assert(is_valid());
+}
+
+void ArcPolyline::reverse() {
+    Geometry::ArcWelder::reverse(m_path);
+    if (m_z_offset)
+        std::reverse(m_z_offset->begin(), m_z_offset->end());
+}
+
+void ArcPolyline::append(const Point &point) {
+    m_path.emplace_back(/*Geometry::ArcWelder::Segment{*/ point, 0.f, Geometry::ArcWelder::Orientation::Unknown /*}*/);
+    if (m_z_offset)
+        m_z_offset->push_back(0);
+}
+
+void ArcPolyline::append_before(const Point &point) {
+    m_path.insert(m_path.begin(), Geometry::ArcWelder::Segment{point, 0.f, Geometry::ArcWelder::Orientation::Unknown});
+    if (m_z_offset)
+        m_z_offset->insert(m_z_offset->begin(), 0);
 }
 
 void ArcPolyline::append(const Points &src)
@@ -637,6 +882,8 @@ void ArcPolyline::append(const Points &src)
     if (!m_path.empty() && !src.empty() && m_path.back().point.coincides_with_epsilon(src.front())) {
         i++;
     }
+    if (m_z_offset)
+        m_z_offset->insert(m_z_offset->end(), src.size() - i, 0);
     for (; i < src.size(); ++i) {
         const Point &point = src[i];
         m_path.emplace_back(point, 0.f, Geometry::ArcWelder::Orientation::Unknown);
@@ -650,6 +897,8 @@ void ArcPolyline::append(Points &&src)
     if (!m_path.empty() && !src.empty() && m_path.back().point.coincides_with_epsilon(src.front())) {
         i++;
     }
+    if (m_z_offset)
+        m_z_offset->insert(m_z_offset->end(), src.size() - i, 0);
     for (; i < src.size(); ++i) {
         const Point &point = src[i];
         m_path.emplace_back(std::move(point), 0, Geometry::ArcWelder::Orientation::Unknown);
@@ -660,6 +909,11 @@ void ArcPolyline::append(Points &&src)
 void ArcPolyline::append(const Points::const_iterator &begin, const Points::const_iterator &end)
 {
     Points::const_iterator it = begin;
+    if (!m_path.empty() && begin != end && m_path.back().point.coincides_with_epsilon(*begin)) {
+        ++it;
+    }
+    if (m_z_offset)
+        m_z_offset->insert(m_z_offset->end(), end - it, 0);
     while (it != end) {
         m_path.emplace_back(*it, 0, Geometry::ArcWelder::Orientation::Unknown);
         ++it;
@@ -672,7 +926,7 @@ void ArcPolyline::append(const ArcPolyline &src)
     assert(this->empty() || this->is_valid());
     this->m_only_strait &= src.m_only_strait;
     if (m_path.empty()) {
-        m_path = std::move(src.m_path);
+        *this = src;
     } else if (src.m_path.front().point == this->m_path.back().point) {
         if (src.size() > 1) {
             bool epsilon_merge = false;
@@ -687,6 +941,17 @@ void ArcPolyline::append(const ArcPolyline &src)
                 m_path.back().point = src.get_point(1);
                 if (src.size() > 2) {
                     const size_t next_size = this->size() + src.size() - 2;
+                    if (this->m_z_offset || src.m_z_offset) {
+                        coord_t joint_z = this->m_z_offset ? this->m_z_offset->back() : src.m_z_offset->front();
+                        assert(!this->m_z_offset || !src.m_z_offset || this->m_z_offset->back() == src.m_z_offset->front());
+                        std::vector<coord_t> &z_offsets = this->z_offsets_mutable();
+                        z_offsets.resize(next_size, coord_t(0));
+                        if (src.m_z_offset && src.m_z_offset->size() > 2) {
+                            std::copy(src.m_z_offset->begin() + 2, src.m_z_offset->end(),
+                                      z_offsets.begin() + m_path.size());
+                        }
+                        z_offsets[m_path.size() - 1] = joint_z;
+                    }
                     m_path.reserve(next_size);
                     this->m_path.insert(this->m_path.end(), src.m_path.begin() + 2, src.m_path.end());
                     assert(next_size == m_path.size());
@@ -694,6 +959,15 @@ void ArcPolyline::append(const ArcPolyline &src)
             } else {
                 assert(src.is_valid());
                 const size_t next_size = m_path.size() + src.m_path.size() - 1;
+                if (this->m_z_offset || src.m_z_offset) {
+                    assert(!this->m_z_offset || !src.m_z_offset || this->m_z_offset->back() == src.m_z_offset->front());
+                    std::vector<coord_t> &z_offsets = this->z_offsets_mutable();
+                    z_offsets.resize(next_size, coord_t(0));
+                    if (src.m_z_offset && src.m_z_offset->size() > 1) {
+                        std::copy(src.m_z_offset->begin(), src.m_z_offset->end(),
+                                  z_offsets.begin() + m_path.size() - 1);
+                    }
+                }
                 m_path.reserve(next_size);
                 // std::move(src.m_path.begin() + 1, src.m_path.end(), std::back_inserter(m_path));
                 this->m_path.insert(this->m_path.end(), src.m_path.begin() + 1, src.m_path.end());
@@ -704,6 +978,14 @@ void ArcPolyline::append(const ArcPolyline &src)
         // weird, are you sure you want to append it?
         assert(false);
         const size_t next_size = m_path.size() + src.m_path.size();
+        if (this->m_z_offset || src.m_z_offset) {
+            std::vector<coord_t> &z_offsets = this->z_offsets_mutable();
+            z_offsets.resize(next_size, coord_t(0));
+            if (src.m_z_offset) {
+                std::copy(src.m_z_offset->begin(), src.m_z_offset->end(),
+                          z_offsets.begin() + m_path.size());
+            }
+        }
         m_path.reserve(next_size);
         //std::move(src.m_path.begin(), src.m_path.end(), std::back_inserter(m_path));
         this->m_path.insert(this->m_path.end(), src.m_path.begin(), src.m_path.end());
@@ -721,10 +1003,19 @@ void ArcPolyline::append(ArcPolyline &&src) {
     assert(empty() || is_valid());
     this->m_only_strait &= src.m_only_strait;
     if (m_path.empty()) {
-        m_path = std::move(src.m_path);
+        *this = std::move(src);
     } else if (src.m_path.front().point == this->m_path.back().point) {
         if (src.size() > 1) {
             const size_t next_size = m_path.size() + src.m_path.size() - 1;
+            if (this->m_z_offset || src.m_z_offset) {
+                assert(!this->m_z_offset || !src.m_z_offset || this->m_z_offset->back() == src.m_z_offset->front());
+                std::vector<coord_t> &z_offsets = this->z_offsets_mutable();
+                z_offsets.resize(next_size, coord_t(0));
+                if (src.m_z_offset && src.m_z_offset->size() > 1) {
+                    std::copy(src.m_z_offset->begin(), src.m_z_offset->end(),
+                              z_offsets.begin() + m_path.size() - 1);
+                }
+            }
             m_path.reserve(next_size);
             m_path.insert(m_path.end(), std::make_move_iterator(src.m_path.begin() + 1), std::make_move_iterator(src.m_path.end()));
             assert(is_valid());
@@ -734,6 +1025,14 @@ void ArcPolyline::append(ArcPolyline &&src) {
         // weird, are you sure you want to append it?
         assert(false);
         const size_t next_size = m_path.size() + src.m_path.size();
+        if (this->m_z_offset || src.m_z_offset) {
+            std::vector<coord_t> &z_offsets = this->z_offsets_mutable();
+            z_offsets.resize(next_size, coord_t(0));
+            if (src.m_z_offset) {
+                std::copy(src.m_z_offset->begin(), src.m_z_offset->end(),
+                          z_offsets.begin() + m_path.size());
+            }
+        }
         m_path.reserve(next_size);
         m_path.insert(m_path.end(), std::make_move_iterator(src.m_path.begin()), std::make_move_iterator(src.m_path.end()));
         assert(next_size == m_path.size());
@@ -744,25 +1043,41 @@ void ArcPolyline::append(ArcPolyline &&src) {
 
 void ArcPolyline::append(const Geometry::ArcWelder::Segment &arc)
 {
-    assert(arc.radius == 0 || !this->empty());
-    assert(arc.radius != 0 || arc.orientation == Geometry::ArcWelder::Orientation::Unknown);
+    assert(arc.linear() || !this->empty());
+    assert(!arc.linear() || arc.orientation == Geometry::ArcWelder::Orientation::Unknown);
     this->m_path.push_back(arc);
-    if (arc.radius != 0) {
+    if (!arc.linear()) {
         this->m_only_strait = false;
     }
+    if (m_z_offset)
+        m_z_offset->push_back(0);
 #ifdef _DEBUG
     if (this->m_path.size() > 1) {
         this->m_path.back().length = Geometry::ArcWelder::segment_length<coordf_t>(this->m_path[this->m_path.size() - 2], this->m_path.back());
+        if (!arc.linear() && arc.center == Point()) {
+            this->m_path.back().center =
+                Geometry::ArcWelder::arc_center_scalar(this->m_path[this->m_path.size() - 2].point,
+                                                       this->m_path.back().point, this->m_path.back().radius,
+                                                       this->m_path.back().ccw());
+        }
     }
 #endif
     assert(is_valid());
 }
 
+// Add the borrowed vector to every owned point and diagnostic arc center;
+// empty and one-point polylines remain legal, while segmented paths are validated.
 void ArcPolyline::translate(const Vector &vector)
 {
-    for (auto &seg : m_path)
+    for (Geometry::ArcWelder::Segment &seg : m_path) {
         seg.point += vector;
-    assert(is_valid());
+#ifdef _DEBUG
+        // Translation preserves radius and length, but the diagnostic center
+        // must follow the endpoints before is_valid() compares both arcs.
+        if (!seg.linear()) seg.center += vector;
+#endif
+    }
+    assert(m_path.size() < 2 || is_valid());
 }
 void ArcPolyline::rotate(double angle)
 {
@@ -819,7 +1134,147 @@ int ArcPolyline::find_point(const Point &point, coordf_t epsilon) const
     }
 }
 
-bool ArcPolyline::at_least_length(coordf_t length) const
+coord_t ArcPolyline::z_offset(size_t idx) const {
+    if (m_z_offset && idx < m_z_offset->size())
+        return (*m_z_offset)[idx];
+    return INVALID_COORD;
+}
+
+
+void ArcPolyline::set_z_offset(size_t idx, coord_t z_offset) {
+    std::vector<coord_t> &z_offsets = this->z_offsets_mutable();
+    assert(idx < z_offsets.size());
+    z_offsets[idx] = z_offset;
+#ifdef _DEBUG
+    is_3D = true;
+#endif
+}
+
+namespace ApiInternal {
+
+namespace {
+
+void make_linear(Geometry::ArcWelder::Segment &segment)
+{
+    segment.radius = 0.f;
+    segment.orientation = Geometry::ArcWelder::Orientation::Unknown;
+#ifdef _DEBUG
+    segment.length = 0;
+    segment.center = Point(0, 0);
+#endif
+}
+
+void refresh_segment_debug(Geometry::ArcWelder::Path &path, size_t idx)
+{
+#ifdef _DEBUG
+    if (idx > 0 && idx < path.size()) {
+        path[idx].length = Geometry::ArcWelder::segment_length<coordf_t>(path[idx - 1], path[idx]);
+        path[idx].center = path[idx].linear() ?
+            Point(0, 0) :
+            Geometry::ArcWelder::arc_center_scalar(path[idx - 1].point, path[idx].point,
+                                                   path[idx].radius, path[idx].ccw());
+    }
+#else
+    (void) path;
+    (void) idx;
+#endif
+}
+
+} // namespace
+
+void ArcPolylineAccess::refresh_after_edit(ArcPolyline &polyline)
+{
+    polyline.m_only_strait = not_arc(polyline);
+#ifdef _DEBUG
+    for (size_t idx = 1; idx < polyline.m_path.size(); ++idx)
+        refresh_segment_debug(polyline.m_path, idx);
+#endif
+    assert(polyline.m_path.size() < 2 || polyline.is_valid());
+}
+
+/* Publish valid derived arc metadata after one host-side path replacement. */
+void ArcPolylineAccess::refresh_after_bulk_replace(ArcPolyline &polyline)
+{
+    refresh_after_edit(polyline);
+}
+
+bool ArcPolylineAccess::set_point(ArcPolyline &polyline, size_t idx, const Point &point)
+{
+    if (idx >= polyline.m_path.size())
+        return false;
+
+    polyline.m_path[idx].point = point;
+    if (idx > 0)
+        make_linear(polyline.m_path[idx]);
+    if (idx + 1 < polyline.m_path.size())
+        make_linear(polyline.m_path[idx + 1]);
+    ArcPolylineAccess::refresh_after_edit(polyline);
+    return true;
+}
+
+bool ArcPolylineAccess::insert_point(ArcPolyline &polyline, size_t idx, const Point &point)
+{
+    if (idx > polyline.m_path.size())
+        return false;
+
+    polyline.m_path.insert(polyline.m_path.begin() + idx,
+                           Geometry::ArcWelder::Segment{point, 0.f, Geometry::ArcWelder::Orientation::Unknown});
+    if (idx + 1 < polyline.m_path.size())
+        make_linear(polyline.m_path[idx + 1]);
+    if (polyline.m_z_offset)
+        polyline.m_z_offset->insert(polyline.m_z_offset->begin() + idx, coord_t(0));
+    ArcPolylineAccess::refresh_after_edit(polyline);
+    return true;
+}
+
+bool ArcPolylineAccess::remove_point(ArcPolyline &polyline, size_t idx)
+{
+    if (idx >= polyline.m_path.size())
+        return false;
+
+    polyline.m_path.erase(polyline.m_path.begin() + idx);
+    if (idx < polyline.m_path.size())
+        make_linear(polyline.m_path[idx]);
+    if (polyline.m_z_offset)
+        polyline.m_z_offset->erase(polyline.m_z_offset->begin() + idx);
+    ArcPolylineAccess::refresh_after_edit(polyline);
+    return true;
+}
+
+bool ArcPolylineAccess::set_segment(ArcPolyline &polyline,
+                                    size_t segment_idx,
+                                    const Point &point_a,
+                                    const Point &point_b,
+                                    float radius,
+                                    Geometry::ArcWelder::Orientation orientation)
+{
+    if (segment_idx + 1 >= polyline.m_path.size())
+        return false;
+    if ((radius == 0.f && orientation != Geometry::ArcWelder::Orientation::Unknown) ||
+        (radius != 0.f && orientation == Geometry::ArcWelder::Orientation::Unknown))
+        return false;
+
+    polyline.m_path[segment_idx].point = point_a;
+    polyline.m_path[segment_idx + 1].point = point_b;
+    if (segment_idx > 0)
+        make_linear(polyline.m_path[segment_idx]);
+    polyline.m_path[segment_idx + 1].radius = radius;
+    polyline.m_path[segment_idx + 1].orientation = orientation;
+    if (segment_idx + 2 < polyline.m_path.size())
+        make_linear(polyline.m_path[segment_idx + 2]);
+
+    ArcPolylineAccess::refresh_after_edit(polyline);
+    return true;
+}
+
+void ArcPolylineAccess::clear_z_offsets(ArcPolyline &polyline)
+{
+    polyline.m_z_offset.reset();
+}
+
+} // namespace ApiInternal
+
+bool ArcPolyline::at_least_length(distf_t length) const
 {
     for (size_t i = 1; length > 0 && i < m_path.size(); ++ i)
         length -= Geometry::ArcWelder::segment_length<double>(m_path[i - 1], m_path[i]);
@@ -839,7 +1294,7 @@ std::pair<int, Point> ArcPolyline::foot_pt(const Point &pt) const
         Point prev    = m_path.front().point;
         for (size_t idx = 1; idx < m_path.size(); ++idx) {
             Point foot_pt;
-            if (double d2 = line_alg::distance_to_squared(Line(prev, m_path[idx].point), pt, &foot_pt); d2 < d2_min) {
+            if (double d2 = Line::distance_to_squared_abp(prev, m_path[idx].point, pt, &foot_pt); d2 < d2_min) {
                 d2_min      = d2;
                 foot_pt_min = foot_pt;
                 foot_idx_min = idx;
@@ -853,20 +1308,21 @@ std::pair<int, Point> ArcPolyline::foot_pt(const Point &pt) const
         //assert(result.segment_id + 1 < m_path.size() ||
         //       (m_path.back().point.distance_to(pt) - std::sqrt(result.distance2)) < SCALED_EPSILON);
         // else check that if on strait segment, it's proj into it.
-        assert(result.segment_id + 1 == m_path.size() || m_path[result.segment_id + 1].radius != 0 ||
+        assert(result.segment_id + 1 == m_path.size() || !m_path[result.segment_id + 1].linear() ||
                result.point.distance_to(
                    result.point.projection_onto(m_path[result.segment_id].point, m_path[result.segment_id + 1].point)) < SCALED_EPSILON);
         // else check that it's on the arc
-        assert(result.segment_id + 1 == m_path.size() || m_path[result.segment_id + 1].radius == 0
+        assert(result.segment_id + 1 == m_path.size() || m_path[result.segment_id + 1].linear()
             || m_path[result.segment_id + 1].point == result.point || m_path[result.segment_id].point == result.point
             || Geometry::ArcWelder::point_to_path_projection({m_path[result.segment_id], m_path[result.segment_id + 1]},
                                                                       result.point,
                                                                       (result.distance2) + SCALED_EPSILON * 2).point.distance_to(result.point) < SCALED_EPSILON);
-        // if on strait segment, then no center, if on arc, then there is a center. (unless it's the first or last point)
+        // if on strait segment, then no center (unless it's the first or last point). An arc may be
+        // centred on the origin, so a null center does not mean a straight segment.
         if (result.segment_id > 0 && result.segment_id + 1 < m_path.size()) {
             bool has_center = result.center != Point(0, 0);
             bool has_radius = m_path[result.segment_id + 1].radius != 0;
-            assert((has_center && has_radius) || (!has_center && !has_radius)
+            assert(has_radius || !has_center
                 || m_path[result.segment_id].point == result.point
                 || (m_path[result.segment_id+1].point == result.point && result.segment_id+2 == m_path.size()));
         }
@@ -874,7 +1330,6 @@ std::pair<int, Point> ArcPolyline::foot_pt(const Point &pt) const
         return std::make_pair(int(result.segment_id), result.point);
     }
 }
-
 
 void ArcPolyline::pop_front()
 {
@@ -887,6 +1342,8 @@ void ArcPolyline::pop_front()
     }
     if (!m_only_strait)
         m_only_strait = not_arc(*this);
+    if (m_z_offset)
+        m_z_offset->erase(m_z_offset->begin());
     assert(is_valid());
 }
 
@@ -897,26 +1354,40 @@ void ArcPolyline::pop_back()
     m_path.pop_back();
     if (!m_only_strait)
         m_only_strait = not_arc(*this);
+    if (m_z_offset)
+        m_z_offset->pop_back();
     assert(is_valid());
 }
 
-void ArcPolyline::clip_start(coordf_t dist)
+void ArcPolyline::clip_start(distf_t dist)
 {
-    Geometry::ArcWelder::clip_start(m_path, dist);
+    // Geometry::ArcWelder::clip_start is doing reverse +clip_end anyway.
+    reverse();
+    clip_end(dist);
+    reverse();
+}
+
+coord_t interpolate(coord_t z1, coord_t z2, double ratio) {
+    return coord_t(std::llround(double(z1) + double(z2 - z1) * ratio));
+}
+
+void ArcPolyline::clip_end(distf_t dist)
+{
+    distf_t old_last_dist = Geometry::ArcWelder::clip_end_old_size(m_path, dist);
     if (!m_only_strait)
         m_only_strait = not_arc(*this);
+    if (m_z_offset) {
+        m_z_offset->resize(m_path.size());
+        if (m_z_offset->size() > 1 && old_last_dist > EPSILON) {
+            distf_t new_dist = Geometry::ArcWelder::segment_length<distf_t>(m_path[m_path.size() - 2], m_path.back());
+            m_z_offset->back() = interpolate((*m_z_offset)[m_z_offset->size() - 2], m_z_offset->back(),
+                                             new_dist / old_last_dist);
+        }
+    }
     assert(is_valid());
 }
 
-void ArcPolyline::clip_end(coordf_t dist)
-{
-    Geometry::ArcWelder::clip_end(m_path, dist);
-    if (!m_only_strait)
-        m_only_strait = not_arc(*this);
-    assert(is_valid());
-}
-
-void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) const
+void ArcPolyline::split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) const
 {
     assert(p1.empty());
     assert(p2.empty());
@@ -924,7 +1395,12 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
     assert(distance > SCALED_EPSILON);
     if (distance < SCALED_EPSILON) return;
     assert(this->is_valid());
+#ifdef _DEBUG
+    p1.is_3D = p2.is_3D = this->is_3D && m_z_offset != nullptr;
+#endif
     p1.m_path.push_back(m_path.front());
+    if (m_z_offset)
+        p1.z_offsets_raw_mutable().push_back(m_z_offset->front());
 #ifdef _DEBUG
     coordf_t length_tot_split = 0;
 #endif
@@ -936,29 +1412,44 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
             Vec2d  v    = (current.point - p1.back()).cast<double>();
             double lsqr = v.squaredNorm();
             if (lsqr > sqr(distance)) {
-#ifdef _DEBUG
-                length_tot_split = current.length;
-#endif
-                Point split_point = p1.back() + Point::round(v * (distance / sqrt(lsqr)));
+                const double fraction = distance / sqrt(lsqr);
+                const Point split_point = p1.back() + Point::round(v * fraction);
+                const coord_t split_z = m_z_offset
+                    ? interpolate((*m_z_offset)[idx - 1], (*m_z_offset)[idx], fraction) : 0;
+                // A short XY segment is still valid when its Z offsets differ.
+                // With SCALED_EPSILON == 1, coincides_with_epsilon() tests against
+                // SCALED_EPSILON / 2 == 0 and never matches, even for equal XY.
+                const bool at_end = SCALED_EPSILON == 1
+                    ? split_point == current.point : split_point.coincides_with_epsilon(current.point);
+                if (at_end && (!m_z_offset || split_z == (*m_z_offset)[idx])) {
+                    split_at_index(idx, p1, p2);
+                    return;
+                }
                 p1.m_path.push_back({split_point, 0, Geometry::ArcWelder::Orientation::Unknown});
                 p2.m_path.push_back({split_point, 0, Geometry::ArcWelder::Orientation::Unknown});
                 p2.m_path.push_back(current);
+                if (m_z_offset) {
+                    std::vector<coord_t> &p1_z_offsets = p1.z_offsets_raw_mutable();
+                    std::vector<coord_t> &p2_z_offsets = p2.z_offsets_raw_mutable();
+                    p1_z_offsets.push_back(split_z);
+                    p2_z_offsets.push_back(p1_z_offsets.back());
+                    p2_z_offsets.push_back((*m_z_offset)[idx]);
+                }
                 // Length to go is zero.
                 distance = 0;
             } else {
                 p1.m_path.push_back(current);
+                if (m_z_offset)
+                    p1.z_offsets_raw_mutable().push_back((*m_z_offset)[idx]);
                 distance -= sqrt(lsqr);
                 if (distance < SCALED_EPSILON) {
                     p2.m_path.push_back(current);
+                    if (m_z_offset)
+                        p2.z_offsets_raw_mutable().push_back((*m_z_offset)[idx]);
                     distance = 0;
                 }
             }
         } else {
-#ifdef _DEBUG
-                length_tot_split = current.length;
-                assert(length_tot_split > 0);
-                Point startp = p1.back();
-#endif
             // Circular segment
             //double angle = Geometry::ArcWelder::arc_angle(path.back().point.cast<double>(), last.point.cast<double>(), last.radius);
             double angle = Geometry::ArcWelder::arc_angle(p1.back().cast<double>(), current.point.cast<double>(), current.radius);
@@ -971,7 +1462,24 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
                 if (!current.ccw())
                     angle *= -1.;
                 const Vec2d center = Geometry::ArcWelder::arc_center(p1.back().cast<double>(), current.point.cast<double>(), double(current.radius), current.ccw());
-                const Point split_point = p1.back().rotated(angle * (distance / len), Point::round(center));
+                const double fraction = distance / len;
+                const Point split_point = p1.back().rotated(angle * fraction, Point::round(center));
+                const coord_t split_z = m_z_offset
+                    ? interpolate((*m_z_offset)[idx - 1], (*m_z_offset)[idx], fraction) : 0;
+                // An arc cannot be shortened to two endpoints at the same XY. Split at the vertex
+                // on an exact XY match, or on a coincides_with_epsilon() match when Z agrees;
+                // otherwise keep the cut point.
+                if (split_point == current.point ||
+                    (split_point.coincides_with_epsilon(current.point) &&
+                     (!m_z_offset || split_z == (*m_z_offset)[idx]))) {
+                    split_at_index(idx, p1, p2);
+                    return;
+                }
+#ifdef _DEBUG
+                length_tot_split = current.length;
+                assert(length_tot_split > 0);
+                const Point startp = p1.back();
+#endif
                 p1.m_path.push_back({split_point, current.radius, current.orientation });
                 p2.m_path.push_back({split_point, 0, Geometry::ArcWelder::Orientation::Unknown});
                 p2.m_path.push_back(current);
@@ -991,6 +1499,13 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
                     }
                     assert(nb_reverse > 0);
                 }
+                if (m_z_offset) {
+                    std::vector<coord_t> &p1_z_offsets = p1.z_offsets_raw_mutable();
+                    std::vector<coord_t> &p2_z_offsets = p2.z_offsets_raw_mutable();
+                    p1_z_offsets.push_back(split_z);
+                    p2_z_offsets.push_back(p1_z_offsets.back());
+                    p2_z_offsets.push_back((*m_z_offset)[idx]);
+                }
 #ifdef _DEBUG
                 Point almost_current = startp.rotated(angle, Point::round(center));
                 Point almost_current2 = startp.rotated(angle, current.center);
@@ -1007,9 +1522,18 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
                 distance = 0;
             } else {
                 p1.m_path.push_back(current);
+                if (m_z_offset)
+                    p1.z_offsets_raw_mutable().push_back((*m_z_offset)[idx]);
                 distance -= len;
                 if (distance < SCALED_EPSILON) {
-                    p2.m_path.push_back(current);
+                    if (p2.m_path.empty()) {
+                        // if first point to add, it's a strating point, not an arc.
+                        p2.m_path.push_back(current.point);
+                    } else {
+                        p2.m_path.push_back(current);
+                    }
+                    if (m_z_offset)
+                        p2.z_offsets_raw_mutable().push_back((*m_z_offset)[idx]);
                     distance = 0;
                 }
             }
@@ -1021,8 +1545,11 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
     assert(p1.m_path.back().point == p2.m_path.front().point);
     //now fill p2
     while (idx < m_path.size()) {
-        assert(!p2.m_path.back().point.coincides_with_epsilon(m_path[idx].point));
+        assert(!p2.m_path.back().point.coincides_with_epsilon(m_path[idx].point) ||
+               (m_z_offset && p2.m_z_offset->back() != (*m_z_offset)[idx]));
         p2.m_path.push_back(m_path[idx]);
+        if (m_z_offset)
+            p2.z_offsets_raw_mutable().push_back((*m_z_offset)[idx]);
         // increment
         ++idx;
     }
@@ -1030,16 +1557,25 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
     if (p2.back() != back()) {
         if (p2.size() == 1 || !p2.back().coincides_with_epsilon(back())) {
             p2.m_path.push_back(back());
+            if (m_z_offset)
+                p2.z_offsets_raw_mutable().push_back(m_z_offset->back());
         } else {
             // even with arc, the difference is not measurable (less than epsilon)
             p2.set_back(back());
+            if (m_z_offset)
+                p2.z_offsets_raw_mutable().back() = m_z_offset->back();
         }
     }
     //check if the last p1 segment is long enough
-    if (p1.size() > 3 && p1.back().distance_to_square(p1.get_point(p1.size()-2)) < SCALED_EPSILON * SCALED_EPSILON) {
+    if (p1.size() > 3 && p1.back().distance_to_square(p1.get_point(p1.size()-2)) < SCALED_EPSILON * SCALED_EPSILON &&
+        (!p1.m_z_offset || p1.m_z_offset->back() == (*p1.m_z_offset)[p1.size()-2])) {
         //to short of a segment, move the previous point (even if arc, should be short enough of a move)
         p1.m_path[p1.size()-2].point = p1.back();
         p1.m_path.pop_back();
+        if (p1.m_z_offset) {
+            // The retained endpoint already has the same Z as the removed one.
+            p1.m_z_offset->pop_back();
+        }
     }
     if (has_arc()) {
         p1.m_only_strait = not_arc(p1);
@@ -1047,7 +1583,7 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
     }
 #ifdef _DEBUG
     assert(p1.m_path.back().point == p2.m_path[0].point);
-    if (p1.size() > 1 && p2.size() > 1 && (p1.m_path.back().radius != 0 || p2.m_path[1].radius != 0) ) {
+    if (length_tot_split > 0) {
         assert(std::abs(p1.m_path.back().radius) == std::abs(p2.m_path[1].radius));
         assert(p1.m_path.back().length ==0 && p2.m_path[1].length > 0);
         coordf_t length_old_p1 = p1.m_path.back().length;
@@ -1067,9 +1603,10 @@ void ArcPolyline::split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) 
             assert(is_approx(Geometry::ArcWelder::segment_length<coordf_t>(p2.m_path[i-1], p2.m_path[i]), p2.m_path[i].length, EPSILON));
     }
 #endif
-    assert(p1.is_valid());
-    assert(p2.is_valid());
+    assert(p1.size() == 1 || p1.is_valid());
+    assert(p2.size() == 1 || p2.is_valid());
     assert(is_approx(this->length(), p1.length() + p2.length(), coordf_t(SCALED_EPSILON)));
+    assert(!m_z_offset || p1.m_z_offset->back() == p2.m_z_offset->front());
 }
 
 void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
@@ -1077,9 +1614,15 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     if (this->m_path.empty())
         return;
 
+#ifdef _DEBUG
+    p1.is_3D = p2.is_3D = this->is_3D && m_z_offset != nullptr;
+#endif
     if (this->size() < 2 || this->m_path.back().point.coincides_with_epsilon(point)) {
         p1 = *this;
         p2.clear();
+        p2.append(point);
+        if (m_z_offset)
+            p2.z_offsets_raw_mutable().push_back(m_z_offset->back());
         return;
     }
     assert(this->is_valid());
@@ -1087,6 +1630,8 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     if (this->m_path.front().point.coincides_with_epsilon(point)) {
         p1.clear();
         p1.append(point);
+        if (m_z_offset)
+            p1.z_offsets_raw_mutable().push_back(m_z_offset->front());
         p2 = *this;
         return;
     }
@@ -1103,8 +1648,25 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     //find the line to split at
     Geometry::ArcWelder::PathSegmentProjection result = Geometry::ArcWelder::point_to_path_projection(m_path, point);
     assert(result.segment_id + 1 < this->m_path.size());
-    assert(result.center != Point(0, 0) || this->m_path[result.segment_id + 1].radius == 0); // if no radius, then no center
-    assert(result.center == Point(0, 0) || this->m_path[result.segment_id + 1].radius != 0); // if center defined, then the radius isn't null
+    // When the projection lands on a vertex, keep whole segments: leave p1 empty at the first
+    // vertex, leave p2 empty at the last vertex, or split at an interior vertex.
+    const size_t next = result.segment_id + 1;
+    if (result.point == m_path[result.segment_id].point || result.point == m_path[next].point) {
+        const size_t index = result.point == m_path[next].point ? next : result.segment_id;
+        if (index == 0) {
+            p1.clear();
+            p2 = *this;
+        } else if (index == size() - 1) {
+            p1 = *this;
+            p2.clear();
+        } else {
+            split_at_index(index, p1, p2);
+        }
+        point = result.point;
+        return;
+    }
+    // A line has no center. An arc may be centred on the origin, so a null center does not mean a line.
+    assert(result.center == Point(0, 0) || !this->m_path[result.segment_id + 1].linear()); // if center defined, then the radius isn't null
     // the point to add is between m_path[result.segment_id] and m_path[result.segment_id + 1]
     //split and update point
     p1.clear();
@@ -1134,6 +1696,19 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     p1.m_path.back().length = Geometry::ArcWelder::segment_length<coordf_t>(p1.m_path[p1.m_path.size()-2], p1.m_path.back());
 #endif
     p1.m_only_strait       = not_arc(p1);
+    coord_t split_z = INVALID_COORD;
+    if (m_z_offset) {
+        assert(p1.m_path.size() > 1);
+        std::vector<coord_t> &p1_z_offsets = p1.z_offsets_raw_mutable();
+        p1_z_offsets.reserve(result.segment_id + 2);
+        p1_z_offsets.insert(p1_z_offsets.end(), m_z_offset->begin(), m_z_offset->begin() + result.segment_id + 2);
+        distf_t old_dist = Geometry::ArcWelder::segment_length<distf_t>(this->m_path[result.segment_id], this->m_path[result.segment_id + 1]);
+        distf_t new_dist = Geometry::ArcWelder::segment_length<distf_t>(this->m_path[result.segment_id], p1.m_path.back());
+        split_z = interpolate((*m_z_offset)[result.segment_id], (*m_z_offset)[result.segment_id + 1],
+                                new_dist / old_dist);
+        p1_z_offsets.back() = split_z;
+    }
+
     p2.clear();
     p2.m_path.reserve(this->size() - result.segment_id);
     p2.m_path.insert(p2.m_path.begin(), this->m_path.begin() + result.segment_id, this->m_path.end());
@@ -1162,11 +1737,21 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     p2.m_path[1].length = Geometry::ArcWelder::segment_length<coordf_t>(p2.m_path[0], p2.m_path[1]);
 #endif
     p2.m_only_strait         = not_arc(p2);
+    if (m_z_offset) {
+        assert(p2.m_path.size() > 1);
+        std::vector<coord_t> &p2_z_offsets = p2.z_offsets_raw_mutable();
+        p2_z_offsets.reserve(this->size() - result.segment_id);
+        p2_z_offsets.insert(p2_z_offsets.end(), m_z_offset->begin() + result.segment_id, m_z_offset->end());
+        distf_t old_dist = Geometry::ArcWelder::segment_length<distf_t>(m_path[result.segment_id], m_path[result.segment_id + 1]);
+        distf_t new_dist = Geometry::ArcWelder::segment_length<distf_t>(p2.m_path.front(), m_path[result.segment_id + 1]);
+        assert(split_z != INVALID_COORD);
+        p2_z_offsets.front() = split_z;
+    }
 
     point = result.point;
 
     if (p1.m_path[p1.size() - 2].point.coincides_with_epsilon(p1.m_path.back().point)) {
-        if (p1.m_path.back().radius == 0 ||
+        if (p1.m_path.back().linear() ||
             Geometry::ArcWelder::arc_length(p1.m_path[p1.size() - 2].point, p1.m_path.back().point,
                                             p1.m_path.back().radius)) {
             // too close to each other
@@ -1174,6 +1759,8 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
                 if (!p2.empty()) {
                     // clear first polyline
                     p2.set_front(p1.front());
+                    if (m_z_offset)
+                        p2.m_z_offset->front() = p1.m_z_offset->front();
                     p1.clear();
                 } else {
                     assert(false);
@@ -1182,11 +1769,15 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
                 // remove last segment, keep last point
                 p1.m_path[p1.size() - 2].point = p1.m_path.back().point;
                 p1.m_path.pop_back();
+                if (m_z_offset) {
+                    (*p1.m_z_offset)[p1.m_z_offset->size() - 2] = p1.m_z_offset->back();
+                    p1.m_z_offset->pop_back();
+                }
             }
         }
     }
     if (p2.m_path.front().point.coincides_with_epsilon(p2.m_path[1].point)) {
-        if (p2.m_path[1].radius == 0 ||
+        if (p2.m_path[1].linear() ||
             Geometry::ArcWelder::arc_length(p2.m_path.front().point, p2.m_path[1].point,
                                             p2.m_path[1].radius)) {
             // too close to each other
@@ -1194,6 +1785,8 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
                 if (!p2.empty()) {
                     // clear first polyline
                     p1.set_back(p2.back());
+                    if (m_z_offset)
+                        p1.m_z_offset->back() = p2.m_z_offset->back();
                     p2.clear();
                 } else {
                     assert(false);
@@ -1201,14 +1794,17 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
             } else {
                 // remove first segment, keep first point
                 p2.m_path.erase(p2.m_path.begin() + 1);
+                if (m_z_offset)
+                    p2.m_z_offset->erase(p2.m_z_offset->begin() + 1);
             }
         }
     }
 
-    assert(p1.is_valid());
-    assert(p2.is_valid());
+    assert(p1.size() == 1 || p1.is_valid());
+    assert(p2.size() == 1 || p2.is_valid());
     assert(p1.front() == this->front());
     assert(p2.back() == this->back());
+    assert(!m_z_offset || p1.m_z_offset->back() == p2.m_z_offset->front());
 }
 
 bool ArcPolyline::split_at_index(const size_t index, ArcPolyline &p1, ArcPolyline &p2) const
@@ -1217,27 +1813,49 @@ bool ArcPolyline::split_at_index(const size_t index, ArcPolyline &p1, ArcPolylin
         return false;
 
     if (index == 0) {
+        p1.clear();
         p1.append(this->front());
+        if (m_z_offset)
+            p1.z_offsets_raw_mutable().push_back(m_z_offset->front());
         p2 = *this;
     } else if (index == this->size() - 1) {
-        p2.m_path.insert(p2.m_path.begin(), Geometry::ArcWelder::Segment{this->back(), 0.f, Geometry::ArcWelder::Orientation::Unknown});
         p1 = *this;
+        p2.clear();
+        p2.m_path.insert(p2.m_path.begin(), Geometry::ArcWelder::Segment{this->back(), 0.f, Geometry::ArcWelder::Orientation::Unknown});
+        if (m_z_offset)
+            p2.z_offsets_raw_mutable().push_back(m_z_offset->back());
     } else {
+        p1.clear();
         p1.m_path.reserve(p1.m_path.size() + index + 1);
         p1.m_path.insert(p1.m_path.end(), this->m_path.begin(), this->m_path.begin() + index + 1);
         p1.m_only_strait = not_arc(p1);
 
+        p2.clear();
         p2.m_path.reserve(p2.m_path.size() + this->size() - index);
         p2.m_path.insert(p2.m_path.begin(), this->m_path.begin() + index, this->m_path.end());
         p2.m_path.front().radius = 0; // first point can't be an arc
         p2.m_path.front().orientation = Geometry::ArcWelder::Orientation::Unknown;
         p2.m_only_strait         = not_arc(p2);
+
+        if (m_z_offset) {
+            std::vector<coord_t> &p1_z_offsets = p1.z_offsets_raw_mutable();
+            std::vector<coord_t> &p2_z_offsets = p2.z_offsets_raw_mutable();
+            p1_z_offsets.reserve(index + 1);
+            p1_z_offsets.insert(p1_z_offsets.end(), m_z_offset->begin(), m_z_offset->begin() + index + 1);
+            p2_z_offsets.reserve(this->size() - index);
+            p2_z_offsets.insert(p2_z_offsets.begin(), m_z_offset->begin() + index, m_z_offset->end());
+        }
     }
+    assert(p1.size() == 1 || p1.is_valid());
+    assert(p2.size() == 1 || p2.is_valid());
+    assert(p1.front() == this->front());
+    assert(p2.back() == this->back());
+    assert(!m_z_offset || p1.m_z_offset->back() == p2.m_z_offset->front());
     return true;
 }
 
 //TODO: find a way to avoid duplication of get_point_from_end / get_point_from_begin
-Point ArcPolyline::get_point_from_begin(coord_t distance) const {
+Point ArcPolyline::get_point_from_begin(distf_t distance) const {
     size_t idx = 1;
     while (distance > 0 && idx < m_path.size()) {
         const Geometry::ArcWelder::Segment last = m_path[idx - 1];
@@ -1246,7 +1864,7 @@ Point ArcPolyline::get_point_from_begin(coord_t distance) const {
             // Linear segment
             Vec2d  v    = (current.point - last.point).cast<double>();
             double lsqr = v.squaredNorm();
-            if (lsqr >= sqr(distance)) {
+            if (lsqr >= coord_sqr(distance)) {
                 // Length to go is zero.
                 return last.point + Point::round(v * (distance / sqrt(lsqr)));
             }
@@ -1272,7 +1890,7 @@ Point ArcPolyline::get_point_from_begin(coord_t distance) const {
     return m_path[idx - 1].point;
 }
 
-Point ArcPolyline::get_point_from_end(coord_t distance) const {
+Point ArcPolyline::get_point_from_end(distf_t distance) const {
     size_t idx = m_path.size() - 1;
     while (distance > 0 && idx > 0) {
         const Geometry::ArcWelder::Segment last = m_path[idx];
@@ -1281,7 +1899,7 @@ Point ArcPolyline::get_point_from_end(coord_t distance) const {
             // Linear segment
             Vec2d  v    = (current.point - last.point).cast<double>();
             double lsqr = v.squaredNorm();
-            if (lsqr >= sqr(distance)) {
+            if (lsqr >= coord_sqr(distance)) {
                 // Length to go is zero.
                 return last.point + Point::round(v * (distance / sqrt(lsqr)));
             }
@@ -1309,30 +1927,38 @@ Point ArcPolyline::get_point_from_end(coord_t distance) const {
 
 void ArcPolyline::set_front(const Point &p) {
     assert(!m_path.empty());
-    m_path.front().point = p;
-    if (m_path.size() > 1) {
+    if (m_path.size() > 1 && m_path.front().point != p &&
+        (m_path[1].radius != 0 || m_path[1].orientation != Geometry::ArcWelder::Orientation::Unknown)) {
+        // should have been discretized before
+        assert(false);
         m_path[1].radius = 0.f;
         m_path[1].orientation = Geometry::ArcWelder::Orientation::Unknown;
     }
+    m_path.front().point = p;
     assert(is_valid());
 }
 
 void ArcPolyline::set_back(const Point &p) {
     assert(!m_path.empty());
+    if (m_path.size() > 1 && m_path.back().point != p &&
+        (m_path.back().radius != 0 || m_path.back().orientation != Geometry::ArcWelder::Orientation::Unknown)) {
+        // should have been discretized before
+        assert(false);
+        m_path.back().radius = 0.f;
+        m_path.back().orientation = Geometry::ArcWelder::Orientation::Unknown;
+    }
     m_path.back().point = p;
-    m_path.back().radius = 0.f;
-    m_path.back().orientation = Geometry::ArcWelder::Orientation::Unknown;
     assert(is_valid());
 }
 
 Polyline ArcPolyline::to_polyline(coord_t deviation/*=0*/) const {
     Polyline poly_out;
     if (!empty()) {
-        assert(m_path.front().radius == 0);
+        assert(m_path.front().linear());
         if (deviation > 0 || m_only_strait || m_path.size() < 2) {
             assert(m_only_strait == not_arc(*this));
             for (const Geometry::ArcWelder::Segment &seg : m_path)
-                if (seg.radius == 0 || m_only_strait) {
+                if (seg.linear() || m_only_strait) {
                     poly_out.append(seg.point);
                 } else if(deviation == 0) {
                     assert(false);
@@ -1365,7 +1991,7 @@ Polyline ArcPolyline::to_polyline(coord_t deviation/*=0*/) const {
         } else {
 
             for (const Geometry::ArcWelder::Segment &seg : m_path) {
-                if (seg.radius == 0) {
+                if (seg.linear()) {
                     assert(poly_out.empty() || !poly_out.back().coincides_with_epsilon(seg.point));
                     poly_out.append(seg.point);
                 } else {
@@ -1395,7 +2021,6 @@ Polyline ArcPolyline::to_polyline(coord_t deviation/*=0*/) const {
     return poly_out;
 }
 
-
 Geometry::ArcWelder::Path ArcPolyline::_from_polyline(const Points &poly)
 {
     Geometry::ArcWelder::Path path;
@@ -1420,10 +2045,12 @@ int ArcPolyline::simplify_straits(coordf_t min_tolerance,
                                    coordf_t fl_min_point_distance,
                                    coordf_t mean_dist_per_line,
                                    const int buffer_size,
-                                   const int buffer_init)
+    const int buffer_init)
 {
     assert(is_valid());
+    assert(!m_z_offset);
     return 0;
+    m_z_offset.reset();
     // incentive to remove odds points
     float squew[] = { 1, 0.94f, 0.98f, 0.96f, 0.99f, 0.93f, 0.97f, 0.95f};
 
@@ -1501,7 +2128,7 @@ int ArcPolyline::simplify_straits(coordf_t min_tolerance,
                     Point current = m_path[idxs[i+1]].point;
                     Point next = m_path[idxs[i+2]].point;
                     // check deviation
-                    coordf_t deviation = Line::distance_to(current, previous, next);
+                    coordf_t deviation = std::sqrt(Line::distance_to_squared_abp(previous, next, current));
                     if (deviation > min_tolerance) {
                         weights[i] = 0;
                     } else {
@@ -1593,10 +2220,10 @@ int ArcPolyline::simplify_straits(coordf_t min_tolerance,
         idxs.push_back(idx_end);
         line_length.push_back(new_seg_length);
         buffer_length += new_seg_length;
-        bool previous_is_arc = m_path[idx_end -1].radius != 0;
+        bool previous_is_arc = !m_path[idx_end -1].linear();
         if(previous_is_arc)
             assert(arc.empty() || arc.back() == 1);
-        if (m_path[idx_end].radius == 0) {
+        if (m_path[idx_end].linear()) {
             arc.push_back(previous_is_arc ? 2 : 0);
         } else {
             if (!previous_is_arc && !arc.empty()) {
@@ -1662,24 +2289,25 @@ int ArcPolyline::simplify_straits(coordf_t min_tolerance,
     return current_buffer_size;
 }
 
-
 void ArcPolyline::simplify_straits(const coordf_t min_tolerance,
                                   const coordf_t min_point_distance)
 {
     assert(is_valid());
+    assert(!m_z_offset);
+    m_z_offset.reset();
 
     //use a window of buffer size.
     const coord_t min_point_distance_sqr = min_point_distance * min_point_distance;
 
     for (size_t idx_pt = 1; idx_pt < this->m_path.size() - 1; ++idx_pt) {
         // only erase point between two strait segment
-        if (m_path[idx_pt].radius == 0 && m_path[idx_pt + 1].radius == 0) {
+        if (m_path[idx_pt].linear() && m_path[idx_pt + 1].linear()) {
             // Get previous & next point
             Point previous = m_path[idx_pt - 1].point;
             Point current = m_path[idx_pt].point;
             Point next = m_path[idx_pt + 1].point;
             // check deviation
-            coordf_t deviation = Line::distance_to(current, previous, next);
+            coordf_t deviation = std::sqrt(Line::distance_to_squared_abp(previous, next, current));
             //if deviation is small enough and the distance is too small
             if (deviation < min_tolerance &&
                 (min_point_distance_sqr < previous.distance_to_square(current) ||
@@ -1692,10 +2320,11 @@ void ArcPolyline::simplify_straits(const coordf_t min_tolerance,
     //at the end, we should have the buffer no more than 1/2 filled.
 }
 
-
 // douglas_peuker and create arc if with_fitting_arc
 void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, double fit_percent_tolerance)
 {
+    assert(!m_z_offset);
+    m_z_offset.reset();
     if (with_fitting_arc != ArcFittingType::Disabled && m_path.size() > 2) {
         // BBS: do arc fit first, then use DP simplify to handle the straight part to reduce point.
         Points pts;
@@ -1704,21 +2333,21 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
         size_t idx_end_mpath;
         path.push_back(m_path.front());
         pts.push_back(m_path.front().point);
-        assert(path.empty() || path.front().radius == 0);
+        assert(path.empty() || path.front().linear());
         for (idx_end_mpath = 1; idx_end_mpath < m_path.size(); ++idx_end_mpath) {
-            if (m_path[idx_end_mpath].radius == 0) {
+            if (m_path[idx_end_mpath].linear()) {
                 assert(pts.empty() || !pts.back().coincides_with_epsilon(m_path[idx_end_mpath].point));
                 pts.push_back(m_path[idx_end_mpath].point);
             }
             // if current point is arc, make arc on the strait section before it (if enough points)
             // or if it's the last point of the path, do it on the last strait section (if enough points)
-            if (m_path[idx_end_mpath].radius != 0 || idx_end_mpath + 1 >= m_path.size()) {
+            if (!m_path[idx_end_mpath].linear() || idx_end_mpath + 1 >= m_path.size()) {
                 for(int ii=1;ii<pts.size();++ii) assert(!pts[ii-1].coincides_with_epsilon(pts[ii]));
-                assert(m_path[idx_end_mpath].radius == 0 || !pts.back().coincides_with_epsilon(m_path[idx_end_mpath].point));
+                assert(m_path[idx_end_mpath].linear() || !pts.back().coincides_with_epsilon(m_path[idx_end_mpath].point));
                 // less than 3 points: don't use
                 if (pts.size() > 2) {
                     // remove strait sections
-                    assert(path.empty() || path.front().radius == 0);
+                    assert(path.empty() || path.front().linear());
                     // do arc fitting
                     if (with_fitting_arc == ArcFittingType::Bambu) {
                         // === use BBS method ===
@@ -1781,7 +2410,7 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
                                 assert(false);
                             }
                         }
-                        assert(path.empty() || path.front().radius == 0);
+                        assert(path.empty() || path.front().linear());
 #if _DEBUG
                         for (size_t i = 1; i < m_path.size(); ++i) {
                             Geometry::ArcWelder::Segment &seg = m_path[i];
@@ -1795,13 +2424,13 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
                         // === use ArcWelder ===
                         Geometry::ArcWelder::Path result = Geometry::ArcWelder::fit_path(pts, tolerance, fit_percent_tolerance);
                         assert(result.size() > 1);
-                        assert(result.front().radius == 0);
+                        assert(result.front().linear());
                         assert(path.empty() || path.back().point == result.front().point);
-                        assert(!path.empty() || result.front().radius == 0);
+                        assert(!path.empty() || result.front().linear());
 #ifdef _DEBUG
                         Point prev = path.empty() ? result.front().point : path.back().point;
                         for (auto &seg : result) {
-                            if(seg.radius != 0){
+                            if (!seg.linear()) {
                                 Vec2d center = Slic3r::Geometry::ArcWelder::arc_center(prev.cast<coordf_t>(), seg.point.cast<coordf_t>(), double(seg.radius), seg.ccw());
                                 double angle = Slic3r::Geometry::ArcWelder::arc_angle(prev.cast<coordf_t>(), seg.point.cast<coordf_t>(), double(seg.radius));
                                 double ccw_angle = angle_ccw(prev - Point::round(center), seg.point - Point::round(center));
@@ -1823,7 +2452,7 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
                             assert(path.back().point.coincides_with_epsilon(result.front().point));
                             path.insert(path.end(), result.begin() + 1, result.end());
                         }
-                        assert(path.empty() || path.front().radius == 0);
+                        assert(path.empty() || path.front().linear());
                     }
                     //assert(idx_end_mpath > 0 && m_path[idx_end_mpath].point == path.back().point);
                 } else {
@@ -1834,7 +2463,7 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
                     }
                 }
                 assert(path.back().point == pts.back());
-                if (m_path[idx_end_mpath].radius != 0) {
+                if (!m_path[idx_end_mpath].linear()) {
                     // add arc
                     path.push_back(m_path[idx_end_mpath]);
                 }
@@ -1848,7 +2477,7 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
         this->m_only_strait = not_arc(*this);
         assert(is_valid());
     } else {
-        auto it_end = douglas_peucker<double>(this->m_path.begin(), this->m_path.end(), this->m_path.begin(), tolerance,
+        auto it_end = douglas_peucker_impl(this->m_path.begin(), this->m_path.end(), this->m_path.begin(), tolerance,
                                         [](const Geometry::ArcWelder::Segment &s) { return s.point; });
         if (it_end != this->m_path.end()) {
             size_t new_size = size_t(it_end-this->m_path.begin());
@@ -1859,15 +2488,20 @@ void ArcPolyline::make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, 
 }
 
 bool ArcPolyline::is_valid() const {
+    assert(m_path[0].linear() && m_path[0].orientation == Geometry::ArcWelder::Orientation::Unknown);
+    for (size_t i = 1; i < m_path.size(); ++i) {
+        assert(!m_path[i].linear() || m_path[i].orientation == Geometry::ArcWelder::Orientation::Unknown);
+    }
+    assert(!m_z_offset || m_z_offset->size() == m_path.size());
 #ifdef _DEBUG
-    assert(m_path.empty() || m_path.front().radius == 0);
+    assert(m_path.empty() || m_path.front().linear());
     double min_radius = 0;
     double max_radius = 0;
     Point first_center;
     for (size_t i = 1; i < m_path.size(); ++i) {
         if(!this->is_3D)
             assert(!m_path[i - 1].point.coincides_with_epsilon(m_path[i].point));
-        if (m_path[i].radius != 0) {
+        if (!m_path[i].linear()) {
             Vec2d center = Slic3r::Geometry::ArcWelder::arc_center(m_path[i-1].point.cast<coordf_t>(), m_path[i].point.cast<coordf_t>(), coordf_t(m_path[i].radius), m_path[i].ccw());
             double angle = Slic3r::Geometry::ArcWelder::arc_angle(m_path[i-1].point.cast<coordf_t>(), m_path[i].point.cast<coordf_t>(), coordf_t(m_path[i].radius));
             double ccw_angle = angle_ccw(m_path[i-1].point.cast<coordf_t>() - center, m_path[i].point.cast<coordf_t>()   - center);
@@ -1902,6 +2536,8 @@ bool ArcPolyline::is_valid() const {
 // return false if the length of this path is (now) too short. 
 bool ArcPolyline::normalize() {
     assert(!has_arc() ); // TODO: with arc, if needed.
+    assert(!m_z_offset);
+    m_z_offset.reset();
     // remove points that are too near each other (if possible)
     if (size() > 2) {
         Point prev = get_point(size() - 2);
@@ -1958,5 +2594,7 @@ Polylines to_polylines(const ArcPolylines &arcpolys, coord_t deviation /*= 0*/)
     }
     return polys;
 }
+
+
 
 }

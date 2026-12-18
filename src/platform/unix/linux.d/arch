@@ -1,5 +1,5 @@
 # these are the Arch Linux specific build functions
-FOUND_GTK3=$(pacman -Q gtk3)
+FOUND_GTK3=$(pacman -Q gtk3 || true)
 
 # Addtional Dev packages for OrcaSlicer
 export REQUIRED_DEV_PACKAGES=(
@@ -20,6 +20,7 @@ export REQUIRED_DEV_PACKAGES=(
     mesa
     ninja
     openssl
+    python
     texinfo
     wayland-protocols
     webkit2gtk

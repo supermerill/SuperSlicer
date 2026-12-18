@@ -1,26 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Roman Beránek @zavorka, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) 2022 ole00 @ole00
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "SLAPrint.hpp"
-#include "SLAPrintSteps.hpp"
+
+#include <numeric>
+#include <unordered_set>
+
+#include <boost/filesystem/path.hpp>
+#include <boost/log/trivial.hpp>
+
+#include <oneapi/tbb/parallel_for.h>
+
 #include "CSGMesh/CSGMeshCopy.hpp"
 #include "CSGMesh/PerformCSGMeshBooleans.hpp"
 #include "format.hpp"
-#include "StaticMap.hpp"
-
 #include "Format/SLAArchiveFormatRegistry.hpp"
-
 #include "Geometry.hpp"
+#include "PrintObject.hpp"
+#include "SLAPrintSteps.hpp"
+#include "StaticMap.hpp"
 #include "Thread.hpp"
-
-#include <unordered_set>
-#include <numeric>
-
-#include <oneapi/tbb/parallel_for.h>
-#include <boost/filesystem/path.hpp>
-#include <boost/log/trivial.hpp>
 
 // #define SLAPRINT_DO_BENCHMARK
 
@@ -33,6 +36,41 @@
 //! macro used to mark string used at localization,
 //! return same string
 #define _u8L(s) Slic3r::I18N::translate(s)
+
+/*
+Prepare and execute a resin-printing (SLA) job from the applied model and settings.
+Object processing creates sliced regions, supports and pads; print processing
+combines their layers for raster output and the selected SLA archive format.
+It does not use the filament G-code exporter contract.
+
+SLAPrint owns its applied objects and computed results. Changes to model or
+settings invalidate the affected processing stages; later execution recreates
+those results before export. GUI callbacks observe progress and cancellation
+without becoming owners of the generated support or slice data.
+
+Representative direct calls (branches are not a timeline):
+
+    SLAPrint::apply()
+        |-- print_config_diffs()
+        |-- this->invalidate_state_by_config_options()
+        |-- SLAArchiveWriter::create()
+        |-- this->invalidate_all_steps()
+        |-- object->invalidate_all_steps()
+        |-- m_model.assign_copy()
+        |-- print_object->invalidate_all_steps()
+        |-- it_print_object_status->print_object->invalidate_all_steps()
+        |-- model_object.assign_copy()
+        |-- it_print_object_status->print_object->invalidate_state_by_config_options()
+        |-- it_print_object_status->print_object->set_instances()
+        |-- print_object->set_instances()
+        `-- pos.print_object->invalidate_all_steps()
+
+    SLAPrint::process()
+        |-- apply_steps_on_objects()
+        |-- set_started()
+        |-- printsteps.execute()
+        `-- set_done()
+*/
 
 namespace Slic3r {
 
@@ -221,7 +259,7 @@ static t_config_option_keys print_config_diffs(const StaticPrintConfig     &curr
         "relative_correction_x"sv,
         "relative_correction_y"sv,
         "relative_correction_z"sv,
-        "first_layer_size_compensation"sv,
+        "sla_first_layer_size_compensation"sv,
     };
 
     static constexpr auto material_ow_prefix = "material_ow_";
@@ -350,22 +388,22 @@ SLAPrint::ApplyStatus SLAPrint::apply(const Model &model, DynamicPrintConfig con
         }
         m_objects.clear();
         m_model.assign_copy(model);
-        for (const ModelObject *model_object : m_model.objects)
-            model_object_status.emplace(model_object->id(), ModelObjectStatus::New);
+        for (const ModelObject &model_object : m_model.objects())
+            model_object_status.emplace(model_object.id(), ModelObjectStatus::New);
     } else {
         if (model_object_list_equal(m_model, model)) {
             // The object list did not change.
-            for (const ModelObject *model_object : m_model.objects)
-                model_object_status.emplace(model_object->id(), ModelObjectStatus::Old);
+            for (const ModelObject &model_object : m_model.objects())
+                model_object_status.emplace(model_object.id(), ModelObjectStatus::Old);
         } else if (model_object_list_extended(m_model, model)) {
             // Add new objects. Their volumes and configs will be synchronized later.
             update_apply_status(this->invalidate_step(slapsMergeSlicesAndEval));
-            for (const ModelObject *model_object : m_model.objects)
-                model_object_status.emplace(model_object->id(), ModelObjectStatus::Old);
-            for (size_t i = m_model.objects.size(); i < model.objects.size(); ++ i) {
-                model_object_status.emplace(model.objects[i]->id(), ModelObjectStatus::New);
-                m_model.objects.emplace_back(ModelObject::new_copy(*model.objects[i]));
-                m_model.objects.back()->set_model(&m_model);
+            for (const ModelObject &model_object : m_model.objects())
+                model_object_status.emplace(model_object.id(), ModelObjectStatus::Old);
+            for (size_t i = m_model.m_objects.size(); i < model.objects().size(); ++ i) {
+                model_object_status.emplace(model.objects()[i].id(), ModelObjectStatus::New);
+                m_model.m_objects.emplace_back(ModelObjectUPtr(ModelObject::new_copy(model.objects()[i])));
+                m_model.m_objects.back()->set_model(&m_model);
             }
         } else {
             // Reorder the objects, add new objects.
@@ -373,32 +411,40 @@ SLAPrint::ApplyStatus SLAPrint::apply(const Model &model, DynamicPrintConfig con
             this->call_cancel_callback();
             update_apply_status(this->invalidate_step(slapsMergeSlicesAndEval));
             // Second create a new list of objects.
-            std::vector<ModelObject*> model_objects_old(std::move(m_model.objects));
-            m_model.objects.clear();
-            m_model.objects.reserve(model.objects.size());
+            ModelObjectUPtrs model_objects_old(std::move(m_model.m_objects));
+            ModelObjectPtrs model_objects_old_sorted;
+            model_objects_old_sorted.reserve(model_objects_old.size());
+            for (ModelObjectUPtr &model_object : model_objects_old)
+                model_objects_old_sorted.emplace_back(model_object.get());
+            m_model.m_objects.clear();
+            m_model.m_objects.reserve(model.objects().size());
             auto by_id_lower = [](const ModelObject *lhs, const ModelObject *rhs){ return lhs->id() < rhs->id(); };
-            std::sort(model_objects_old.begin(), model_objects_old.end(), by_id_lower);
-            for (const ModelObject *mobj : model.objects) {
-                auto it = std::lower_bound(model_objects_old.begin(), model_objects_old.end(), mobj, by_id_lower);
-                if (it == model_objects_old.end() || (*it)->id() != mobj->id()) {
+            std::sort(model_objects_old_sorted.begin(), model_objects_old_sorted.end(), by_id_lower);
+            for (const ModelObject &mobj : model.objects()) {
+                auto it = std::lower_bound(model_objects_old_sorted.begin(), model_objects_old_sorted.end(), &mobj, by_id_lower);
+                if (it == model_objects_old_sorted.end() || (*it)->id() != mobj.id()) {
                     // New ModelObject added.
-                    m_model.objects.emplace_back(ModelObject::new_copy(*mobj));
-                    m_model.objects.back()->set_model(&m_model);
-                    model_object_status.emplace(mobj->id(), ModelObjectStatus::New);
+                    m_model.m_objects.emplace_back(ModelObjectUPtr(ModelObject::new_copy(mobj)));
+                    m_model.m_objects.back()->set_model(&m_model);
+                    model_object_status.emplace(mobj.id(), ModelObjectStatus::New);
                 } else {
                     // Existing ModelObject re-added (possibly moved in the list).
-                    m_model.objects.emplace_back(*it);
-                    model_object_status.emplace(mobj->id(), ModelObjectStatus::Moved);
+                    ModelObject *old_model_object = *it;
+                    ModelObjectUPtrs::iterator old_it = std::find_if(model_objects_old.begin(), model_objects_old.end(),
+                        [old_model_object](const ModelObjectUPtr &model_object) { return model_object.get() == old_model_object; });
+                    assert(old_it != model_objects_old.end());
+                    m_model.m_objects.emplace_back(std::move(*old_it));
+                    model_object_status.emplace(mobj.id(), ModelObjectStatus::Moved);
                 }
             }
             bool deleted_any = false;
-            for (ModelObject *&model_object : model_objects_old) {
-                if (model_object_status.find(ModelObjectStatus(model_object->id())) == model_object_status.end()) {
+            for (ModelObjectUPtr &model_object : model_objects_old) {
+                if (model_object != nullptr && model_object_status.find(ModelObjectStatus(model_object->id())) == model_object_status.end()) {
                     model_object_status.emplace(model_object->id(), ModelObjectStatus::Deleted);
                     deleted_any = true;
                 } else
                     // Do not delete this ModelObject instance.
-                    model_object = nullptr;
+                    model_object.reset();
             }
             if (deleted_any) {
                 // Delete PrintObjects of the deleted ModelObjects.
@@ -414,8 +460,6 @@ SLAPrint::ApplyStatus SLAPrint::apply(const Model &model, DynamicPrintConfig con
                     } else
                         m_objects.emplace_back(print_object);
                 }
-                for (ModelObject *model_object : model_objects_old)
-                    delete model_object;
             }
         }
     }
@@ -450,10 +494,10 @@ SLAPrint::ApplyStatus SLAPrint::apply(const Model &model, DynamicPrintConfig con
 
     // 3) Synchronize ModelObjects & PrintObjects.
     std::vector<SLAPrintObject*> print_objects_new;
-    print_objects_new.reserve(std::max(m_objects.size(), m_model.objects.size()));
+    print_objects_new.reserve(std::max(m_objects.size(), m_model.m_objects.size()));
     bool new_objects = false;
-    for (size_t idx_model_object = 0; idx_model_object < model.objects.size(); ++ idx_model_object) {
-        ModelObject &model_object = *m_model.objects[idx_model_object];
+    for (size_t idx_model_object = 0; idx_model_object < model.objects().size(); ++ idx_model_object) {
+        ModelObject &model_object = *m_model.m_objects[idx_model_object];
         auto it_status = model_object_status.find(ModelObjectStatus(model_object.id()));
         assert(it_status != model_object_status.end());
         assert(it_status->status != ModelObjectStatus::Deleted);
@@ -462,7 +506,7 @@ SLAPrint::ApplyStatus SLAPrint::apply(const Model &model, DynamicPrintConfig con
         if (it_status->status != ModelObjectStatus::New) {
             // Update the ModelObject instance, possibly invalidate the linked PrintObjects.
             assert(it_status->status == ModelObjectStatus::Old || it_status->status == ModelObjectStatus::Moved);
-            const ModelObject &model_object_new       = *model.objects[idx_model_object];
+            const ModelObject &model_object_new       = model.objects()[idx_model_object];
             it_print_object_status = print_object_status.lower_bound(PrintObjectStatus(model_object.id()));
             if (it_print_object_status != print_object_status.end() && it_print_object_status->id != model_object.id())
                 it_print_object_status = print_object_status.end();
@@ -834,7 +878,7 @@ bool SLAPrint::invalidate_state_by_config_options(const std::vector<t_config_opt
         "relative_correction_y"sv,
         "relative_correction_z"sv,
         "absolute_correction"sv,
-        "first_layer_size_compensation"sv,
+        "sla_first_layer_size_compensation"sv,
         "elefant_foot_min_width"sv,
         "gamma_correction"sv,
     };
@@ -880,14 +924,14 @@ bool SLAPrint::invalidate_state_by_config_options(const std::vector<t_config_opt
         "material_ow_branchingsupport_head_front_diameter"sv,
         "material_ow_branchingsupport_head_penetration"sv,
         "material_ow_branchingsupport_head_width"sv,
-        "material_ow_first_layer_size_compensation"sv,
+        "material_ow_sla_first_layer_size_compensation"sv,
         "material_ow_support_points_density_relative"sv,
         "material_ow_relative_correction_x"sv,
         "material_ow_relative_correction_y"sv,
         "material_ow_relative_correction_z"sv,
         "thumbnails"sv,
         "thumbnails_color"sv,
-        "thumbnails_custom_color"sv,
+        "thumbnail_color_mode"sv,
         "thumbnails_end_file"sv,
         "thumbnails_tag_format"sv,
         "thumbnails_with_bed"sv,
@@ -1250,21 +1294,20 @@ DynamicConfig SLAPrintStatistics::placeholders()
     return config;
 }
 
+// Apply the print statistics to the stem of an output path; a variable that the statistics do not hold throws a PlaceholderParserError that cites the template line and the variable, instead of
+// keeping the variable in the name.
 std::string SLAPrintStatistics::finalize_output_path(const std::string &path_in) const
 {
-    std::string final_path;
+    const boost::filesystem::path path(path_in);
+    const DynamicConfig cfg = this->config();
+    const PlaceholderParser pp;
     try {
-        boost::filesystem::path path(path_in);
-        DynamicConfig cfg = this->config();
-        PlaceholderParser pp;
-        std::string new_stem = pp.process(path.stem().string(), 0, &cfg);
-        final_path = (path.parent_path() / (new_stem + path.extension().string())).string();
+        const std::string new_stem = pp.process(path.stem().string(), 0, &cfg);
+        return (path.parent_path() / (new_stem + path.extension().string())).string();
+    } catch (const PlaceholderParserError &error) {
+        throw PlaceholderParserError(_u8L("Cannot apply the print statistics to the export file name (output_filename_format):") +
+                                     "\n" + error.what());
     }
-    catch (const std::exception &ex) {
-        BOOST_LOG_TRIVIAL(error) << "Failed to apply the print statistics to the export file name: " << ex.what();
-        final_path = path_in;
-    }
-    return final_path;
 }
 
 void SLAPrint::StatusReporter::operator()(SLAPrint &         p,

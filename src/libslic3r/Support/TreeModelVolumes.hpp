@@ -1,7 +1,13 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Vojtěch Bubník @bubnikv, Oleksandra Iushchenko @YuSanka
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#ifndef slic3r_TreeModelVolumes_hpp
+#define slic3r_TreeModelVolumes_hpp
+
 // Tree supports by Thomas Rahm, losely based on Tree Supports by CuraEngine.
 // Original source of Thomas Rahm's tree supports:
 // https://github.com/ThomasRahm/CuraEngine
@@ -10,19 +16,21 @@
 // Copyright (c) 2021 Ultimaker B.V.
 // CuraEngine is released under the terms of the AGPLv3 or higher.
 
-#ifndef slic3r_TreeModelVolumes_hpp
-#define slic3r_TreeModelVolumes_hpp
 
+#include <cassert>
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
-#include <unordered_map>
+#include <optional>
+#include <utility>
+#include <vector>
 
-#include <boost/functional/hash.hpp>
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
 
 #include "TreeSupportCommon.hpp"
-
-#include "../Point.hpp"
-#include "../Polygon.hpp"
-#include "../PrintConfig.hpp"
 
 namespace Slic3r
 {
@@ -34,8 +42,8 @@ namespace FFFTreeSupport
 {
 
 static constexpr const double  SUPPORT_TREE_EXPONENTIAL_FACTOR = 1.5;
-static constexpr const coord_t SUPPORT_TREE_EXPONENTIAL_THRESHOLD = scaled<coord_t>(1. * SUPPORT_TREE_EXPONENTIAL_FACTOR);
-static constexpr const coord_t SUPPORT_TREE_COLLISION_RESOLUTION = scaled<coord_t>(0.5);
+static constexpr const coord_t SUPPORT_TREE_EXPONENTIAL_THRESHOLD = scale_i(1. * SUPPORT_TREE_EXPONENTIAL_FACTOR);
+static constexpr const coord_t SUPPORT_TREE_COLLISION_RESOLUTION = scale_i(0.5);
 static constexpr const bool    SUPPORT_TREE_AVOID_SUPPORT_BLOCKER = true;
 
 class TreeModelVolumes

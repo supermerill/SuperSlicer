@@ -7,12 +7,15 @@
 
 #include "SceneBuilder.hpp"
 
+#include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/PointUtils.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
 #include "libslic3r/SLAPrint.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
 
 #include "Core/ArrangeItemTraits.hpp"
-#include "Geometry/ConvexHull.hpp"
 
 namespace Slic3r { namespace arr2 {
 
@@ -24,7 +27,7 @@ coord_t get_skirt_inset(const Print &fffprint)
     if (!fffprint.objects().empty() && fffprint.has_skirt()) {
         float max_skirt_width = 0;
         float max_skirt_spacing = 0;
-        for (unsigned int extruder_id : fffprint.object_extruders()) {
+        for (extruder_index_t extruder_id : fffprint.object_extruders()) {
             Flow   flow = fffprint.skirt_flow(extruder_id);
             max_skirt_width = std::max(max_skirt_width, flow.width());
             max_skirt_spacing = std::max(max_skirt_spacing, flow.spacing());
@@ -34,7 +37,7 @@ coord_t get_skirt_inset(const Print &fffprint)
                       + fffprint.config().skirt_distance.value;
     }
 
-    return scaled(skirt_inset);
+    return scale_i(skirt_inset);
 }
 
 // to compute the max brim, to be sure the brim won't go out of the bed.
@@ -42,22 +45,23 @@ coord_t brim_offset(const PrintObject &po)
 {
     // note: in superslicer, brim_separation is deduced from brim_width
     //   while it's added in prusaslicer
-    const float    brim_separation = po.config().brim_separation.value;
+    const ConfigOptionFloat *brim_separation_option = po.config().option<ConfigOptionFloat>("brim_separation");
+    const float    brim_separation = float(brim_separation_option != nullptr ? brim_separation_option->value : 0.);
     const float    brim_width      = po.config().brim_width.value;
     const bool     has_outer_brim  = po.config().brim_width.value > 0
                                   && brim_separation < brim_width;
 
     // How wide is the brim? (in scaled units)
-    return has_outer_brim ? scaled(brim_width /*+ brim_separation*/) : 0;
+    return has_outer_brim ? scale_i(brim_width /*+ brim_separation*/) : 0;
 }
 
 size_t model_instance_count (const Model &m)
 {
-    return std::accumulate(m.objects.begin(),
-                           m.objects.end(),
+    return std::accumulate(m.objects().begin(),
+                           m.objects().end(),
                            size_t(0),
-                           [](size_t s, const Slic3r::ModelObject *mo) {
-                               return s + mo->instances.size();
+                           [](size_t s, const Slic3r::ModelObject &mo) {
+                               return s + mo.instances.size();
                            });
 }
 
@@ -165,11 +169,8 @@ void SceneBuilder::set_brim_and_skirt()
 
     m_brims_offs = 0;
 
-    for (const PrintObject *po : m_fff_print->objects()) {
-        if (po) {
-            m_brims_offs = std::max(m_brims_offs, brim_offset(*po));
-        }
-    }
+    for (const PrintObject &po : m_fff_print->objects())
+        m_brims_offs = std::max(m_brims_offs, brim_offset(po));
 
     m_skirt_offs = get_skirt_inset(*m_fff_print);
 
@@ -385,9 +386,9 @@ Transform3d GridStriderVBedHandler::get_physical_bed_trafo(int bed_idx) const
 
 FixedSelection::FixedSelection(const Model &m) : m_wp{true}
 {
-    m_seldata.resize(m.objects.size());
-    for (size_t i = 0; i < m.objects.size(); ++i) {
-        m_seldata[i].resize(m.objects[i]->instances.size(), true);
+    m_seldata.resize(m.objects().size());
+    for (size_t i = 0; i < m.objects().size(); ++i) {
+        m_seldata[i].resize(m.objects()[i].instances.size(), true);
     }
 }
 
@@ -554,7 +555,7 @@ template<class Self, class Fn>
 void ArrangeableSlicerModel::for_each_arrangeable_(Self &&self, Fn &&fn)
 {
     InstPos pos;
-    for (auto *obj : self.m_model->objects) {
+    for (auto *obj : self.m_model->object_ptrs()) {
         for (auto *inst : obj->instances) {
             ArrangeableModelInstance ainst{inst, self.m_vbed_handler.get(), self.m_selmask.get(), pos};
             fn(ainst);
@@ -598,7 +599,7 @@ template<class Self, class Fn>
 void ArrangeableSLAPrint::for_each_arrangeable_(Self &&self, Fn &&fn)
 {
     InstPos pos;
-    for (auto *obj : self.m_model->objects) {
+    for (auto *obj : self.m_model->object_ptrs()) {
         for (auto *inst : obj->instances) {
             ArrangeableModelInstance ainst{inst, self.m_vbed_handler.get(),
                                            self.m_selmask.get(), pos};
@@ -857,7 +858,7 @@ ObjectID DuplicableModel::add_arrangeable(const ObjectID &prototype_id)
 
 void DuplicableModel::apply_duplicates()
 {
-    for (ModelObject *o : m_model->objects) {
+    for (ModelObject *o : m_model->object_ptrs()) {
         // make a copy of the pointers in order to avoid recursion
         // when appending their copies
         ModelInstancePtrs instances = o->instances;
@@ -889,7 +890,7 @@ ExPolygons ArrangeableFullModel<Mdl, Dup, VBH>::full_outline() const
     transl.translate(to_3d(m_dup->tr, 0.));
     Transform3d trafo = transl* Eigen::AngleAxisd(m_dup->rot, Vec3d::UnitZ());
 
-    for (auto *mo : m_mdl->objects) {
+    for (auto *mo : m_mdl->object_ptrs()) {
         for (auto *mi : mo->instances) {
             auto expolys = arr2::extract_full_outline(*mi, trafo);
             std::move(expolys.begin(), expolys.end(), std::back_inserter(ret));
@@ -908,7 +909,7 @@ Polygon ArrangeableFullModel<Mdl, Dup, VBH>::convex_outline() const
     transl.translate(to_3d(m_dup->tr, 0.));
     Transform3d trafo = transl* Eigen::AngleAxisd(m_dup->rot, Vec3d::UnitZ());
 
-    for (auto *mo : m_mdl->objects) {
+    for (auto *mo : m_mdl->object_ptrs()) {
         for (auto *mi : mo->instances) {
             ret.emplace_back(arr2::extract_convex_outline(*mi, trafo));
         }

@@ -1,20 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2022 Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_Semver_hpp_
 #define slic3r_Semver_hpp_
 
-#include <string>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
-#include <optional>
+#include <string>
+
 #include <boost/format.hpp>
 
-#include "semver/semver.h"
-
 #include "Exception.hpp"
+#include "semver/semver.h"
 
 namespace Slic3r {
 
@@ -35,7 +39,7 @@ public:
 	{
 		semver_free(&ver);
 		ver.counter_size = 4;
-		ver.counters = new int[4];
+		ver.counters = allocate_counters(4);
 		ver.counters[0] = major;
 		ver.counters[1] = minor;
 		ver.counters[2] = counter;
@@ -49,7 +53,7 @@ public:
 	{
 		semver_free(&ver);
 		ver.counter_size = 4;
-		ver.counters = new int[4];
+		ver.counters = allocate_counters(4);
 		ver.counters[0] = major;
 		ver.counters[1] = minor;
 		ver.counters[2] = counter;
@@ -68,8 +72,13 @@ public:
 		parsed->ver = semver_zero();
 	}
 
+	// Parse the entire string into a Semver that owns its fields, or return std::nullopt on failure
+	// (including any embedded NUL).
 	static std::optional<Semver> parse(const std::string &str)
 	{
+		// The C parser would accept a valid prefix ending at an embedded NUL.
+		if (str.find('\0') != std::string::npos)
+			return std::nullopt;
 		semver_t ver = semver_zero();
 		if (::semver_parse(str.c_str(), &ver) == 0) {
 			return Semver(ver);
@@ -82,7 +91,7 @@ public:
 
 	static const Semver inf()
 	{
-		semver_t ver = { new int[4], 4, nullptr, nullptr };
+		semver_t ver = { allocate_counters(4), 4, nullptr, nullptr };
 		for (int i = 0; i < ver.counter_size; i++)
 			ver.counters[i] = std::numeric_limits<int>::max();
 		return Semver(ver);
@@ -90,7 +99,7 @@ public:
 
 	static const Semver invalid()
 	{
-		semver_t ver = { new int[1], 1, nullptr, nullptr };
+		semver_t ver = { allocate_counters(1), 1, nullptr, nullptr };
 		ver.counters[0] = -1;
 		return Semver(ver);
 	}
@@ -200,6 +209,14 @@ public:
 	//Semver operator-(const Counter& b) const { Semver res(*this); return res -= b; }
 	//Semver operator-(const Patch& b) const { Semver res(*this); return res -= b; }
 
+    Semver no_patch() const{
+        Semver no_patch_ver = *this;
+        no_patch_ver.set_patch(0);
+        no_patch_ver.set_prerelease(std::nullopt);
+        no_patch_ver.set_metadata(std::nullopt);
+        return no_patch_ver;
+    }
+
 	// Stream output
 	friend std::ostream& operator<<(std::ostream& os, const Semver &self) {
 		os << self.to_string();
@@ -212,6 +229,15 @@ private:
 
 	static semver_t semver_zero() { return { nullptr, 0, nullptr, nullptr }; }
 	static char * strdup(const std::string &str) { return ::semver_strdup(str.data()); }
+
+	// Allocates counters that semver_free() releases with free(), or throws std::bad_alloc.
+	static int *allocate_counters(std::size_t count)
+	{
+		int *counters = static_cast<int *>(std::malloc(count * sizeof(int)));
+		if (counters == nullptr)
+			throw std::bad_alloc();
+		return counters;
+	}
 };
 
 

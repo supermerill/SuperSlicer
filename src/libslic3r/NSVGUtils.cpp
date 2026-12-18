@@ -1,13 +1,20 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2022 Filip Sykala @Jony01
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "NSVGUtils.hpp"
+
 #include <array>
+
+#include "nanosvg/nanosvg.h"
+
+#include <boost/nowide/fstream.hpp>
+#include <boost/nowide/iostream.hpp>
+
 #include <charconv> // to_chars
 
-#include <boost/nowide/iostream.hpp>
-#include <boost/nowide/fstream.hpp>
 #include "ClipperUtils.hpp"
 #include "Emboss.hpp" // heal for shape
 
@@ -72,9 +79,10 @@ Polygons to_polygons(const NSVGimage &image, const NSVGLineParams &param)
         if (shape->fill.type == NSVG_PAINT_NONE)
             continue;
         const LinesPath lines_path = linearize_path(shape->paths, param);
-        polygons_append(result, lines_path.polygons);
+        // Paths may overlap until they are healed: polygons_append() is only for separate islands.
+        append(result, lines_path.polygons);
         // close polyline to create polygon
-        polygons_append(result, to_polygons(lines_path.polylines));        
+        append(result, to_polygons(lines_path.polylines));
     }
     return result;
 }
@@ -127,7 +135,10 @@ NSVGimage *init_image(EmbossShape::SvgFile &svg_file){
         return svg_file.image.get();
 
     if (svg_file.file_data == nullptr) {
-        // chech if path is known
+        // A 3MF-referenced SVG comes from the archive; do not read a local path.
+        if (!svg_file.path_in_3mf.empty())
+            return nullptr;
+        // check if path is known
         if (svg_file.path.empty())
             return nullptr;
         svg_file.file_data = read_from_disk(svg_file.path);
@@ -382,8 +393,8 @@ HealedExPolygons fill_to_expolygons(const LinesPath &lines_path, const NSVGshape
 {
     Polygons fill = lines_path.polygons; // copy
 
-    // close polyline to create polygon
-    polygons_append(fill, to_polygons(lines_path.polylines));
+    // close polyline to create polygon; it may overlap the closed paths until heal_polygons() below
+    append(fill, to_polygons(lines_path.polylines));
     if (fill.empty())
         return {};
 
@@ -537,7 +548,8 @@ HealedExPolygons stroke_to_expolygons(const LinesPath &lines_path, const NSVGsha
         result = offset(dashes, stroke_width / 2, join_type, mitter, end_type);
     } else {
         result = contour_to_polygons(lines_path.polygons, stroke_width, join_type, mitter);
-        polygons_append(result, offset(lines_path.polylines, stroke_width / 2, join_type, mitter, end_type));    
+        // The strokes may overlap until heal_polygons() below.
+        append(result, offset(lines_path.polylines, stroke_width / 2, join_type, mitter, end_type));
     }
 
     bool is_non_zero = true;

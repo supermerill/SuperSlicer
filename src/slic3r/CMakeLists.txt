@@ -102,6 +102,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/Gizmos/GLGizmoHollow.hpp
     GUI/Gizmos/GLGizmoPainterBase.cpp
     GUI/Gizmos/GLGizmoPainterBase.hpp
+    GUI/Gizmos/GLGizmoGenericFacetPainting.cpp
+    GUI/Gizmos/GLGizmoGenericFacetPainting.hpp
     GUI/Gizmos/GLGizmoSeam.cpp
     GUI/Gizmos/GLGizmoSeam.hpp
     GUI/Gizmos/GLGizmoSimplify.cpp
@@ -126,6 +128,12 @@ set(SLIC3R_GUI_SOURCES
     GUI/GCodeViewer.cpp    
     GUI/Preferences.cpp
     GUI/Preferences.hpp
+    GUI/PluginConfigDialog.cpp
+    GUI/PluginConfigDialog.hpp
+    GUI/PluginUpdateDialog.cpp
+    GUI/PluginUpdateDialog.hpp
+    GUI/RepositoryUpdatesDialogBase.cpp
+    GUI/RepositoryUpdatesDialogBase.hpp
     GUI/PresetHints.cpp
     GUI/PresetHints.hpp
     GUI/GUI.cpp
@@ -202,6 +210,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/wxExtensions.hpp
     GUI/ExtruderSequenceDialog.cpp
     GUI/ExtruderSequenceDialog.hpp
+    GUI/ExportInputsDialog.cpp
+    GUI/ExportInputsDialog.hpp
     GUI/WipeTowerDialog.cpp
     GUI/WipeTowerDialog.hpp
     GUI/RammingChart.cpp
@@ -224,8 +234,8 @@ set(SLIC3R_GUI_SOURCES
     Config/Snapshot.hpp
     Config/Version.cpp
     Config/Version.hpp    
-    Utils/ASCIIFolding.cpp
-    Utils/ASCIIFolding.hpp
+    Utils/PresetUpdater.cpp
+    Utils/PresetUpdater.hpp
     Utils/Serial.cpp
     Utils/Serial.hpp
     GUI/ConfigWizard.cpp
@@ -235,6 +245,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/MsgDialog.hpp
     GUI/UpdateDialogs.cpp
     GUI/UpdateDialogs.hpp
+    GUI/UpdaterErrorMessages.cpp
+    GUI/UpdaterErrorMessages.hpp
     GUI/FirmwareDialog.cpp
     GUI/FirmwareDialog.hpp
     GUI/PrintHostDialogs.cpp
@@ -266,6 +278,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/Jobs/NotificationProgressIndicator.cpp
     GUI/Jobs/ThreadSafeQueue.hpp
     GUI/Jobs/SLAImportDialog.hpp
+    GUI/Jobs/OrientJob.cpp
+    GUI/Jobs/OrientJob.hpp
     # GUI/ProgressStatusBar.hpp
     # GUI/ProgressStatusBar.cpp
     GUI/Mouse3DController.cpp
@@ -328,8 +342,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/DownloaderFileGet.hpp
     Utils/AppUpdater.cpp
     Utils/AppUpdater.hpp
-    Utils/Http.cpp
-    Utils/Http.hpp
+    Utils/HttpErrorMessages.cpp
+    Utils/HttpErrorMessages.hpp
     Utils/FixModelByWin10.cpp
     Utils/FixModelByWin10.hpp
     Utils/Moonraker.cpp
@@ -354,8 +368,6 @@ set(SLIC3R_GUI_SOURCES
     Utils/PrintHost.hpp
     Utils/Bonjour.cpp
     Utils/Bonjour.hpp
-    Utils/PresetUpdater.cpp
-    Utils/PresetUpdater.hpp
     Utils/Process.cpp
     Utils/Process.hpp
     Utils/RaycastManager.cpp

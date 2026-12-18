@@ -17,561 +17,73 @@
 ///|/ Copyright (c) 2011 Richard Goodwin
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+/*
+Print represents one FFF slicing job. It owns the applied configuration, sliced
+objects and processing state. Applying a model updates that state and marks
+affected results for recomputation; the pipeline then produces geometry, a
+printing plan and the G-code used by the preview. Exporting a file consumes
+those results rather than transferring ownership of the sliced objects.
+
+The model describes source geometry and placements. PrintObject holds the
+corresponding sliced data; the printing plan places generated extrusion paths
+in print order. Placement checks and measured statistics serve different parts
+of that lifecycle and must not be confused with generated geometry.
+
+Print owns effective configuration, sliced objects and pipeline state. Its
+placement checks borrow model instances and use config-derived square tower
+envelopes; instance-tower offsets follow model translation, not rotation.
+Tool ordering supports preview ticks and legacy export. Statistics store
+measured totals including the wipe-tower share for sidebar and placeholders.
+Validation includes print-level setting requirements on selected providers.
+*/
 #ifndef slic3r_Print_hpp_
 #define slic3r_Print_hpp_
 
-#include "Fill/FillAdaptive.hpp"
-#include "Fill/FillLightning.hpp"
-#include "PrintBase.hpp"
-
-#include "BoundingBox.hpp"
-#include "ExtrusionEntityCollection.hpp"
-#include "Flow.hpp"
-#include "Point.hpp"
-#include "Slicing.hpp"
-#include "SupportSpotsGenerator.hpp"
-#include "TriangleMeshSlicer.hpp"
-#include "Surface.hpp"
-#include "GCode/ToolOrdering.hpp"
-#include "GCode/WipeTower.hpp"
-#include "GCode/ThumbnailData.hpp"
-#include "MultiMaterialSegmentation.hpp"
-
-#include "libslic3r.h"
-
-#include <Eigen/Geometry>
-
 #include <atomic>
+#include <cstdint>
 #include <ctime>
 #include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
-#include <tcbspan/span.hpp>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "DataTreeFwd.hpp"
+#include "ExtrusionEntityCollection.hpp"
+#include "Flow.hpp"
+#include "GCode/ThumbnailData.hpp"
+#include "GCode/ToolOrdering.hpp"
+#include "libslic3r.h"
+#include "Point.hpp"
+#include "PluginProperty.hpp"
+#include "PrintBase.hpp"
+#include "Config/FFFPrintConfig.hpp"
+#include "PrintRecords.hpp"
+#include "Api/host/ExportInputs.hpp"
+#include "Api/plugin/c/slic3r_slicing_step.h"
+#include "Steps/PipelineProgress.hpp"
 
 namespace Slic3r {
 
 class GCodeGenerator;
+class Plugin;
 struct GCodeProcessorResult;
-class Layer;
-class ModelObject;
-class Print;
-class PrintObject;
-class SupportLayer;
-
-namespace FillAdaptive {
-    struct Octree;
-    struct OctreeDeleter;
-    using OctreePtr = std::unique_ptr<Octree, OctreeDeleter>;
-}; // namespace FillAdaptive
-
-namespace FillLightning {
-    class Generator;
-    struct GeneratorDeleter;
-    using GeneratorPtr = std::unique_ptr<Generator, GeneratorDeleter>;
-}; // namespace FillLightning
-
-
-// Print step IDs for keeping track of the print state.
-// The Print steps are applied in this order.
-enum PrintStep : uint8_t {
-    psWipeTower,
-    // Ordering of the tools on PrintObjects for a multi-material print.
-    // psToolOrdering is a synonym to psWipeTower, as the Wipe Tower calculates and modifies the ToolOrdering,
-    // while if printing without the Wipe Tower, the ToolOrdering is calculated as well.
-    psToolOrdering = psWipeTower,
-    psAlertWhenSupportsNeeded,
-    psSkirtBrim,
-    // Last step before G-code export, after this step is finished, the initial extrusion path preview
-    // should be refreshed.
-    psSlicingFinished = psSkirtBrim,
-    psGCodeExport,
-   //TODO: psGCodeLoader (for params that are only used for time display and such)
-    psCount,
-};
-
-enum PrintObjectStep : uint8_t {
-    posSlice,
-    posPerimeters,
-    posPrepareInfill,
-    posInfill,
-    posIroning,
-    posSupportSpotsSearch,
-    posSupportMaterial, 
-    posEstimateCurledExtrusions,
-    posCalculateOverhangingPerimeters,
-    posSimplifyPath, // simplify &  arc fitting from BBS
-    posCount,
-};
-
-/**
-* order:
-*            m_objects[idx]->make_perimeters();
-*                   -> slice()
-*                   -> make_perimeters()
-*            m_objects[idx]->infill();
-*            m_objects[idx]->ironing();
-*            obj->generate_support_spots();
-*            psAlertWhenSupportsNeeded
-*            obj.generate_support_material();
-*            obj.estimate_curled_extrusions();
-*            obj.calculate_overhanging_perimeters();
-*            _make_wipe_tower();
-*            _make_skirt();
-*            make_brim();
-*            simplify_extrusion_path();
-* 
-*           then export_gcode();
-* */
-
-// step % for starting this step
-inline std::map<PrintObjectStep, int> objectstep_2_percent = {{PrintObjectStep::posSlice, 0},
-                                                       {PrintObjectStep::posPerimeters, 10},
-                                                       {PrintObjectStep::posPrepareInfill, 20},
-                                                       {PrintObjectStep::posInfill, 30},
-                                                       {PrintObjectStep::posIroning, 40},
-                                                       {PrintObjectStep::posSupportSpotsSearch, 45},
-                                                       {PrintObjectStep::posSupportMaterial, 50},
-                                                       {PrintObjectStep::posEstimateCurledExtrusions, 60},
-                                                       {PrintObjectStep::posCalculateOverhangingPerimeters, 65},
-                                                       {PrintObjectStep::posSimplifyPath, 80},
-                                                       {PrintObjectStep::posCount, 85}};
-
-inline std::map<PrintStep, int> printstep_2_percent = {
-    {PrintStep::psAlertWhenSupportsNeeded, 45},
-    {PrintStep::psSkirtBrim, 70},
-    {PrintStep::psWipeTower, 75},
-    {PrintStep::psGCodeExport, 85},
-    {PrintStep::psCount, 100},
-};
-// A PrintRegion object represents a group of volumes to print
-// sharing the same config (including the same assigned extruder(s))
-class PrintRegion
-{
-public:
-    PrintRegion() = default;
-    PrintRegion(const PrintRegionConfig &config);
-    PrintRegion(const PrintRegionConfig &config, const size_t config_hash, int print_object_region_id = -1) : m_config(config), m_config_hash(config_hash), m_print_object_region_id(print_object_region_id) {}
-    PrintRegion(PrintRegionConfig &&config);
-    PrintRegion(PrintRegionConfig &&config, const size_t config_hash, int print_object_region_id = -1) : m_config(std::move(config)), m_config_hash(config_hash), m_print_object_region_id(print_object_region_id) {}
-    ~PrintRegion() = default;
-
-// Methods NOT modifying the PrintRegion's state:
-public:
-    const PrintRegionConfig&    config() const throw() { return m_config; }
-    size_t                      config_hash() const throw() { return m_config_hash; }
-    // Identifier of this PrintRegion in the list of Print::m_print_regions.
-    int                         print_region_id() const throw() { return m_print_region_id; }
-    int                         print_object_region_id() const throw() { return m_print_object_region_id; }
-	// 1-based extruder identifier for this region and role.
-    uint16_t 				    extruder(FlowRole role, const PrintObject& object) const;
-    Flow                        flow(const PrintObject &object, FlowRole role, double layer_height, size_t layer_id) const;
-    float                       width(FlowRole role, bool first_layer, const PrintObject& object) const;
-    // Average diameter of nozzles participating on extruding this region.
-    coordf_t                    nozzle_dmr_avg(const PrintConfig &print_config) const;
-
-    // Collect 0-based extruder indices used to print this region's object.
-	void                        collect_object_printing_extruders(const Print& print, std::set<uint16_t> &object_extruders) const;
-	static void                 collect_object_printing_extruders(const PrintConfig &print_config, const PrintObjectConfig &object_config, const PrintRegionConfig &region_config, std::set<uint16_t> &object_extruders);
-
-// Methods modifying the PrintRegion's state:
-public:
-    void                        set_config(const PrintRegionConfig &config) { m_config = config; m_config_hash = m_config.hash(); }
-    void                        set_config(PrintRegionConfig &&config) { m_config = std::move(config); m_config_hash = m_config.hash(); }
-    void                        config_apply_only(const ConfigBase &other, const t_config_option_keys &keys, bool ignore_nonexistent = false) 
-                                        { m_config.apply_only(other, keys, ignore_nonexistent); m_config_hash = m_config.hash(); }
-private:
-    friend Print;
-    friend void print_region_ref_inc(PrintRegion&);
-    friend void print_region_ref_reset(PrintRegion&);
-    friend int  print_region_ref_cnt(const PrintRegion&);
-
-    PrintRegionConfig  m_config;
-    size_t             m_config_hash;
-    int                m_print_region_id { -1 };
-    int                m_print_object_region_id { -1 };
-    int                m_ref_cnt { 0 };
-};
-
-inline bool operator==(const PrintRegion &lhs, const PrintRegion &rhs) { return lhs.config_hash() == rhs.config_hash() && lhs.config() == rhs.config(); }
-inline bool operator!=(const PrintRegion &lhs, const PrintRegion &rhs) { return ! (lhs == rhs); }
-
-// For const correctness: Wrapping a vector of non-const pointers as a span of const pointers.
-template<class T>
-using SpanOfConstPtrs           = tcb::span<const T* const>;
-
-using LayerPtrs                 = std::vector<Layer*>;
-using SupportLayerPtrs          = std::vector<SupportLayer*>;
-
-class BoundingBoxf3;        // TODO: for temporary constructor parameter
-
-// Single instance of a PrintObject.
-// As multiple PrintObjects may be generated for a single ModelObject (their instances differ in rotation around Z),
-// ModelObject's instancess will be distributed among these multiple PrintObjects.
-struct PrintInstance
-{
-    // Parent PrintObject
-    PrintObject 		*print_object;
-    // Source ModelInstance of a ModelObject, for which this print_object was created.
-	const ModelInstance *model_instance;
-	// Shift of this instance's center into the world coordinates.
-	Point 				 shift;
-};
-
-typedef std::vector<PrintInstance> PrintInstances;
-
-class PrintObjectRegions
-{
-public:
-    // Bounding box of a ModelVolume transformed into the working space of a PrintObject, possibly
-    // clipped by a layer range modifier.
-    // Only Eigen types of Nx16 size are vectorized. This bounding box will not be vectorized.
-    static_assert(sizeof(Eigen::AlignedBox<float, 3>) == 24, "Eigen::AlignedBox<float, 3> is not being vectorized, thus it does not need to be aligned");
-    using BoundingBox = Eigen::AlignedBox<float, 3>;
-    struct VolumeExtents {
-        ObjectID             volume_id;
-        BoundingBox          bbox;
-    };
-
-    struct VolumeRegion
-    {
-        // ID of the associated ModelVolume.
-        const ModelVolume   *model_volume { nullptr };
-        // Index of a parent VolumeRegion.
-        int                  parent { -1 };
-        // Pointer to PrintObjectRegions::all_regions, null for a negative volume.
-        PrintRegion         *region { nullptr };
-        // Pointer to VolumeExtents::bbox.
-        const BoundingBox   *bbox { nullptr };
-        // To speed up merging of same regions.
-        const VolumeRegion  *prev_same_region { nullptr };
-    };
-
-    struct PaintedRegion
-    {
-        // 1-based extruder identifier.
-        unsigned int     extruder_id;
-        // Index of a parent VolumeRegion.
-        int              parent { -1 };
-        // Pointer to PrintObjectRegions::all_regions.
-        PrintRegion     *region { nullptr };
-    };
-
-    // One slice over the PrintObject (possibly the whole PrintObject) and a list of ModelVolumes and their bounding boxes
-    // possibly clipped by the layer_height_range.
-    struct LayerRangeRegions
-    {
-        t_layer_height_range        layer_height_range;
-        // Config of the layer range, null if there is just a single range with no config override.
-        // Config is owned by the associated ModelObject.
-        const DynamicPrintConfig*   config { nullptr };
-        // Volumes sorted by ModelVolume::id().
-        std::vector<VolumeExtents>  volumes;
-
-        // Sorted in the order of their source ModelVolumes, thus reflecting the order of region clipping, modifier overrides etc.
-        std::vector<VolumeRegion>   volume_regions;
-        std::vector<PaintedRegion>  painted_regions;
-
-        bool has_volume(const ObjectID id) const {
-            auto it = lower_bound_by_predicate(this->volumes.begin(), this->volumes.end(), [id](const VolumeExtents &l) { return l.volume_id < id; });
-            return it != this->volumes.end() && it->volume_id == id;
-        }
-    };
-
-    struct GeneratedSupportPoints{
-        Transform3d object_transform; // for frontend object mapping
-        SupportSpotsGenerator::SupportPoints support_points;
-        SupportSpotsGenerator::PartialObjects partial_objects;
-    };
-
-    std::vector<std::unique_ptr<PrintRegion>>   all_regions;
-    std::vector<LayerRangeRegions>              layer_ranges;
-    // Transformation of this ModelObject into one of the associated PrintObjects (all PrintObjects derived from a single modelObject differ by a Z rotation only).
-    // This transformation is used to calculate VolumeExtents.
-    Transform3d                                 trafo_bboxes;
-    std::vector<ObjectID>                       cached_volume_ids;
-
-    std::optional<GeneratedSupportPoints> generated_support_points;
-
-    void ref_cnt_inc() { ++ m_ref_cnt; }
-    void ref_cnt_dec() { if (-- m_ref_cnt == 0) delete this; }
-    void clear() {
-        all_regions.clear();
-        layer_ranges.clear();
-        cached_volume_ids.clear();
-    }
-
-private:
-    friend class PrintObject;
-    // Number of PrintObjects generated from the same ModelObject and sharing the regions.
-    // ref_cnt could only be modified by the main thread, thus it does not need to be atomic.
-    size_t                                      m_ref_cnt{ 0 };
-};
-
-class PrintObject : public PrintObjectBaseWithState<Print, PrintObjectStep, posCount>
-{
-private: // Prevents erroneous use by other classes.
-    typedef PrintObjectBaseWithState<Print, PrintObjectStep, posCount> Inherited;
-
-public:
-    // Size of an object: XYZ in scaled coordinates. The size might not be quite snug in XY plane.
-    const Vec3crd&               size() const			{ return m_size; }
-    const PrintObjectConfig&     config() const         { return m_config; }
-    const PrintRegionConfig&     default_region_config(const PrintRegionConfig &from_print) const;
-    auto                         layers() const         { return SpanOfConstPtrs<Layer>(const_cast<const Layer* const* const>(m_layers.data()), m_layers.size()); }
-    auto                         support_layers() const { return SpanOfConstPtrs<SupportLayer>(const_cast<const SupportLayer* const* const>(m_support_layers.data()), m_support_layers.size()); }
-    const Transform3d&           trafo() const          { return m_trafo; }
-    // Trafo with the center_offset() applied after the transformation, to center the object in XY before slicing.
-    Transform3d                  trafo_centered() const 
-        { Transform3d t = this->trafo(); t.pretranslate(Vec3d(- unscale<double>(m_center_offset.x()), - unscale<double>(m_center_offset.y()), 0)); return t; }
-    const PrintInstances&        instances() const      { return m_instances; }
-
-    // Whoever will get a non-const pointer to PrintObject will be able to modify its layers.
-    LayerPtrs&                   layers()               { return m_layers; }
-    SupportLayerPtrs&            edit_support_layers()       { return m_support_layers; }
-
-    // Bounding box is used to align the object infill patterns, and to calculate attractor for the rear seam.
-    // The bounding box may not be quite snug.
-    BoundingBox                  bounding_box() const   { return BoundingBox(Point(- m_size.x() / 2, - m_size.y() / 2), Point(m_size.x() / 2, m_size.y() / 2)); }
-    // Height is used for slicing, for sorting the objects by height for sequential printing and for checking vertical clearence in sequential print mode.
-    // The height is snug.
-    coord_t 				     height() const         { return m_size.z(); }
-    // Centering offset of the sliced mesh from the scaled and rotated mesh of the model.
-    const Point& 			     center_offset() const  { return m_center_offset; }
-
-    bool                         has_brim() const;
-    Polygons                     get_brim_patch(ModelVolumeType brim_type, const PrintInstance *instance = nullptr) const;
-
-    // This is the *total* layer count (including support layers)
-    // this value is not supposed to be compared with Layer::id
-    // since they have different semantics.
-    size_t 			total_layer_count() const { return this->layer_count() + this->support_layer_count(); }
-    size_t 			layer_count() const { return m_layers.size(); }
-    void 			clear_layers();
-    const Layer* 	get_layer(int idx) const { return m_layers[idx]; }
-    Layer* 			get_layer(int idx) 		 { return m_layers[idx]; }
-    // Get a layer exactly at print_z.
-    const Layer*	get_layer_at_printz(coordf_t print_z) const;
-    Layer*			get_layer_at_printz(coordf_t print_z);
-    // Get a layer approximately at print_z.
-    const Layer*	get_layer_at_printz(coordf_t print_z, coordf_t epsilon) const;
-    Layer*			get_layer_at_printz(coordf_t print_z, coordf_t epsilon);
-    // Get the first layer approximately bellow print_z.
-    const Layer*	get_first_layer_bellow_printz(coordf_t print_z, coordf_t epsilon) const;
-    // For sparse infill, get the max spasing avaialable in this object (avaialable after prepare_infill)
-    coord_t         get_sparse_max_spacing() const { return m_max_sparse_spacing; }
-
-    // print_z: top of the layer; slice_z: center of the layer.
-    Layer*          add_layer(int id, coordf_t height, coordf_t print_z, coordf_t slice_z);
-
-    size_t          support_layer_count() const { return m_support_layers.size(); }
-    void            clear_support_layers();
-    const SupportLayer*   get_support_layer(int idx) { return m_support_layers[idx]; }
-    void            add_support_layer(int id, int interface_id, coordf_t height, coordf_t print_z);
-    SupportLayerPtrs::iterator insert_support_layer(SupportLayerPtrs::const_iterator pos, size_t id, size_t interface_id, coordf_t height, coordf_t print_z, coordf_t slice_z);
-    //void            delete_support_layer(int idx);
-    
-    // Initialize the layer_height_profile from the model_object's layer_height_profile, from model_object's layer height table, or from slicing parameters.
-    // Returns true, if the layer_height_profile was changed.
-    static bool     update_layer_height_profile(const ModelObject &model_object, const SlicingParameters &slicing_parameters, std::vector<coordf_t> &layer_height_profile);
-
-    // Collect the slicing parameters, to be used by variable layer thickness algorithm,
-    // by the interactive layer height editor and by the printing process itself.
-    // The slicing parameters are dependent on various configuration values
-    // (layer height, first layer height, raft settings, print nozzle diameter etc).
-    const SlicingParameters&                    slicing_parameters() const { return *m_slicing_params; }
-    static std::shared_ptr<SlicingParameters>   slicing_parameters(const DynamicPrintConfig &full_config, const ModelObject &model_object, float object_max_z);
-
-    size_t                      num_printing_regions() const throw() { assert(m_shared_regions); return m_shared_regions->all_regions.size(); }
-    const PrintRegion&          printing_region(size_t idx) const throw() { assert(m_shared_regions); return *m_shared_regions->all_regions[idx].get(); }
-    //FIXME returing all possible regions before slicing, thus some of the regions may not be slicing at the end.
-    std::vector<std::reference_wrapper<const PrintRegion>> all_regions() const;
-    const PrintObjectRegions*   shared_regions() const throw() { return m_shared_regions; }
-
-    bool                        has_support()           const { return m_config.support_material || m_config.support_material_enforce_layers > 0; }
-    bool                        has_raft()              const { return m_config.raft_layers > 0; }
-    bool                        has_support_material()  const { return this->has_support() || this->has_raft(); }
-    // Checks if the model object is painted using the multi-material painting gizmo.
-    bool                        is_mm_painted()         const { return this->model_object()->is_mm_painted(); }
-
-    // returns 0-based indices of extruders used to print the object (without brim, support and other helper extrusions)
-    std::set<uint16_t>   object_extruders() const;
-    double               get_first_layer_height() const;
-
-    // Called by make_perimeters()
-    void slice();
-
-    // Helpers to slice support enforcer / blocker meshes by the support generator.
-    std::vector<ExPolygons>     slice_support_volumes(const ModelVolumeType model_volume_type) const;
-    std::vector<ExPolygons>     slice_support_blockers() const { return this->slice_support_volumes(ModelVolumeType::SUPPORT_BLOCKER); }
-    std::vector<ExPolygons>     slice_support_enforcers() const { return this->slice_support_volumes(ModelVolumeType::SUPPORT_ENFORCER); }
-
-    // Helpers to project custom facets on slices
-    std::vector<Polygons> project_and_append_custom_facets(bool seam, EnforcerBlockerType type) const;
-
-    /// skirts if done per copy and not per platter
-    const std::optional<ExtrusionEntityCollection>& skirt_first_layer() const { return m_skirt_first_layer; }
-    const ExtrusionEntityCollection& skirt() const { return m_skirt; }
-    const ExtrusionEntityCollection& brim() const { return m_brim; }
-
-protected:
-    // to be called from Print only.
-    friend class Print;
-    friend class PrintBaseWithState<PrintStep, psCount>;
-
-	PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances);
-    ~PrintObject() override {
-        if (m_shared_regions && --m_shared_regions->m_ref_cnt == 0)
-            delete m_shared_regions;
-        clear_layers();
-        clear_support_layers();
-    }
-
-    void                    config_apply(const ConfigBase &other, bool ignore_nonexistent = false) { m_config.apply(other, ignore_nonexistent); }
-    void                    config_apply_only(const ConfigBase &other, const t_config_option_keys &keys, bool ignore_nonexistent = false) { m_config.apply_only(other, keys, ignore_nonexistent); }
-    PrintBase::ApplyStatus  set_instances(PrintInstances &&instances);
-    // Invalidates the step, and its depending steps in PrintObject and Print.
-    bool                    invalidate_step(PrintObjectStep step);
-    // Invalidates all PrintObject and Print steps.
-    bool                    invalidate_all_steps();
-    // Invalidate steps based on a set of parameters changed.
-    // It may be called for both the PrintObjectConfig and PrintRegionConfig.
-    bool                    invalidate_state_by_config_options(
-        const ConfigOptionResolver &old_config, const ConfigOptionResolver &new_config, const std::vector<t_config_option_key> &opt_keys);
-    // If ! m_slicing_params.valid, recalculate.
-    void                    update_slicing_parameters();
-
-    // Called on main thread with stopped or paused background processing to let PrintObject release data for its milestones that were invalidated or canceled.
-    void                    cleanup();
-
-    static PrintObjectConfig object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders);
-
-private:
-    void make_perimeters();
-    void prepare_infill();
-    void clear_fills();
-    void infill();
-    void ironing();
-    void generate_support_spots();
-    void generate_support_material();
-    void estimate_curled_extrusions();
-    void calculate_overhanging_perimeters();
-    void simplify_extrusion_path();
-
-    void slice_volumes();
-    // Has any support (not counting the raft).
-    ExPolygons _shrink_contour_holes(double contour_delta, double default_delta, double convex_delta, const ExPolygons& input) const;
-    void _transform_hole_to_polyholes();
-    void _max_overhang_threshold();
-    ExPolygons _smooth_curves(const ExPolygons &input, const PrintRegionConfig &conf) const;
-    void detect_surfaces_type();
-    void apply_solid_infill_below_layer_area();
-    void process_external_surfaces(bool old);
-    void discover_vertical_shells();
-    void bridge_over_infill();
-    void replaceSurfaceType(SurfaceType st_to_replace, SurfaceType st_replacement, SurfaceType st_under_it);
-    // void clip_fill_surfaces(); //infill_only_where_needed
-    void tag_under_bridge();
-    void discover_horizontal_shells();
-    void clean_surfaces();
-    void combine_infill();
-    void _generate_support_material();
-    void _compute_max_sparse_spacing();
-    std::pair<FillAdaptive::OctreePtr, FillAdaptive::OctreePtr> prepare_adaptive_infill_data(
-        const std::vector<std::pair<const Surface*, float>>& surfaces_w_bottom_z) const;
-    FillLightning::GeneratorPtr prepare_lightning_infill_data();
-
-    // XYZ in scaled coordinates
-    Vec3crd									m_size;
-    PrintObjectConfig                       m_config;
-    // Translation in Z + Rotation + Scaling / Mirroring.
-    Transform3d                             m_trafo = Transform3d::Identity();
-    // Slic3r::Point objects in scaled G-code coordinates
-    std::vector<PrintInstance>              m_instances;
-    // The mesh is being centered before thrown to Clipper, so that the Clipper's fixed coordinates require less bits.
-    // This is the adjustment of the  the Object's coordinate system towards PrintObject's coordinate system.
-    Point                                   m_center_offset;
-
-    // Object split into layer ranges and regions with their associated configurations.
-    // Shared among PrintObjects created for the same ModelObject.
-    PrintObjectRegions                     *m_shared_regions { nullptr };
-
-    std::shared_ptr<SlicingParameters>      m_slicing_params;
-    LayerPtrs                               m_layers;
-    SupportLayerPtrs                        m_support_layers;
-
-    // Ordered collections of extrusion paths to build skirt loops and brim.
-    // have to be duplicated per copy
-    std::optional<ExtrusionEntityCollection> m_skirt_first_layer;
-    ExtrusionEntityCollection               m_skirt;
-    ExtrusionEntityCollection               m_brim;
-
-    // this is set to true when LayerRegion->slices is split in top/internal/bottom
-    // so that next call to make_perimeters() performs a union() before computing loops
-    bool                    				m_typed_slices = false;
-
-    //this setting allow fill_aligned_z to get the max sparse spacing spacing.
-    coord_t                                 m_max_sparse_spacing = 0;
-
-    // pair < adaptive , support>, filled by prepare_adaptive_infill_data() (in bridge_over_infill() in prepare_infill()) and used in infill()
-    std::pair<FillAdaptive::OctreePtr, FillAdaptive::OctreePtr> m_adaptive_fill_octrees;
-    // filled by prepare_lightning_infill_data() (in bridge_over_infill() in prepare_infill()) and used in infill()
-    FillLightning::GeneratorPtr m_lightning_generator;
-};
-
-
-
-struct WipeTowerData
-{
-    // Following section will be consumed by the GCodeGenerator.
-    // Tool ordering of a non-sequential print has to be known to calculate the wipe tower.
-    // Cache it here, so it does not need to be recalculated during the G-code generation.
-    ToolOrdering                                         &tool_ordering;
-    // Cache of tool changes per print layer.
-    std::unique_ptr<std::vector<WipeTower::ToolChangeResult>> priming;
-    std::vector<std::vector<WipeTower::ToolChangeResult>> tool_changes;
-    std::unique_ptr<WipeTower::ToolChangeResult>          final_purge;
-    std::vector<std::pair<float, std::vector<float>>>     used_filament_until_layer;
-    int                                                   number_of_toolchanges;
-
-    // Depth of the wipe tower to pass to GLCanvas3D for exact bounding box:
-    float                                                 depth;
-    std::vector<std::pair<float, float>>                  z_and_depth_pairs;
-    float                                                 brim_width;
-    float                                                 height;
-
-    // Data needed to generate fake extrusions for conflict checking.
-    float                                                 width;
-    float                                                 first_layer_height;
-    float                                                 cone_angle;
-    Vec2d                                                 position;
-    float                                                 rotation_angle;
-
-    void clear() {
-        priming.reset(nullptr);
-        tool_changes.clear();
-        final_purge.reset(nullptr);
-        used_filament_until_layer.clear();
-        number_of_toolchanges = -1;
-        depth = 0.f;
-        z_and_depth_pairs.clear();
-        brim_width = 0.f;
-        height = 0.f;
-        width = 0.f;
-        first_layer_height = 0.f;
-        cone_angle = 0.f;
-        position = Vec2d::Zero();
-        rotation_angle = 0.f;
-    }
-
-private:
-	// Only allow the WipeTowerData to be instantiated internally by Print, 
-	// as this WipeTowerData shares reference to Print::m_tool_ordering.
-	friend class Print;
-	WipeTowerData(ToolOrdering &tool_ordering) : tool_ordering(tool_ordering) { clear(); }
-	WipeTowerData(const WipeTowerData & /* rhs */) = delete;
-	WipeTowerData &operator=(const WipeTowerData & /* rhs */) = delete;
-};
+struct ConflictResult;
+namespace Printing {
+struct PrintingPlan;
+}
+namespace ApiInternal {
+struct PrintAccess;
+}
+namespace Steps {
+enum class Checkpoint : uint8_t;
+}
 
 struct PrintStatistics
 {
@@ -585,41 +97,73 @@ struct PrintStatistics
     double                          total_cost;
     int                             total_toolchanges;
     double                          total_weight;
-    std::vector<std::pair<size_t, double>> color_extruderid_to_used_weight;
     double                          total_wipe_tower_cost;
-    double                          total_wipe_tower_filament;
-    double                          total_wipe_tower_filament_weight;
-    std::vector<unsigned int>       printing_extruders;
-    unsigned int                    initial_extruder_id;
+    double                          total_wipe_tower_filament; // filament length in mm
+    double                          total_wipe_tower_filament_weight; // grams
+    double                          total_wipe_tower_volume; // mm3
+    std::vector<std::pair<size_t, double>> color_extruderid_to_used_weight;
+    std::vector<extruder_index_t>   printing_extruders;
+    extruder_index_t                initial_extruder_id;
     std::string                     initial_filament_type;
     std::string                     printing_filament_types;
-    std::map<size_t, double>        filament_stats; // extruder id -> volume in mm3
-    std::vector<std::pair<double, float>> layer_area_stats; // print_z to area
+    std::map<extruder_index_t, double> filament_stats; // extruder id -> volume in mm3
+    std::vector<std::pair<coord_t, float>> _layer_area_stats; // print_z to area
+
+    // Z-distinct layers of the objects only (the "objects layers count" of the exported statistics).
+    int                             object_layer_count;
+    // Every PrintingLayerGroup of the PrintingPlan, auxiliary layers included (the "total layers count" of the exported statistics).
+    int                             total_layer_count;
+    // True when the Reader saw a positive filament volume extruded with a support or support interface role.
+    bool                            has_support;
 
     std::atomic_bool is_computing_gcode;
+    // Seconds that the Reader attributed to its layer 0 (the moves before the first layer included), 0 when the Reader
+    // gave no layer time. Set with the estimated time, so it is valid exactly when statistics_available is.
+    double                          first_layer_time;
+    // Highest layer print Z of the printing plan in millimeters, without the Z offset; 0 without a plan. A plan fact
+    // published when the G-code is written, valid without a Reader pass (like the two layer counts above).
+    double                          max_print_z;
 
-    // Config with the filled in print statistics.
+    // True only after the Reader result of the current G-code has been fully converted into the measured totals above
+    // (the estimated times, the filament volumes and the first-layer time).
+    // It is the sole signal that the measured values are usable; zero totals never mean "unavailable".
+    std::atomic_bool statistics_available;
+
+    // Copy measured print statistics, including tower shares, into a placeholder config.
     DynamicConfig           config() const;
     // Config with the statistics keys populated with placeholder strings.
     static DynamicConfig    placeholders();
     // Replace the print statistics placeholders in the path.
     std::string             finalize_output_path(const std::string &path_in) const;
 
+    // Reset all measured totals, per-tool values and export-progress state.
     void clear() {
+        estimated_print_time.clear();
+        estimated_print_time_str.clear();
         total_used_filament    = 0.;
         total_extruded_volume  = 0.;
         total_cost             = 0.;
         total_toolchanges      = 0;
         total_weight           = 0.;
-        total_wipe_tower_cost  = 0.;
+        total_wipe_tower_cost = 0.;
         total_wipe_tower_filament = 0.;
         total_wipe_tower_filament_weight = 0.;
-        initial_extruder_id    = 0;
+        total_wipe_tower_volume = 0.;
+        initial_extruder_id    = EXTRUDER_ID_UNKNOWN;
         initial_filament_type.clear();
         printing_filament_types.clear();
         filament_stats.clear();
         printing_extruders.clear();
+        color_extruderid_to_used_filament.clear();
+        color_extruderid_to_used_weight.clear();
+        _layer_area_stats.clear();
+        object_layer_count     = 0;
+        total_layer_count      = 0;
+        has_support            = false;
+        first_layer_time       = 0.;
+        max_print_z            = 0.;
         is_computing_gcode = false;
+        statistics_available = false;
     }
 
     static const std::string FilamentUsedG;
@@ -659,33 +203,23 @@ struct ConflictResult
 
 using ConflictResultOpt = std::optional<ConflictResult>;
 
-using PrintObjectPtrs          = std::vector<PrintObject*>;
-using ConstPrintObjectPtrs     = std::vector<const PrintObject*>;
-
-using PrintRegionPtrs          = std::vector<PrintRegion*>;
-
 // The complete print tray with possibly multiple objects.
-class Print : public PrintBaseWithState<PrintStep, psCount>
+class Print : public PrintBase
 {
 private: // Prevents erroneous use by other classes.
-    typedef PrintBaseWithState<PrintStep, psCount> Inherited;
     // Bool indicates if supports of PrintObject are top-level contour.
     typedef std::pair<PrintObject *, bool>         PrintObjectInfo;
 
 public:
-    Print() {
-        //create config hierachy
-        m_default_object_config.parent = &m_config;
-        m_default_region_config.parent = &m_default_object_config;
-    };
-	virtual ~Print() { this->clear(); }
+    Print();
+    ~Print() override;
 
-	PrinterTechnology	technology() const noexcept override { return ptFFF; }
+    PrinterTechnology	technology() const noexcept override { return ptFFF; }
 
     // Methods, which change the state of Print / PrintObject / PrintRegion.
-    // The following methods are synchronized with process() and export_gcode(),
-    // so that process() and export_gcode() may be called from a background thread.
-    // In case the following methods need to modify data processed by process() or export_gcode(),
+    // The following methods are synchronized with process() and Orchestrator::export_gcode(),
+    // so that slicing and exporting may be called from a background thread.
+    // In case the following methods need to modify data processed by slicing or exporting,
     // a cancellation callback is executed to stop the background processing before the operation.
     void                clear() override;
     bool                empty() const override { return m_objects.empty(); }
@@ -693,107 +227,271 @@ public:
     std::vector<ObjectID> print_object_ids() const override;
 
     ApplyStatus         apply(const Model &model, DynamicPrintConfig config) override;
-    void                set_task(const TaskParams &params) override { PrintBaseWithState<PrintStep, psCount>::set_task_impl(params, m_objects); }
-    void                process() override;
-    void                finalize() override { PrintBaseWithState<PrintStep, psCount>::finalize_impl(m_objects); }
-    void                cleanup() override;
-
-    // Exports G-code into a file name based on the path_template, returns the file path of the generated G-code file.
-    // If preview_data is not null, the preview_data is filled in for the G-code visualization (not used by the command line Slic3r).
-    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    void set_task(const TaskParams &params) override;
+    // Slice the print and prepare tool ordering for preview ticks and legacy export.
+    void process() override;
+    void finalize() override;
 
     // methods for handling state
-    bool                is_step_done(PrintStep step) const { return Inherited::is_step_done(step); }
-    // Returns true if an object step is done on all objects and there's at least one object.    
-    bool                is_step_done(PrintObjectStep step) const;
+    // Canonical pipeline snapshots are copied under state_mutex.
+    bool                is_step_done(slicing_step_t step) const;
+    PrintStateBase::StateWithTimeStamp step_state_with_timestamp(slicing_step_t step) const;
+    PrintStateBase::StateWithWarnings  step_state_with_warnings(slicing_step_t step) const;
     // Returns true if the last step was finished with success.
-    bool                finished() const override { return this->is_step_done(psGCodeExport); }
+    bool                finished() const override { return this->is_step_done(STEP_GCODE); }
 
     bool                has_infinite_skirt() const;
     bool                has_skirt() const;
     bool                has_brim() const;
 
-    // Returns an empty string if valid, otherwise returns an error message.
+    // After apply(), validate placement/settings and selected providers using retained group descriptions; return an owned status/message pair.
+    // Append to borrowed warnings when supplied and refresh cached clearance contours without changing registrations.
+    // Geometry, plugin-resolution, config-comparison and allocation failures may propagate; no ownership is retained.
+    // Return the first blocking error and append non-blocking clearance warnings when requested.
     std::pair<PrintValidationError, std::string> validate(std::vector<std::string>* warnings = nullptr) const override;
-    Flow                brim_flow(size_t extruder_id, const PrintObjectConfig &brim_config) const;
-    Flow                skirt_flow(size_t extruder_id, bool first_layer=false) const;
-    double              get_min_first_layer_height() const;
-    double              get_object_first_layer_height(const PrintObject& object) const;
+    Flow                brim_flow(extruder_index_t extruder_id, const PrintObjectConfig &brim_config) const;
+    Flow                skirt_flow(extruder_index_t extruder_id, bool first_layer=false) const;
+    coord_t             get_min_first_layer_height() const;
+    coord_t             get_object_first_layer_height(const PrintObject& object) const;
 
-    // get the extruders of these obejcts
-    std::set<uint16_t>  object_extruders(const PrintObjectPtrs &objects, float z = -1) const;
+    // get the extruders of these objects
+    std::set<extruder_index_t> object_extruders(const PrintObjectPtrs &objects, coord_t z = -1) const;
     // get all extruders from the list of objects in this print ( same as print.object_extruders(print.objects()) )
-    std::set<uint16_t>  object_extruders(float z = -1) const;
-    std::set<uint16_t>  support_material_extruders(float z = -1) const;
-    // all extruder to print layers that extrude at this z.
-    std::set<uint16_t>  extruders(float z = -1) const;
+    std::set<extruder_index_t> object_extruders(coord_t z = -1) const;
+    std::set<extruder_index_t> support_material_extruders(coord_t z = -1) const;
+    // Collect object/support tools at scaled Z, adding the global tower contour tool only for all-layer queries.
+    std::set<extruder_index_t> extruders(coord_t z = -1) const;
+    // Effective first-layer bed temperature across every tool used at Z=0.
+    int32_t first_layer_bed_temperature() const;
     double              max_allowed_layer_height() const;
     bool                has_support_material() const;
     // Make sure the background processing has no access to this model_object during this call!
     void                auto_assign_extruders(ModelObject* model_object) const;
 
     const PrintConfig&          config() const { return m_config; }
+    const PrintRecordStore&     records() const { return m_records; }
+    PrintRecordStore&           records() { return m_records; }
     const PrintObjectConfig&    default_object_config() const { return m_default_object_config; }
     const PrintRegionConfig&    default_region_config() const { return m_default_region_config; }
-    SpanOfConstPtrs<PrintObject> objects() const { return SpanOfConstPtrs<PrintObject>(const_cast<const PrintObject* const* const>(m_objects.data()), m_objects.size()); }
-    PrintObject*                get_object(size_t idx) { return const_cast<PrintObject*>(m_objects[idx]); }
-    const PrintObject*          get_object(size_t idx) const { return m_objects[idx]; }
-    const PrintObject*          get_print_object_by_model_object_id(ObjectID object_id) const {
-        auto it = std::find_if(m_objects.begin(), m_objects.end(),
-                               [object_id](const PrintObject* obj) { return obj->model_object()->id() == object_id; });
-        return (it == m_objects.end()) ? nullptr : *it;
-    }
+
+    PrintObjectCRefs            objects() const { return make_ref_view<PrintObject>(m_objects); }
+    PrintObjectRefs             objects() { return make_ref_view<PrintObject>(m_objects); }
+    const PrintObject&          object(size_t idx) const { return *m_objects[idx]; }
+    PrintObject&                object(size_t idx) { return *m_objects[idx]; }
+    const PrintObject *get_print_object_by_model_object_id(ObjectID object_id) const;
     // PrintObject by its ObjectID, to be used to uniquely bind slicing warnings to their source PrintObjects
     // in the notification center.
-    const PrintObject*          get_object(ObjectID object_id) const { 
-        auto it = std::find_if(m_objects.begin(), m_objects.end(), 
-            [object_id](const PrintObject *obj) { return obj->id() == object_id; });
-        return (it == m_objects.end()) ? nullptr : *it;
-    }
+    const PrintObject *get_object(ObjectID object_id) const;
     // How many of PrintObject::copies() over all print objects are there?
     // If zero, then the print is empty and the print shall not be executed.
     uint16_t                    num_object_instances() const;
+    // Sort the PrintObjects by their increasing Z, likely useful for avoiding colisions on Deltas during sequential prints.
+    std::vector<const PrintInstance*> sort_object_instances_by_max_z() const;
+    // Sort copies by increasing minimum hull Y on the plate, for sequential printing with an X bar.
+    std::vector<const PrintInstance*> sort_object_instances_by_max_y() const;
+    // Sort placed hull minima ascending or maxima descending on X or Y; ties retain source object/copy order.
+    std::vector<const PrintInstance*> sort_object_instances_by_xy(bool x_axis, bool descending) const;
+    // Produce a vector of PrintObjects in the order of their respective ModelObjects in print.model().
+    std::vector<const PrintInstance*> sort_object_instances_by_model_order() const;
 
-    const std::optional<ExtrusionEntityCollection>& skirt_first_layer() const { return m_skirt_first_layer; }
-
-    const ExtrusionEntityCollection& skirt() const { return m_skirt; }
-    const ExtrusionEntityCollection& brim() const { return m_brim; }
+    // Rebuild the owned compatibility cache on every call from the first-layer-only
+    // skirt loops followed by the normal skirt loops at the lowest print Z, in plate
+    // coordinates. Return std::nullopt when no first-layer-only skirt exists.
+    // Each call resets the cache and invalidates references into its contents from earlier calls.
+    [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
+    const std::optional<ExtrusionEntityCollection>& skirt_first_layer() const;
+    // Rebuild the owned compatibility cache on every call from the normal skirt
+    // layers at the lowest print Z, excluding the first-layer-only skirt.
+    // Paths are copied in source order, in plate coordinates, or empty if none exist.
+    // Each call clears the cache and invalidates references into its contents from earlier calls.
+    [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
+    const ExtrusionEntityCollection& skirt() const;
+    [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
+    const ExtrusionEntityCollection& brim() const;
     // Convex hull of the 1st layer extrusions, for bed leveling and placing the initial purge line.
-    // It encompasses the object extrusions, support extrusions, skirt, brim, wipe tower.
+    // It encompasses the object extrusions, support extrusions, skirt and brim, but not wipe towers.
     // It does NOT encompass user extrusions generated by custom G-code,
     // therefore it does NOT encompass the initial purge line.
     // It does NOT encompass MMU/MMU2 starting (wipe) areas.
     const Polygon&                   first_layer_convex_hull() const { return m_first_layer_convex_hull; }
+    // Compute an export envelope from the cached first-layer hull and current global/instance tower corners.
+    Polygon                          first_layer_convex_hull_with_wipe_towers() const;
 
     const PrintStatistics&      print_statistics() const { return m_print_statistics; }
     PrintStatistics&            print_statistics() { return m_print_statistics; }
+    const std::optional<ConflictResult>& conflict_result() const { return m_conflict_result; }
     std::time_t                 timestamp_last_change() const { return m_timestamp_last_change; }
 
     // Wipe tower support.
+    // Test eligibility for any configured global or instance tower.
     bool                        has_wipe_tower() const;
-    const WipeTowerData&        wipe_tower_data(const ConfigBase* config, double nozzle_diameter) const;
-    const WipeTowerData&        wipe_tower_data() const { return wipe_tower_data(&this->m_config,0); }
-    const ToolOrdering& 		tool_ordering() const { return m_tool_ordering; }
+    // Test global-tower eligibility outside complete-object/vase modes, independent of parallel scheduling.
+    bool                        has_global_wipe_tower() const;
+    const std::vector<ToolOrdering> &tool_orderings() const { return m_tool_orderings; }
+    const Printing::PrintingPlan *printing_plan() const { return m_printing_plan.get(); }
+    Printing::PrintingPlan &mutable_printing_plan();
+    void reset_printing_plan();
+    // Release only the live plan and keep the Checkpoint::Ordering copy, which
+    // restores a fresh working plan when the pipeline resumes.
+    void release_live_printing_plan();
+    // Control whether Checkpoint::Ordering is available: when enabled, a deep
+    // copy of the plan is kept after STEP_ORDERING so plan editors can replay
+    // without re-ordering. Disabling it releases the copy.
+    void set_keep_ordering_checkpoint(bool keep);
+    bool keep_ordering_checkpoint() const { return m_keep_ordering_checkpoint; }
+    // Store, query, restore or release the Checkpoint::Ordering plan copy.
+    // Restoring clones the copy so it can be restored again later.
+    bool save_ordering_checkpoint();
+    bool has_ordering_checkpoint() const;
+    bool restore_ordering_checkpoint();
+    void clear_ordering_checkpoint();
+    // Records and main-object properties, not geometry: None before LayerHeight prepare/plugins; Slicing after successful, noncancelled PostSlicing.
+    void save_metadata_checkpoint(Steps::Checkpoint checkpoint);
+    // Both operations require caller-owned execution or stopped workers; neither acquires a lock.
+    bool has_metadata_checkpoint(Steps::Checkpoint checkpoint) const;
+    // Path of the finished text stream used by GCodeReader and GCodeViewer.
+    // The producer owns the file; Print owns only this copied UTF-8 path.
+    const std::string &gcode_reader_source_path() const { return m_gcode_reader_source_path; }
+    // Return the reader selected by the firmware for the published export source.
+    const std::string &gcode_reader_plugin_id() const { return m_gcode_reader_plugin_id; }
+    // Own the readable export path and its selected reader identity until invalidation.
+    void set_gcode_reader_source_path(std::string path, std::string reader_plugin_id = {});
+    // Discard the published source path and reader identity together.
+    void reset_gcode_reader_source_path();
 
-	std::string                 output_filename(const std::string &filename_base = std::string()) const override;
+    /*
+    One export request, from its deposit by the caller to its consumption by the STEP_EXPORT runner.
+    It is single-use: the runner moves it out of the Print when it starts, so a later export needs a
+    new request. config is a private copy of full_print_config() plus the request-only entries
+    (output_path, output_path_suggestion); it never takes part in Print::apply(). The optional suggestion directory and
+    filename base let the caller influence the exporter's proposed path without setting its destination. exporter_id lets the
+    caller name the exporter of this request without touching the configuration. thumbnails renders
+    the images the exporter asks for, and stays empty when no graphical renderer exists (command line). inputs asks the
+    requester for the values that the exporter needs (see ExportInputForm); it stays empty when the requester cannot be
+    asked, which fails an exporter that asks.
+    */
+    struct ExportRequest
+    {
+        DynamicPrintConfig          config;
+        ThumbnailsGeneratorCallback thumbnails;
+        ExportInputsCallback        inputs;
+        // Existing directory to use when forming the exporter's proposed destination; empty keeps the model-derived directory.
+        std::string output_path_suggestion_directory;
+        // Base name used when forming the exporter's proposed destination; empty keeps the automatic name.
+        std::string output_path_suggestion_filename_base;
+        // Fold accents in the suggested filename for outputs intended for legacy firmware.
+        bool output_path_suggestion_ascii_fallback = false;
+        // ID of the G-code exporter to use for this request only; empty uses the `gcode_exporter_plugin` setting of config.
+        // The setting itself is never changed by it.
+        std::string exporter_id;
+
+        // Destination of the export, or an empty string when none was set.
+        std::string output_path() const
+        {
+            const ConfigOptionString *option = config.option<ConfigOptionString>("output_path");
+            return option == nullptr ? std::string() : option->value;
+        }
+        void        set_output_path(const std::string &path) { config.set_key_value("output_path", new ConfigOptionString(path)); }
+    };
+    // Copy full_print_config() under state_mutex() (which the caller must not hold) into a new request
+    // without destination. The request is owned by the caller until request_export().
+    ExportRequest make_export_request(ThumbnailsGeneratorCallback thumbnails) const;
+    // Queue STEP_EXPORT with this request. Takes state_mutex() (the caller must not hold it), replaces
+    // any previous unconsumed request and discards the previous result. It does not set the host
+    // invalidation bit, so a later apply() does not stop the worker for this request. The request lives until
+    // take_export_request() or clear().
+    void request_export(ExportRequest request);
+    // Move the pending request out of the Print under state_mutex(); empty when none was deposited
+    // or when it was already taken.
+    std::optional<ExportRequest> take_export_request();
+    // Path of the G-code reference when STEP_GCODE is done, or an empty string when the reference is not
+    // ready (never produced, invalidated or being regenerated). The step state is read under state_mutex(); the path
+    // is only safe to read from the thread that produces or consumes the reference (see Print.cpp).
+    std::string ready_gcode_reference_path() const;
+    /*
+    What the exporter reported about its export: the local file it wrote and a label to display. Either may be empty;
+    an exporter that writes no local file reports an empty local_path.
+    */
+    struct ExportResult
+    {
+        std::string local_path;
+        std::string label;
+    };
+    // Result reported by the last export, or an empty result. Orchestrator::export_print() empties it when it starts, then it is recorded as soon as the exporter reports it, before
+    // the step returns, so that a caller can clean up a file already published even when the step fails or is cancelled
+    // afterwards. Valid until the next export, request_export() or clear(); an invalidation of STEP_GCODE leaves it.
+    ExportResult export_result() const;
+    // Record the result under state_mutex() (locked here). The host calls it while the exporter runs, when it reports; it replaces the previous result.
+    void         set_export_result(ExportResult result);
+
+    const PrintObject *auxiliary_object() const { return m_auxiliary_object.get(); }
+    PrintObject &mutable_auxiliary_object();
+    void reset_auxiliary_object();
+
+    std::string                 output_filename(const std::string &filename_base = std::string()) const override;
+    // Format FFF output placeholders with the G-code exporter extension rather than the binary preference.
+    std::string                 output_filename(const std::string &filename_base,
+                                                 const std::string &default_extension) const override;
+
+    // Intern a complete snapshot. Concurrent registrations/readers are allowed;
+    // apply() and clear() must run with workers stopped. Does not activate it.
+    const PrintRegion &register_print_region(const PrintRegionConfig &config);
+    // Complete regional overrides using this Print's current defaults. Invalid
+    // keys/types return nullptr without modifying the registry.
+    const PrintRegion *register_print_region_config(const ConfigBase &config);
+    // Rebuild only the active catalogue in deterministic object order.
+    void rebuild_active_print_regions();
 
     size_t                      num_print_regions() const throw() { return m_print_regions.size(); }
-    const PrintRegion&          get_print_region(size_t idx) const  { return *m_print_regions[idx]; }
-    const ToolOrdering&         get_tool_ordering() const { return m_wipe_tower_data.tool_ordering; }
+    PrintRegionCRefs            print_regions() const  { return make_ref_view<PrintRegion, PrintRegionPtrs>(m_print_regions); }
+    const PrintRegion&          print_region(size_t idx) const  { return *m_print_regions[idx]; }
 
     const Polygons& get_sequential_print_clearance_contours() const { return m_sequential_print_clearance_contours; }
 //TODO: decide to use this one or the printconfig one.
+    // Check clearance between instance envelopes, including their configured towers.
     static bool sequential_print_horizontal_clearance_valid(const Print& print, Polygons* polygons = nullptr);
 
     //put this in public to be accessible for tests, it was in private before.
     bool                invalidate_state_by_config_options(const ConfigOptionResolver& new_config, const std::vector<t_config_option_key> &opt_keys);
 
-    // Invalidates the step, and its depending steps in Print.
-    //in public to invalidate gcode when the physical printer change. It's needed if we allow the gcode macro to read these values.
-    bool                invalidate_step(PrintStep step);
+    // Control thread only: callers hold state_mutex, which the GUI cancel
+    // callback expects before it can stop and wait for the worker. Worker-side
+    // paths must use request_replay_from_worker() instead. A queued host replay
+    // remains pending until apply or checkpoint resume consumes it.
+    bool                request_replay_from(Steps::Checkpoint checkpoint);
+    // Worker/idle only: refresh scheduling without self-cancellation or consuming a host request.
+    bool                request_replay_from_worker(Steps::Checkpoint checkpoint);
+    bool                slices_ready() const;
+    // Latest checkpoint whose data is valid: the checkpoint just before the
+    // first requested step, moved back to Checkpoint::Print when its plan
+    // (Ordering copy or live Plan) is missing.
+    Steps::Checkpoint   current_checkpoint() const;
+    // Pipeline-only: request every step after current_checkpoint() and put the
+    // live plan in the state that checkpoint describes (restored Ordering copy,
+    // or released plan for Checkpoint::Print and earlier).
+    void                prepare_checkpoint_resume();
+    // Pipeline step currently running, or STEP_NONE outside the pipeline.
+    slicing_step_t      running_step() const { return m_running_step.load(std::memory_order_acquire); }
+    // Publishing a non-idle step starts a fresh execution attempt, including a retry of the same step.
+    void                set_running_step(slicing_step_t step);
+    // Atomically elect one reporter per attempt; only a non-idle step begin resets the claim, never cleanup.
+    bool                claim_freeze_diagnostic() const { return !m_freeze_diagnostic_claimed.exchange(true, std::memory_order_relaxed); }
+    // Checkpoint freeze contract: data owned by the steps up to
+    // last_editor_step may be edited only by those steps, or outside the
+    // pipeline (apply, tests). Host API debug asserts use this, for example
+    // STEP_POST_SLICING for slices and STEP_FINALIZE_SLICING for the data tree.
+    bool                running_step_may_edit(slicing_step_t last_editor_step) const;
+    // Worker-owned or stopped-worker primitives; UI invalidation must use request_replay_from().
+    void                mark_step_for_execution(slicing_step_t step);
+    void                mark_step_and_dependents_for_execution(slicing_step_t step);
+    bool                should_execute_step(slicing_step_t step) const;
+    void                mark_step_executed(slicing_step_t step);
+    void                reset_step_execution_plan_all();
 
-    // just a little wrapper to let the user know that this print can only be modified to emit warnings & update advancement status, change stats.
-    // TODO: have the status out of the printbase class and into another one, so we can have a const print & a mutable statusmonitor
+    Steps::PipelineProgress       &pipeline_progress()       { return m_pipeline_progress; }
+    const Steps::PipelineProgress &pipeline_progress() const { return m_pipeline_progress; }
+
+    // Native G-code facade for warnings and statistics, not scheduling state.
     class StatusMonitor
     {
     private:
@@ -808,41 +506,65 @@ public:
             print.active_step_add_warning(warning_level, message, message_id);
         }
         PrintStatistics &stats() { return print.m_print_statistics; }
-        bool             set_started(PrintStep step) { return print.set_started(step); }
-        PrintStateBase::TimeStamp set_done(PrintStep step) { return print.set_done(step); }
         
     };
 
 protected:
 private:
-
-    void                _make_skirt_brim();
-    void                _make_skirt(const PrintObjectPtrs &objects, ExtrusionEntityCollection &out, std::optional<ExtrusionEntityCollection> &out_first_layer);
-    void                _make_wipe_tower();
+    void                active_step_add_warning(PrintStateBase::WarningLevel warning_level, const std::string &message, int message_id = 0);
+    void                add_step_warning(PrintStateBase::WarningLevel level, const std::string &message, int message_id);
+    // Finalize the cached slicing-only first-layer hull from skirt coverage or first-layer islands.
     void                finalize_first_layer_convex_hull();
-    void                alert_when_supports_needed();
+    // Non-cancelling scheduling invalidates downstream snapshots but retains the
+    // live plan until plugins have released their borrowed handles.
+    bool                request_steps_after(Steps::Checkpoint checkpoint);
+    // Control paths already own the non-recursive state mutex.
+    bool                mark_step_for_execution_unguarded(slicing_step_t step);
+    // Queue one step without setting the host invalidation bit; state_mutex() must be held.
+    bool                queue_step_unguarded(slicing_step_t step);
+    bool                mark_step_and_dependents_for_execution_unguarded(slicing_step_t step);
+    void                reset_step_execution_plan_all_unguarded();
+    void                restore_metadata_checkpoint(Steps::Checkpoint checkpoint);
+    void                forget_metadata_checkpoint_object(const PrintObject *object);
 
     // Islands of objects and their supports extruded at the 1st layer.
     Polygons            first_layer_islands() const;
     // Return 4 wipe tower corners in the world coordinates (shifted and rotated), including the wipe tower brim.
+    // Collect scaled generic footprint corners for every configured tower.
     Points              first_layer_wipe_tower_corners() const;
 
-    // Returns true if any of the print_objects has print_object_step valid.
-    // That means data shared by all print objects of the print_objects span may still use the shared data.
-    // Otherwise the shared data shall be released.
-    // Unguarded variant, thus it shall only be called from main thread with background processing stopped.
-    static bool         is_shared_print_object_step_valid_unguarded(SpanOfConstPtrs<PrintObject> print_objects, PrintObjectStep print_object_step);
-
     PrintConfig                             m_config;
+    // Variable metadata shared by plugins and host producers for this Print.
+    PrintRecordStore                        m_records;
+    struct CheckpointMetadataSnapshot {
+        PrintRecordStore::Snapshot records;
+        std::map<const PrintObject *, PluginPropertyContainer> object_properties;
+    };
+    std::unique_ptr<CheckpointMetadataSnapshot> m_none_metadata_checkpoint;
+    std::unique_ptr<CheckpointMetadataSnapshot> m_slicing_metadata_checkpoint;
     PrintObjectConfig                       m_default_object_config;
     PrintRegionConfig                       m_default_region_config;
-    PrintObjectPtrs                         m_objects;
+    PrintObjectUPtrs                        m_objects;
+    // Hidden owner for print-level auxiliary layers such as global skirt, brim
+    // or wipe-tower helper geometry. It is not part of objects(), so normal
+    // model slicing, validation and GUI object counts keep seeing only real
+    // model-derived PrintObjects.
+    std::unique_ptr<PrintObject>             m_auxiliary_object;
+    // print regions are stored in PrintObjectRegions, here it's a shortcut
+    // Historical ownership is separate from the active catalogue below.
+    std::mutex m_region_registry_mutex;
+    std::map<size_t, std::vector<std::unique_ptr<const PrintRegion>>> m_region_registry;
     PrintRegionPtrs                         m_print_regions;
 
-    // Ordered collections of extrusion paths to build skirt loops and brim.
-    std::optional<ExtrusionEntityCollection> m_skirt_first_layer;
-    ExtrusionEntityCollection               m_skirt;
-    ExtrusionEntityCollection               m_brim;
+    /*
+    Deprecated read-through caches for old G-code and tests that still expect
+    print.brim()/skirt() to return an ExtrusionEntityCollection reference.
+    They are rebuilt from auxiliary layers on every accessor call and must
+    never be used as the canonical storage for new brim/skirt output.
+    */
+    mutable std::optional<ExtrusionEntityCollection> m_legacy_skirt_first_layer_cache;
+    mutable ExtrusionEntityCollection               m_legacy_skirt_cache;
+    mutable ExtrusionEntityCollection               m_legacy_brim_cache;
     // Convex hull of the 1st layer extrusions.
     // It encompasses the object extrusions, support extrusions, skirt, brim, wipe tower.
     // It does NOT encompass user extrusions generated by custom G-code,
@@ -852,8 +574,27 @@ private:
     Points                                  m_skirt_convex_hull;
 
     // Following section will be consumed by the GCodeGenerator.
-    ToolOrdering 							m_tool_ordering;
-    WipeTowerData                           m_wipe_tower_data {m_tool_ordering};
+    std::vector<ToolOrdering>               m_tool_orderings;
+    std::unique_ptr<Printing::PrintingPlan> m_printing_plan;
+    // Checkpoint::Ordering copy. It owns its plan trees and metadata but
+    // borrows source objects, layers and region-islands from this Print.
+    std::unique_ptr<Printing::PrintingPlan> m_ordering_checkpoint;
+    bool                                    m_keep_ordering_checkpoint = true;
+    // Written by the pipeline thread between steps only; read by host API
+    // debug checks while the step runs.
+    std::atomic<slicing_step_t>             m_running_step{STEP_NONE};
+    struct PipelineStepState {
+        bool done = false;
+        PrintStateBase::TimeStamp timestamp = 0;
+        std::vector<PrintStateBase::Warning> warnings;
+    };
+    std::map<slicing_step_t, PipelineStepState> m_pipeline_state;
+    mutable std::atomic_bool                m_freeze_diagnostic_claimed{false};
+    std::string                             m_gcode_reader_source_path;
+    std::string                             m_gcode_reader_plugin_id;
+    // Pending export request and last reported export result, both guarded by state_mutex().
+    std::optional<ExportRequest>            m_export_request;
+    ExportResult                            m_export_result;
 
     // Estimated print time, filament consumed.
     PrintStatistics                         m_print_statistics;
@@ -863,19 +604,25 @@ private:
     // Cache to store sequential print clearance contours
     Polygons m_sequential_print_clearance_contours;
 
+    // Steps that the next StepPipeline::run() should execute. The set is owned
+    // by Print because config changes arrive here, while StepPipeline only
+    // knows how to consume the plan in its fixed written order.
+    std::set<slicing_step_t> m_steps_to_execute;
+    // The control path has queued outputs for discard. Read and write under state_mutex().
+    bool                                     m_host_invalidation_pending = false;
+
+    Steps::PipelineProgress                    m_pipeline_progress;
+
     // To allow GCode to set the Print's GCodeExport step status.
     //friend class GCodeGenerator;
     // To allow GCodeProcessor to emit warnings.
     //friend class GCodeProcessor;
     // Allow PrintObject to access m_mutex and m_cancel_callback.
     friend class PrintObject;
+    friend struct ApiInternal::PrintAccess;
 
     std::optional<ConflictResult> m_conflict_result;
 };
-
-//for testing purpose (in printobject)
-ExPolygons dense_fill_fit_to_size(const ExPolygon &polygon_to_cover,
-    const ExPolygon& growing_area, const coord_t offset, float coverage);
 
 } /* slic3r_Print_hpp_ */
 

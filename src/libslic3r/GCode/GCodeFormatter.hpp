@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav
 ///|/ Copyright (c) 2016 Chow Loong Jin @hyperair
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
@@ -5,17 +6,22 @@
 ///|/ Copyright (c) 2015 Alexander Rössler @machinekoder
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GFormatter_hpp_
 #define slic3r_GFormatter_hpp_
 
-#include "../libslic3r.h"
-#include "../Point.hpp"
-
+#include <array>
+#include <cassert>
+#include <charconv>
+#include <cmath>
+#include <cstring>
 #include <string>
 #include <string_view>
-#include <vector>
-#include <charconv>
+
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Point.hpp"
 
 namespace Slic3r {
 
@@ -96,8 +102,7 @@ public:
             this->emit_axis('J', point.y(), m_gcode_precision_xyz);
     }
 
-    // return the de that isn't emmited as it's truncated
-    double emit_e(const std::string_view axis, double v);
+    void emit_e(const std::string_view axis, double v);
 
     void emit_f(double speed) { this->emit_axis('F', speed, m_gcode_precision_xyz); }
 

@@ -1,9 +1,17 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2021 Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Oleksandra Iushchenko @YuSanka
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "CustomGCode.hpp"
-#include "Config.hpp"
+
+#include <limits>
+#include <memory>
+#include <stdexcept>
+
+#include "Config/ConfigDef.hpp"
+#include "Config/ConfigOption.hpp"
 #include "GCode.hpp"
 #include "GCode/GCodeWriter.hpp"
 
@@ -11,28 +19,62 @@ namespace Slic3r {
 
 namespace CustomGCode {
 
+DynamicConfig make_print_record(const Info &info)
+{
+    if (info.gcodes.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        throw std::length_error("custom_gcode_per_print_z exceeds the PrintRecord row limit");
+
+    const size_t row_count = info.gcodes.size();
+    std::unique_ptr<ConfigOptionFloats> print_z(new ConfigOptionFloats(row_count, 0.));
+    std::unique_ptr<ConfigOptionInts> types(new ConfigOptionInts(row_count, 0));
+    std::unique_ptr<ConfigOptionInts> extruders(new ConfigOptionInts(row_count, 0));
+    std::unique_ptr<ConfigOptionStrings> colors(new ConfigOptionStrings(row_count, std::string()));
+    std::unique_ptr<ConfigOptionStrings> extras(new ConfigOptionStrings(row_count, std::string()));
+
+    // Copy every row without sorting so plugin consumers observe the same order as the Model.
+    for (size_t row = 0; row < row_count; ++row) {
+        const Item &item = info.gcodes[row];
+        print_z->set_at(unscaled(item.print_z_), row);
+        types->set_at(static_cast<int32_t>(item.type), row);
+        extruders->set_at(static_cast<int32_t>(item.extruder), row);
+        colors->set_at(item.color, row);
+        extras->set_at(item.extra, row);
+    }
+
+    // Publish a complete schema even for an empty table, which keeps readers branch-free.
+    DynamicConfig record;
+    record.set_key_value(PrintRecordSizeKey, new ConfigOptionInt(static_cast<int32_t>(row_count)));
+    record.set_key_value(PrintRecordModeKey, new ConfigOptionInt(static_cast<int32_t>(info.mode)));
+    record.set_key_value(PrintRecordPrintZKey, print_z.release());
+    record.set_key_value(PrintRecordTypeKey, types.release());
+    record.set_key_value(PrintRecordExtruderKey, extruders.release());
+    record.set_key_value(PrintRecordColorKey, colors.release());
+    record.set_key_value(PrintRecordExtraKey, extras.release());
+    return record;
+}
+
 // If loaded configuration has a "colorprint_heights" option (if it was imported from older Slicer), 
 // and if CustomGCode::Info.gcodes is empty (there is no color print data available in a new format
 // then CustomGCode::Info.gcodes should be updated considering this option.
 extern void update_custom_gcode_per_print_z_from_config(Info& info, DynamicPrintConfig* config)
 {
-	auto *colorprint_heights = config->option<ConfigOptionFloats>("colorprint_heights");
+    auto *colorprint_heights = config->option<ConfigOptionFloats>("colorprint_heights");
     if (colorprint_heights == nullptr)
         return;
     if (info.gcodes.empty() && ! colorprint_heights->empty()) {
-		// Convert the old colorprint_heighs only if there is no equivalent data in a new format.
+        // Convert the old colorprint_heighs only if there is no equivalent data in a new format.
         const std::vector<std::string>& colors = ColorPrintColors::get();
         info.gcodes.clear();
         info.gcodes.reserve(colorprint_heights->size());
         int i = 0;
-        for (auto val : colorprint_heights->get_values())
-            info.gcodes.emplace_back(Item{ val, ColorChange, 1, colors[(++i)%7] });
+        for (double val : colorprint_heights->get_values())
+            info.gcodes.emplace_back(Item{scale_to_layer_coord(val), ColorChange, 1, colors[(++i)%7] });
 
         info.mode = SingleExtruder;
-	}
+    }
 
-	// The "colorprint_heights" config value has been deprecated. At this point of time it has been converted
-	// to a new format and therefore it shall be erased.
+    // The "colorprint_heights" config value has been deprecated. At this point of time it has been converted
+    // to a new format and therefore it shall be erased.
     config->erase("colorprint_heights");
 }
 
@@ -59,29 +101,29 @@ extern void check_mode_for_custom_gcode_per_print_z(Info& info)
 
 // Return pairs of <print_z, 1-based extruder ID> sorted by increasing print_z from custom_gcode_per_print_z.
 // print_z corresponds to the first layer printed with the new extruder.
-std::vector<std::pair<double, uint16_t>> custom_tool_changes(const Info& custom_gcode_per_print_z, size_t num_extruders)
+std::vector<std::pair<coord_t, uint16_t>> custom_tool_changes(const Info& custom_gcode_per_print_z, size_t num_extruders)
 {
-    std::vector<std::pair<double, uint16_t>> custom_tool_changes;
+    std::vector<std::pair<coord_t, uint16_t>> custom_tool_changes;
     for (const Item& custom_gcode : custom_gcode_per_print_z.gcodes)
         if (custom_gcode.type == ToolChange) {
             // If extruder count in PrinterSettings was changed, use default (0) extruder for extruders, more than num_extruders
             assert(custom_gcode.extruder >= 0);
-            custom_tool_changes.emplace_back(custom_gcode.print_z, static_cast<uint16_t>(size_t(custom_gcode.extruder) > num_extruders ? 1 : custom_gcode.extruder));
+            custom_tool_changes.emplace_back(custom_gcode.print_z_, static_cast<uint16_t>(size_t(custom_gcode.extruder) > num_extruders ? 1 : custom_gcode.extruder));
         }
     return custom_tool_changes;
 }
 
 // Return pairs of <print_z, 1-based extruder ID> sorted by increasing print_z from custom_gcode_per_print_z.
 // Where print_z corresponds to the layer on which we perform a color change for the specified extruder.
-std::vector<std::pair<double, uint16_t>> custom_color_changes(const Info& custom_gcode_per_print_z, size_t num_extruders)
+std::vector<std::pair<coord_t, uint16_t>> custom_color_changes(const Info& custom_gcode_per_print_z, size_t num_extruders)
 {
-    std::vector<std::pair<double, uint16_t>> custom_color_changes;
+    std::vector<std::pair<coord_t, uint16_t>> custom_color_changes;
     for (const Item& custom_gcode : custom_gcode_per_print_z.gcodes)
         if (custom_gcode.type == ColorChange) {
             // If extruder count in PrinterSettings was changed, ignore custom g-codes for extruder ids bigger than num_extruders.
             assert(custom_gcode.extruder >= 0);
             if (size_t(custom_gcode.extruder) <= num_extruders) {
-                custom_color_changes.emplace_back(custom_gcode.print_z, static_cast<uint16_t>(custom_gcode.extruder));
+                custom_color_changes.emplace_back(custom_gcode.print_z_, static_cast<uint16_t>(custom_gcode.extruder));
             }
         }
     return custom_color_changes;

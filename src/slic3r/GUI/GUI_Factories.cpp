@@ -1,26 +1,30 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Pavel Mikuš @Godrak, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/libslic3r.h"
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/Model.hpp"
 
 #include "GUI_Factories.hpp"
-#include "GUI_ObjectList.hpp"
-#include "GUI_App.hpp"
-#include "I18N.hpp"
-#include "Plater.hpp"
-#include "ObjectDataViewModel.hpp"
 
-#include "OptionsGroup.hpp"
-#include "GLCanvas3D.hpp"
-#include "Selection.hpp"
+#include <boost/algorithm/string.hpp>
+
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/SLA/SLAPrintConfig.hpp"
+
 #include "format.hpp"
 #include "Gizmos/GLGizmoEmboss.hpp"
 #include "Gizmos/GLGizmoSVG.hpp"
-
-#include <boost/algorithm/string.hpp>
+#include "GLCanvas3D.hpp"
+#include "GUI_App.hpp"
+#include "GUI_ObjectList.hpp"
+#include "I18N.hpp"
+#include "ObjectDataViewModel.hpp"
+#include "OptionsGroup.hpp"
+#include "Plater.hpp"
+#include "Selection.hpp"
 #include "slic3r/Utils/FixModelByWin10.hpp"
 #ifdef __APPLE__
 #include "wx/dcclient.h"
@@ -31,6 +35,12 @@ namespace Slic3r
 {
 namespace GUI
 {
+
+// Create a settings menu for the borrowed parent/item and sort by display labels; the caller owns the menu, and allocations may throw.
+static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_object_settings, wxDataViewItem item);
+// Return an owned copy of a borrowed entry's stored display label, or translate its supplied label when the key is unknown.
+// Settings are unchanged, and allocation failures propagate.
+static wxString settings_option_label(const std::pair<std::string, std::string> &entry);
 
 static PrinterTechnology printer_technology()
 {
@@ -178,20 +188,26 @@ wxBitmapBundle* SettingsFactory::get_category_bitmap(const Slic3r::OptionCategor
 //-------------------------------------
 
 // Note: id accords to type of the sub-object (adding volume), so sequence of the menu items is important
-static const constexpr std::array<std::pair<const char *, const char *>, 11> ADD_VOLUME_MENU_ITEMS = {{
+static const constexpr std::array<std::pair<const char *, const char *>, 15> ADD_VOLUME_MENU_ITEMS = {{
     //       menu_item Name              menu_item bitmap name
     {L("Add part"),              "add_part" },           // ~ModelVolumeType::MODEL_PART
     {L("Add negative volume"),   "add_negative" },       // ~ModelVolumeType::NEGATIVE_VOLUME
     {L("Add modifier"),          "add_modifier"},        // ~ModelVolumeType::PARAMETER_MODIFIER
-    {L("Add support blocker"),   "support_blocker"},     // ~ModelVolumeType::SUPPORT_BLOCKER
-    {L("Add support enforcer"),  "support_enforcer"},    // ~ModelVolumeType::SUPPORT_ENFORCER
-    {L("Add seam position (sphere)"),     "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_CENTER
-    {L("Add seam position (cylinder)"),   "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_CENTER_Z
-    {L("Add seam position"), "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_INSIDE_CENTER
-    {L("Add seam position"),     "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_INSIDE
+    {L("Add support demand blocker"),  "support_blocker"},  // ~ModelVolumeType::SUPPORT_BLOCKER
+    {L("Add support demand enforcer"), "support_enforcer"}, // ~ModelVolumeType::SUPPORT_ENFORCER
+    {L("Add seam attractor (sphere)"),     "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_CENTER
+    {L("Add seam attractor (cylinder)"),   "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_CENTER_Z
+    {L("Enforce seam position (sphere)"), "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_INSIDE_CENTER
+    {L("Enforce seam position"),     "add_seam"},            // ~ModelVolumeType::SEAM_POSITION_INSIDE
     {L("Add brim patch"),        "add_brim_patch"},      // ~ModelVolumeType::BRIM_PATCH
     {L("Add brim negative"),     "add_brim_negative"},   // ~ModelVolumeType::BRIM_NEGATIVE
+    {L("Add support column"),    "support_column"},      // ~ModelVolumeType::SUPPORT_COLUMN
+    {L("Add no support zone"),   "no_support_zone"},     // ~ModelVolumeType::NO_SUPPORT_ZONE
+    {L("Add support interface column"), "support_interface_column"}, // ~ModelVolumeType::SUPPORT_INTERFACE_COLUMN
+    {L("Add no-travel modifier"), "add_modifier"}, // ~ModelVolumeType::NO_TRAVEL
 }};
+static_assert(ADD_VOLUME_MENU_ITEMS.size() == size_t(ModelVolumeType::NO_TRAVEL) + 1,
+              "ADD_VOLUME_MENU_ITEMS has one entry per volume type, in enum order");
 
 // Note: id accords to type of the sub-object (adding volume), so sequence of the menu items is important
 static const constexpr std::array<std::pair<const char *, const char *>, 3> TEXT_VOLUME_ICONS {{
@@ -339,6 +355,14 @@ static int GetSelectedChoices(  wxArrayInt& selections,
     return static_cast<int>(selections.GetCount());
 }
 
+static wxString settings_option_label(const std::pair<std::string, std::string> &entry)
+{
+    const ConfigOptionDef *definition = PrintConfigDef::instance().get(entry.first);
+    if (definition != nullptr)
+        return from_u8(definition->full_label.empty() ? definition->translated_label() : definition->translated_full_label());
+    return _(entry.second);
+}
+
 static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_object_settings, wxDataViewItem item/*, ModelConfig& config*/)
 {
     wxMenu* menu = new wxMenu;
@@ -348,7 +372,7 @@ static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_obje
     // sort by lexicographic order
     for (auto& cat2idname : categories) {
         std::sort(cat2idname.second.begin(), cat2idname.second.end(),
-            [](const std::pair< std::string, std::string>& e1, const std::pair< std::string, std::string>& e2)->bool {return (_(e1.second)) < (_(e2.second)); });
+            [](const std::pair< std::string, std::string>& e1, const std::pair< std::string, std::string>& e2)->bool {return settings_option_label(e1) < settings_option_label(e2); });
     }
 
     auto get_selected_options_for_category = [categories, item](const wxString& category_name) {
@@ -363,7 +387,7 @@ static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_obje
                 int sel = 0;
                 //sort per label, because there isn't a better one.
                 for (const std::pair<std::string, std::string>& pair_strid_strname : cat2idname.second) {
-                    names.Add(_(pair_strid_strname.second));
+                    names.Add(settings_option_label(pair_strid_strname));
                     if (find(opt_keys.begin(), opt_keys.end(), pair_strid_strname.first) != opt_keys.end())
                         selections.Add(sel);
                     sel++;
@@ -574,16 +598,18 @@ void MenuFactory::append_submenu_add_generic(wxMenu* menu_parent, wxMenu* sub_me
     assert(type != ModelVolumeType::SEAM_POSITION_CENTER);
     assert(type != ModelVolumeType::SEAM_POSITION_CENTER_Z);
     assert(type != ModelVolumeType::SEAM_POSITION_INSIDE_CENTER);
-    assert(type != ModelVolumeType::SEAM_POSITION_INSIDE);
+    //assert(type != ModelVolumeType::SEAM_POSITION_INSIDE);
     const ConfigOptionMode mode = wxGetApp().get_mode();
 
-    if (type != ModelVolumeType::INVALID && (mode > comSimple || get_app_config()->get_bool("objects_always_expert"))) {
+    if (type != ModelVolumeType::INVALID && type != ModelVolumeType::SEAM_POSITION_INSIDE && (mode > comSimple || get_app_config()->get_bool("objects_always_expert"))) {
         append_menu_item(sub_menu, wxID_ANY, _L("Load") + " " + dots, "",
             [type](wxCommandEvent&) { obj_list()->load_subobject(type); }, "", menu_parent);
         sub_menu->AppendSeparator();
     }
 
     std::vector<std::string> items = { L("Box"), L("Cylinder"), L("Sphere"), L("Slab") };
+    // A sphere is no useful support column: its sections shrink to nothing at both ends.
+    if (type == ModelVolumeType::SUPPORT_COLUMN || type == ModelVolumeType::SUPPORT_INTERFACE_COLUMN) items = { L("Box"), L("Cylinder"), L("Slab") };
     if (type == ModelVolumeType::BRIM_PATCH) items = {"Square", "Circle" };
     if (type == ModelVolumeType::BRIM_NEGATIVE) items = {"Square", "Circle" };
     for (auto& item : items)
@@ -601,7 +627,7 @@ void MenuFactory::append_submenu_add_generic(wxMenu* menu_parent, wxMenu* sub_me
         append_menu_item_add_svg(sub_menu, type);
     }
 
-    if (mode >= comAdvanced || get_app_config()->get_bool("objects_always_expert")) {
+    if (type != ModelVolumeType::SEAM_POSITION_INSIDE && (mode >= comAdvanced || get_app_config()->get_bool("objects_always_expert"))) {
         sub_menu->AppendSeparator();
         append_menu_item(sub_menu, wxID_ANY, _L("Gallery"), "",
             [type](wxCommandEvent&) { obj_list()->load_subobject(type, true); }, "", menu_parent);
@@ -680,7 +706,7 @@ void MenuFactory::append_menu_items_add_volume(MenuType menu_type)
     }
 
     //also destroy combined menus & the ones taht aren't in ADD_VOLUME_MENU_ITEMS
-    wxString combined_support_str = _L("Add support blocker/enforcer");
+    wxString combined_support_str = _L("Add support volume");
     wxString combined_brim_str = _L("Add Brim patch/blocker");
     wxString combined_seam_str  =_L("Add seam position");
     for (const wxString &item_name : {combined_support_str, combined_brim_str, combined_seam_str}) {
@@ -701,6 +727,13 @@ void MenuFactory::append_menu_items_add_volume(MenuType menu_type)
             [](wxCommandEvent&) { obj_list()->load_generic_subobject(L("Box"), ModelVolumeType::SUPPORT_BLOCKER); },
             ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::SUPPORT_BLOCKER)].second, nullptr,
             []() { return obj_list()->is_instance_or_object_selected(); }, m_parent);
+        if (menu_type != mtObjectSLA)
+            for (const ModelVolumeType type : {ModelVolumeType::SUPPORT_COLUMN, ModelVolumeType::SUPPORT_INTERFACE_COLUMN,
+                     ModelVolumeType::NO_SUPPORT_ZONE})
+                append_menu_item(menu, wxID_ANY, _(ADD_VOLUME_MENU_ITEMS[int(type)].first), "",
+                    [type](wxCommandEvent&) { obj_list()->load_generic_subobject(L("Box"), type); },
+                    ADD_VOLUME_MENU_ITEMS[int(type)].second, nullptr,
+                    []() { return obj_list()->is_instance_or_object_selected(); }, m_parent);
         append_menu_item(menu, wxID_ANY, _(ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::SEAM_POSITION_CENTER)].first), "",
             [this](wxCommandEvent&) { obj_list()->load_generic_subobject(L("Sphere"), ModelVolumeType::SEAM_POSITION_CENTER); },
             ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::SEAM_POSITION_CENTER)].second, nullptr,
@@ -713,6 +746,12 @@ void MenuFactory::append_menu_items_add_volume(MenuType menu_type)
             [this](wxCommandEvent&) { obj_list()->load_generic_subobject(L("Square"), ModelVolumeType::BRIM_NEGATIVE); },
             ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::BRIM_NEGATIVE)].second, nullptr,
             [this]() { return obj_list()->is_instance_or_object_selected(); }, m_parent);
+
+        if (menu_type != mtObjectSLA)
+            append_menu_item(menu, wxID_ANY, _(ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::NO_TRAVEL)].first),
+                _L("Stores a non-printing avoidance volume. Travel routing is not implemented in this build."),
+                [](wxCommandEvent&) { obj_list()->load_generic_subobject(L("Box"), ModelVolumeType::NO_TRAVEL); },
+                "add_modifier", nullptr, []() { return obj_list()->is_instance_or_object_selected(); }, m_parent);
 
         return;
     }
@@ -732,6 +771,14 @@ void MenuFactory::append_menu_items_add_volume(MenuType menu_type)
     }
     auto selected_func = []() { return obj_list()->is_instance_or_object_selected(); };
     if (menu_type != mtObjectSLA) {
+        wxMenu *sub_menu_no_travel = new wxMenu;
+        append_submenu_add_generic(menu, sub_menu_no_travel, ModelVolumeType::NO_TRAVEL);
+        append_submenu(menu, sub_menu_no_travel, wxID_ANY,
+            _(ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::NO_TRAVEL)].first),
+            _L("Stores a non-printing avoidance volume. Travel routing is not implemented in this build."),
+            "add_modifier", selected_func, m_parent);
+    }
+    if (menu_type != mtObjectSLA) {
         // modifer & height modifier
         auto& item_modifier = ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::PARAMETER_MODIFIER)];
         wxMenu* sub_menu_modifier = new wxMenu;
@@ -742,17 +789,29 @@ void MenuFactory::append_menu_items_add_volume(MenuType menu_type)
         append_submenu(menu, sub_menu_modifier, wxID_ANY, _(item_modifier.first), "", item_modifier.second, selected_func, m_parent);
     }
     {
-        // SUPPORT enforcer & blocker
+        // Support volumes: the demand enforcer and blocker change which object surfaces ask for support; below them, the
+        // support columns (sparse or interface) and the no-support zone add support or forbid it themselves (FFF only).
         wxMenu* sub_menu_both = new wxMenu;
-        auto& item_block = ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::SUPPORT_BLOCKER)];
-        auto& item_enforce = ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::SUPPORT_ENFORCER)];
-        wxMenu* sub_menu_block = new wxMenu;
-        append_submenu_add_generic(sub_menu_both, sub_menu_block, ModelVolumeType::SUPPORT_BLOCKER);
-        append_submenu(sub_menu_both, sub_menu_block, wxID_ANY, _L("Blocker"), "", item_block.second, selected_func, m_parent);
-        wxMenu* sub_menu_enforce = new wxMenu;
-        append_submenu_add_generic(sub_menu_both, sub_menu_enforce, ModelVolumeType::SUPPORT_ENFORCER);
-        append_submenu(sub_menu_both, sub_menu_enforce, wxID_ANY, _L("Enforcer"), "", item_enforce.second, selected_func, m_parent);
-        append_submenu(menu, sub_menu_both, wxID_ANY, combined_support_str, "", item_enforce.second, selected_func, m_parent);
+        const std::pair<ModelVolumeType, wxString> support_types[] = {
+            {ModelVolumeType::SUPPORT_ENFORCER, _L("Support demand enforcer")},
+            {ModelVolumeType::SUPPORT_BLOCKER, _L("Support demand blocker")},
+            {ModelVolumeType::SUPPORT_COLUMN, _L("Support column")},
+            {ModelVolumeType::SUPPORT_INTERFACE_COLUMN, _L("Support interface column")},
+            {ModelVolumeType::NO_SUPPORT_ZONE, _L("No support zone")}};
+        for (const std::pair<ModelVolumeType, wxString> &support_type : support_types) {
+            const bool geometry = support_type.first == ModelVolumeType::SUPPORT_COLUMN ||
+                support_type.first == ModelVolumeType::SUPPORT_INTERFACE_COLUMN || support_type.first == ModelVolumeType::NO_SUPPORT_ZONE;
+            if (geometry && menu_type == mtObjectSLA)
+                continue;
+            if (support_type.first == ModelVolumeType::SUPPORT_COLUMN)
+                sub_menu_both->AppendSeparator();
+            wxMenu* sub_menu_type = new wxMenu;
+            append_submenu_add_generic(sub_menu_both, sub_menu_type, support_type.first);
+            append_submenu(sub_menu_both, sub_menu_type, wxID_ANY, support_type.second, "",
+                ADD_VOLUME_MENU_ITEMS[int(support_type.first)].second, selected_func, m_parent);
+        }
+        append_submenu(menu, sub_menu_both, wxID_ANY, combined_support_str, "",
+            ADD_VOLUME_MENU_ITEMS[int(ModelVolumeType::SUPPORT_ENFORCER)].second, selected_func, m_parent);
     }
     if (menu_type != mtObjectSLA) {
         // SEAM
@@ -765,7 +824,11 @@ void MenuFactory::append_menu_items_add_volume(MenuType menu_type)
         append_menu_item(sub_menu_both, wxID_ANY, _L("Seam cylinder attractor (from top to bottom)"), "",
                 [this](wxCommandEvent&) { obj_list()->load_generic_subobject(L("SmallCylinder"), ModelVolumeType::SEAM_POSITION_CENTER_Z); },
                 item_cylinder.second, nullptr, selected_func, m_parent);
-        append_submenu(menu, sub_menu_both, wxID_ANY, combined_seam_str, "", "add_brim", selected_func, m_parent);
+        // seam inside
+        wxMenu* sub_menu_patch = new wxMenu;
+        append_submenu_add_generic(sub_menu_both, sub_menu_patch, ModelVolumeType::SEAM_POSITION_INSIDE);
+        append_submenu(sub_menu_both, sub_menu_patch, wxID_ANY, _L("Seam enforcer (inside volume)"), "", "", selected_func, m_parent);
+        append_submenu(menu, sub_menu_both, wxID_ANY, combined_seam_str, "", "add_seam", selected_func, m_parent);
     }
     if (menu_type != mtObjectSLA) {
         // Brim: patch or blocker
@@ -1210,7 +1273,7 @@ void MenuFactory::append_menu_item_edit_text(wxMenu *menu)
         const GLVolume* gl_volume = selection.get_first_volume();
         if (gl_volume == nullptr)
             return false;
-        const ModelVolume *volume = get_model_volume(*gl_volume, selection.get_model()->objects);
+        const ModelVolume *volume = get_model_volume(*gl_volume, selection.get_model()->object_ptrs());
         if (volume == nullptr)
             return false;
         return volume->is_text();        
@@ -1229,8 +1292,8 @@ void MenuFactory::append_menu_item_edit_text(wxMenu *menu)
     auto open_emboss = [](const wxCommandEvent &) {
         GLGizmosManager &mng = plater()->canvas3D()->get_gizmos_manager();
         if (mng.get_current_type() == GLGizmosManager::Emboss)
-            mng.open_gizmo(GLGizmosManager::Emboss); // close() and reopen - move to be visible
-        mng.open_gizmo(GLGizmosManager::Emboss);
+            mng.open_gizmo(GLGizmosManager::Emboss, false); // close() and reopen - move to be visible
+        mng.open_gizmo(GLGizmosManager::Emboss, true);
     };
     append_menu_item(menu, wxID_ANY, name, description, open_emboss, icon, nullptr, can_edit_text, m_parent);
 }
@@ -1247,7 +1310,7 @@ void MenuFactory::append_menu_item_edit_svg(wxMenu *menu)
         const GLVolume* gl_volume = selection.get_first_volume();
         if (gl_volume == nullptr)
             return false;
-        const ModelVolume *volume = get_model_volume(*gl_volume, selection.get_model()->objects);
+        const ModelVolume *volume = get_model_volume(*gl_volume, selection.get_model()->object_ptrs());
         if (volume == nullptr)
             return false;
         return volume->is_svg();        
@@ -1266,8 +1329,8 @@ void MenuFactory::append_menu_item_edit_svg(wxMenu *menu)
     auto open_svg = [](const wxCommandEvent &) {
         GLGizmosManager &mng = plater()->canvas3D()->get_gizmos_manager();
         if (mng.get_current_type() == GLGizmosManager::Svg)
-            mng.open_gizmo(GLGizmosManager::Svg); // close() and reopen - move to be visible
-        mng.open_gizmo(GLGizmosManager::Svg);
+            mng.open_gizmo(GLGizmosManager::Svg, false); // close() and reopen - move to be visible
+        mng.open_gizmo(GLGizmosManager::Svg, true);
     };
     append_menu_item(menu, wxID_ANY, name, description, open_svg, icon, nullptr, can_edit_svg, m_parent);
 }

@@ -1,7 +1,8 @@
 #!/bin/sh
+set -e
 
 #
-# This script build the SuperSlicer appimage.
+# Build the AppImage in place; the caller must run this from a disposable copy.
 #
 # Original script from SuperSlicer by supermerill https://github.com/supermerill/SuperSlicer
 #
@@ -19,12 +20,12 @@ wget ${APPIMAGETOOLURL} -O ../appimagetool.AppImage
 chmod +x ../appimagetool.AppImage
 
 sed -i -e 's#/usr#././#g' bin/@SLIC3R_APP_CMD@
-cp @SLIC3R_APP_CMD@ AppRun
+cp -T @SLIC3R_APP_CMD@ AppRun
 chmod +x AppRun
 
-cp resources/icons/@SLIC3R_APP_KEY@_192px.png @SLIC3R_APP_KEY@.png
+cp -T resources/icons/@SLIC3R_APP_KEY@_192px.png @SLIC3R_APP_KEY@.png
 mkdir -p usr/share/icons/hicolor/192x192/apps
-cp resources/icons/@SLIC3R_APP_KEY@_192px.png usr/share/icons/hicolor/192x192/apps/@SLIC3R_APP_KEY@.png
+cp -T resources/icons/@SLIC3R_APP_KEY@_192px.png usr/share/icons/hicolor/192x192/apps/@SLIC3R_APP_KEY@.png
 cat <<EOF > @SLIC3R_APP_KEY@.desktop
 [Desktop Entry]
 Name=@SLIC3R_APP_KEY@
@@ -36,6 +37,10 @@ MimeType=model/stl;application/vnd.ms-3mfdocument;application/prs.wavefront-obj;
 EOF
 
 ../appimagetool.AppImage .
+if [ ! -f @SLIC3R_APP_KEY@-x86_64.AppImage ] || [ -L @SLIC3R_APP_KEY@-x86_64.AppImage ] || [ ! -s @SLIC3R_APP_KEY@-x86_64.AppImage ]; then
+    echo "Expected a new regular non-empty @SLIC3R_APP_KEY@-x86_64.AppImage; rerun BuildLinux.sh -s -i" >&2
+    exit 1
+fi
 mv @SLIC3R_APP_KEY@-x86_64.AppImage ${APP_IMAGE}
 chmod +x ${APP_IMAGE}
 rm -fr usr

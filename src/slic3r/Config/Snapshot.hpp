@@ -1,11 +1,16 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2022 Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_Snapshot_
 #define slic3r_GUI_Snapshot_
 
+#include <ctime>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -13,9 +18,9 @@
 #include <boost/filesystem/path.hpp>
 
 #include "libslic3r/Semver.hpp"
-#include "Version.hpp"
 
-namespace Slic3r { 
+#include "Version.hpp"
+namespace Slic3r {
 
 class AppConfig;
 
@@ -32,6 +37,8 @@ namespace Config {
 //		sla_material
 //		printer/
 // 		physical_printer/
+//      plugins/<target>/ for the executable's operating system and CPU.
+// Keep this directory even when empty: it records that activated.ini was absent.
 class Snapshot
 {
 public:
@@ -110,6 +117,23 @@ public:
 	// Create a snapshot directory, copy the vendor config bundles, user print / sla_print / filament / sla_material / printer / physical_printer profiles,
 	// create an index.
 	const Snapshot&					take_snapshot(const AppConfig &app_config, Snapshot::Reason reason, const std::string &comment = "");
+
+    // Snapshot creation is split so GUI callers hold AppConfig only while
+    // copying its lightweight selections. materialize_snapshot() performs all
+    // parsing and recursive file copies on a worker; register_snapshot() is
+    // then called on the thread owning this database.
+    Snapshot                        capture_snapshot_state(const AppConfig &app_config,
+                                                           Snapshot::Reason reason,
+                                                           const std::string &comment = "") const;
+    Snapshot                        materialize_snapshot(Snapshot snapshot) const;
+    const Snapshot&                 register_snapshot(Snapshot snapshot);
+
+	// A detached copy may cross a worker boundary safely. File restoration is
+	// separated from AppConfig publication for the same reason as creation.
+	std::optional<Snapshot>           snapshot_copy(const std::string &id) const;
+	void                              restore_snapshot_files(const Snapshot &snapshot) const;
+	void                              apply_snapshot_configuration(const Snapshot &snapshot,
+	                                                               AppConfig &app_config) const;
 	const Snapshot&					restore_snapshot(const std::string &id, AppConfig &app_config);
 	void 							restore_snapshot(const Snapshot &snapshot, AppConfig &app_config);
 	// Test whether the AppConfig's on_snapshot variable points to an existing snapshot, and the existing snapshot

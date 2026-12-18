@@ -1,8 +1,9 @@
 #include "test_data.hpp"
 
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/GCodeReader.hpp"
-#include "libslic3r/Config.hpp"
+#include "libslic3r/Config/ConfigDef.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Format/OBJ.hpp"
 #include "libslic3r/Format/STL.hpp"
@@ -15,6 +16,35 @@
 #include <boost/filesystem.hpp>
 #include <boost/regex.hpp>
 #include <libslic3r/ModelArrange.hpp>
+
+/*
+Provide small model and print fixtures shared by C++ tests. Mesh helpers return
+owned geometry; print helpers apply supplied settings, run the required slicing
+work and expose generated G-code for assertions. The caller owns Model and Print
+and keeps them alive while inspecting their generated layers or outputs.
+
+Fixture construction and command export are separate operations so a test can
+stop at the stage it needs. Temporary outputs must be removed by the fixture or
+test that requested them, rather than becoming inputs to an unrelated case.
+
+Representative direct calls (branches are not a timeline):
+
+    init_print()
+        |-- config.apply()
+        |-- verbose_gcode()
+        |-- config.set_key_value()
+        |-- model.add_object()
+        |-- print.apply()
+        `-- print.validate()
+
+    gcode()
+        |-- boost::filesystem::unique_path()
+        |-- print.set_status_silent()
+        |-- print.process()
+        |-- Orchestrator::instance()
+        |-- export_gcode()
+        `-- boost::nowide::remove()
+*/
 
 using namespace std;
 
@@ -252,7 +282,7 @@ void init_print(std::vector<TriangleMesh> &&meshes, Slic3r::Print &print, Slic3r
 		object->add_instance();
 	}
 
-    double distance = min_object_distance(config);
+    double distance = min_object_distance(&config, 0);
     arr2::ArrangeSettings arrange_settings{};
     arrange_settings.set_distance_from_objects(distance);
     arr2::ArrangeBed bed{arr2::to_arrange_bed(get_bed_shape(config))};
@@ -262,14 +292,14 @@ void init_print(std::vector<TriangleMesh> &&meshes, Slic3r::Print &print, Slic3r
 
     arrange_objects(model, bed, arrange_settings);
     model.center_instances_around_point({100, 100});
-	for (ModelObject *mo : model.objects) {
-        mo->ensure_on_bed();
-		print.auto_assign_extruders(mo);
+	for (ModelObject &mo : model.objects()) {
+        mo.ensure_on_bed();
+		print.auto_assign_extruders(&mo);
     }
 
 	print.apply(model, config);
-    arrange_objects(model, InfiniteBed{}, ArrangeParams{ scaled(print.config().min_object_distance()) });
-    print.apply(model, config);
+    //arrange_objects(model, InfiniteBed{}, ArrangeParams{ scaled(min_object_distance(print.config())) });
+    //print.apply(model, config);
     print.validate();
     print.set_status_silent();
 }
@@ -336,12 +366,16 @@ void init_and_process_print(std::initializer_list<TriangleMesh> meshes, Slic3r::
 
 std::string gcode(Print & print)
 {
-	boost::filesystem::path temp = boost::filesystem::unique_path();
+	boost::filesystem::path temp = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path();
     print.set_status_silent();
     print.process();
-    print.export_gcode(temp.string(), nullptr, nullptr);
-    boost::nowide::ifstream t(temp.string());
-	std::string str((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
+    Orchestrator::instance().export_gcode(print, temp.string(), nullptr);
+    std::string str;
+    {
+        boost::nowide::ifstream t(temp.string());
+        str.assign(std::istreambuf_iterator<char>(t), std::istreambuf_iterator<char>());
+    }
+    // Windows cannot remove a file that is still open.
 	boost::nowide::remove(temp.string().c_str());
 	return str;
 }

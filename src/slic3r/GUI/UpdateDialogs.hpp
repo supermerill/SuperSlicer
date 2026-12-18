@@ -1,20 +1,28 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 David Kocík @kocikdav, Lukáš Hejl @hejllukas, Oleksandra Iushchenko @YuSanka, Vojtěch Král @vojtechkral, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_UpdateDialogs_hpp_
 #define slic3r_UpdateDialogs_hpp_
 
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <boost/filesystem/path.hpp>
+
+#include <wx/gbsizer.h>
 #include <wx/hyperlink.h>
 
-#include <boost/filesystem.hpp>
-
 #include "libslic3r/Semver.hpp"
-#include "MsgDialog.hpp"
 
+#include "MsgDialog.hpp"
+#include "slic3r/Utils/PresetUpdater.hpp"
+#include "RepositoryUpdatesDialogBase.hpp"
 class wxBoxSizer;
 class wxCheckBox;
 
@@ -72,9 +80,11 @@ public:
 
 	// Tells whether the user checked the "don't bother me again" checkbox
 	bool		run_after_download() const;
+	bool		replace_current_after_download() const;
 	boost::filesystem::path	get_download_path() const;
 
 private:
+	wxCheckBox* cbox_replace;
 	wxCheckBox* cbox_run;
 	wxTextCtrl* txtctrl_path;
 	wxString filename;
@@ -187,6 +197,82 @@ public:
 	MsgNoAppUpdates& operator=(const MsgNoAppUpdates&) = delete;
 	~MsgNoAppUpdates();
 };
+
+// Dialog informing about configuration update. Lists updated bundles & their versions.
+class UpdateConfigDialog : public RepositoryUpdatesDialogBase
+{
+protected:
+    PresetUpdater &m_data;
+
+    wxScrolledWindow *hscroll;
+    wxTextCtrl *txt_new_repo;
+    wxBoxSizer *main_sizer;
+    std::vector<wxButton*> bts_green_color;
+    std::vector<wxWindow*> m_repository_action_controls;
+    wxString m_message;
+public:
+
+    // force_before_wizard - indicates that check of updated is forced before ConfigWizard opening
+    UpdateConfigDialog(wxWindow *parent, PresetUpdater &data, const wxString &message);
+    UpdateConfigDialog(UpdateConfigDialog &&) = delete;
+    UpdateConfigDialog(const UpdateConfigDialog &) = delete;
+    UpdateConfigDialog &operator=(UpdateConfigDialog &&) = delete;
+    UpdateConfigDialog &operator=(const UpdateConfigDialog &) = delete;
+
+protected://bool install_vendor_config(VendorSync &vendor_synch, VendorAvailable &to_install);
+    void build_ui();
+    void add_vendor_in_list(wxWindow *parent, VendorSync &vendor, wxGridBagSizer *versions_sizer, const int line_num);
+    void rebuild_ui();
+    void request_rebuild_ui();
+    // Report a failed vendor mutation with its precise updater diagnostic. A
+    // successful change joins the repository refresh before rebuilding so the
+    // status column does not remain InProgress.
+    void request_rebuild_after_vendor_change(UpdaterError result);
+    void request_show_error_msg(const std::string &error_msg);
+
+    // Disable every vendor action while preserving the independent OK button,
+    // so the window can still repaint and close during background work.
+    void begin_vendor_operation(const wxString &message);
+    void finish_vendor_operation();
+    void apply_vendor_operation_state();
+};
+
+wxDECLARE_EVENT(EVT_CONFIG_UPDATER_ERROR_MSG, wxCommandEvent);
+wxDECLARE_EVENT(EVT_CONFIG_UPDATER_REDRAW, wxCommandEvent);
+wxDECLARE_EVENT(EVT_VENDOR_VERSION_LAUNCH, wxCommandEvent);
+
+// Dialog informing about a vendor version available.
+class ChooseVendorVersionDialog : public RepositoryUpdatesDialogBase
+{
+protected:
+    PresetUpdater &m_data;
+    VendorSync m_vendor;
+
+    wxScrolledWindow *hscroll;
+    wxBoxSizer *main_sizer;
+    std::vector<wxWindow*> green_foreground_color;
+    //std::vector<wxWindow*> yellow_foreground_color;
+    std::vector<wxWindow*> red_foreground_color;
+
+public:
+
+    // force_before_wizard - indicates that check of updated is forced before ConfigWizard opening
+    ChooseVendorVersionDialog(wxWindow* parent, PresetUpdater &data, const VendorSync &vendor);
+    ChooseVendorVersionDialog(ChooseVendorVersionDialog &&) = delete;
+    ChooseVendorVersionDialog(const ChooseVendorVersionDialog &) = delete;
+    ChooseVendorVersionDialog &operator=(ChooseVendorVersionDialog &&) = delete;
+    ChooseVendorVersionDialog &operator=(const ChooseVendorVersionDialog &) = delete;
+
+protected://bool install_vendor_config(VendorSync &vendor_synch, VendorAvailable &to_install);
+    void build_ui();
+    void add_version_in_list(wxWindow *parent, const VendorAvailable &version, wxGridBagSizer *versions_sizer, const int line_num);
+    void rebuild_ui();
+    void request_rebuild_ui();
+    void request_show_error_msg(const std::string &error_msg);
+};
+
+wxDECLARE_EVENT(EVT_VENDOR_VERSION_ERROR_MSG, wxCommandEvent);
+wxDECLARE_EVENT(EVT_VENDOR_VERSION_REDRAW, wxCommandEvent);
 
 }
 }

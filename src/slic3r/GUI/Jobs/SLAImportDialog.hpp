@@ -1,7 +1,10 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef SLAIMPORTDIALOG_HPP
 #define SLAIMPORTDIALOG_HPP
 
@@ -13,7 +16,7 @@
 #include <wx/filename.h>
 #include <wx/filepicker.h>
 
-#include "libslic3r/AppConfig.hpp"
+#include "libslic3r/Config/AppConfig.hpp"
 #include "libslic3r/Format/SLAArchiveReader.hpp"
 #include "libslic3r/Format/SLAArchiveFormatRegistry.hpp"
 
@@ -26,7 +29,7 @@
 #include <boost/algorithm/string.hpp>
 
 //#include "libslic3r/Model.hpp"
-//#include "libslic3r/PresetBundle.hpp"
+//#include "libslic3r/Config/PresetBundle.hpp"
 
 namespace Slic3r { namespace GUI {
 

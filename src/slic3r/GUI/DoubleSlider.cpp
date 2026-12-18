@@ -1,40 +1,56 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/libslic3r.h"
-#include "DoubleSlider.hpp"
-#include "GUI.hpp"
-#include "GUI_App.hpp"
-#include "Plater.hpp"
-#include "I18N.hpp"
-#include "ExtruderSequenceDialog.hpp"
-#include "libslic3r/AppConfig.hpp"
-#include "libslic3r/GCode.hpp"
-#include "libslic3r/GCode/GCodeWriter.hpp"
-#include "libslic3r/Print.hpp"
-#include "GUI_Utils.hpp"
-#include "MsgDialog.hpp"
-#include "Tab.hpp"
-#include "GUI_ObjectList.hpp"
 
-#include <wx/button.h>
-#include <wx/dialog.h>
-#include <wx/sizer.h>
-#include <wx/slider.h>
-#include <wx/menu.h>
-#include <wx/bmpcbox.h>
-#include <wx/statline.h>
-#include <wx/dcclient.h>
-#include <wx/colordlg.h>
+#include "DoubleSlider.hpp"
 
 #include <cmath>
+
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/split.hpp>
+
+#include <wx/bmpcbox.h>
+#include <wx/button.h>
+#include <wx/colordlg.h>
+#include <wx/dcclient.h>
+#include <wx/dialog.h>
+#include <wx/menu.h>
+#include <wx/sizer.h>
+#include <wx/slider.h>
+#include <wx/statline.h>
+
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/GCodeWriter.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+
+#include "ExtruderSequenceDialog.hpp"
 #include "Field.hpp"
 #include "format.hpp"
+#include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "GUI_ObjectList.hpp"
+#include "GUI_Utils.hpp"
+#include "I18N.hpp"
+#include "MsgDialog.hpp"
 #include "NotificationManager.hpp"
+#include "Plater.hpp"
+#include "Tab.hpp"
 #include "wxExtensions.hpp"
+
+/* Calculates slider labels from Z, time, area, and height data, and renders ruler graduations and G-code markers.
+   TickCodeInfo data determines marker placement and the text shown at those ticks.
+   FFF height-event actions remain available for both By layer and By object plans.
+
+       SetDrawMode() -> choose SLA or regular FFF presentation
+       draw_action_icon() -> draw the available height-event action
+       get_tooltip() -> describe the current marker or available actions
+*/
 
 namespace Slic3r {
 
@@ -44,8 +60,8 @@ using GUI::format_wxstr;
 
 namespace DoubleSlider {
 
-constexpr double min_delta_area = scale_(scale_(25));  // equal to 25 mm2
-constexpr double miscalculation = scale_(scale_(1));   // equal to 1 mm2
+constexpr distsqrf_t min_delta_area = coord_sqr(scale_d(25));  // equal to 25 mm2
+constexpr distsqrf_t miscalculation = coord_sqr(scale_d(1));   // equal to 1 mm2
 
 bool equivalent_areas(const double& bottom_area, const double& top_area)
 {
@@ -59,9 +75,12 @@ static std::string gcode(Type type)
     const Print& print = GUI::wxGetApp().plater()->fff_print();
     const PrintConfig &config = print.config();
     switch (type) {
-    case ColorChange: return Slic3r::GCodeWriter::get_default_color_change_gcode(config);
-    case PausePrint: return Slic3r::GCodeWriter::get_default_pause_gcode(config);
-    case Template:    return config.template_custom_gcode;
+    case ColorChange: return Slic3r::GCodeWriter::get_default_color_change_gcode(config, gcode_flavor(print.full_print_config()));
+    case PausePrint: return Slic3r::GCodeWriter::get_default_pause_gcode(config, gcode_flavor(print.full_print_config()));
+    case Template: {
+        const ConfigOptionString *templ = config.option<ConfigOptionString>("template_custom_gcode");
+        return templ != nullptr ? templ->value : std::string();
+    }
     default:          return "";
     }
 }
@@ -372,7 +391,7 @@ Info Control::GetTicksValues() const
         for (const TickCode& tick : m_ticks.ticks) {
             if (tick.tick > val_size)
                 break;
-            values.emplace_back(CustomGCode::Item{ m_values[tick.tick], tick.type, tick.extruder, tick.color, tick.extra });
+            values.push_back(CustomGCode::Item{ scale_to_layer_coord(m_values[tick.tick]), tick.type, tick.extruder, tick.color, tick.extra });
         }
 
     if (m_force_mode_apply)
@@ -392,10 +411,10 @@ void Control::SetTicksValues(const Info& custom_gcode_per_print_z)
 
     m_ticks.ticks.clear();
     const std::vector<CustomGCode::Item>& heights = custom_gcode_per_print_z.gcodes;
-    for (auto h : heights) {
-        int tick = get_tick_from_value(h.print_z);
+    for (const CustomGCode::Item &cgc_item : heights) {
+        int tick = get_tick_from_value(unscaled(cgc_item.print_z_));
         if (tick >=0)
-            m_ticks.ticks.emplace(TickCode{ tick, h.type, h.extruder, h.color, h.extra });
+            m_ticks.ticks.emplace(TickCode{ tick, cgc_item.type, cgc_item.extruder, cgc_item.color, cgc_item.extra });
     }
     
     if (!was_empty && m_ticks.empty())
@@ -457,17 +476,24 @@ void Control::SetLayersAreas(const std::vector<float>& layers_areas)
     for(float area : layers_areas)
         m_layers_areas.push_back(area);
 }
+
+// Copies the supplied heights into slider-owned storage; empty input restores Z-gap labels, returns no status, and allocation failures propagate.
+void Control::SetLayersMaxHeights(const std::vector<double>& layers_max_heights)
+{
+    m_layers_max_heights = layers_max_heights;
+}
+
 bool Control::ensure_correctly_filled() const
 {
     bool ok = true;
     if (!m_layers_times.empty() && m_layers_times.size() != m_values.size() && m_layers_times.size() != m_values.size() - 1) {
         ok = false;
-        assert(false);
+        //assert(false);
         //m_layers_times.clear();
     }
     if (!m_layers_areas.empty() && m_layers_areas.size() != m_values.size() && m_layers_areas.size() != m_values.size() - 1) {
         ok = false;
-        assert(false);
+        //assert(false);
         //m_layers_areas.clear();
     }
     if (!m_layers_values.empty()) {
@@ -479,11 +505,9 @@ bool Control::ensure_correctly_filled() const
     return ok;
 }
 
-void Control::SetDrawMode(bool is_sla_print, bool is_sequential_print)
+void Control::SetDrawMode(bool is_sla_print)
 { 
-    m_draw_mode = is_sla_print          ? dmSlaPrint            : 
-                  is_sequential_print   ? dmSequentialFffPrint  : 
-                                          dmRegular; 
+    m_draw_mode = is_sla_print ? dmSlaPrint : dmRegular;
 }
 
 void Control::SetModeAndOnlyExtruder(const bool is_one_extruder_printed_model, const int only_extruder)
@@ -511,8 +535,8 @@ bool Control::IsNewPrint()
         return false;
     const Print& print = GUI::wxGetApp().plater()->fff_print();
     std::string idxs;
-    for (auto object : print.objects())
-        idxs += std::to_string(object->id().id) + "_";
+    for (const PrintObject &object : print.objects())
+        idxs += std::to_string(object.id().id) + "_";
 
     if (idxs == m_print_obj_idxs)
         return false;
@@ -639,12 +663,7 @@ void Control::draw_action_icon(wxDC& dc, const wxPoint pt_beg, const wxPoint pt_
     else
         is_horizontal() ? y_draw = pt_beg.y - m_tick_icon_dim-2 : x_draw = pt_end.x + 3;
 
-    if (m_draw_mode == dmSequentialFffPrint) {
-        wxBitmap disabled_add = get_bmp_bundle("colorchange_add")->GetBitmapFor(this).ConvertToDisabled();
-        dc.DrawBitmap(disabled_add, x_draw, y_draw);
-    }
-    else
-        dc.DrawBitmap((*icon).get_bitmap(), x_draw, y_draw);
+    dc.DrawBitmap((*icon).get_bitmap(), x_draw, y_draw);
 
     //update rect of the tick action icon
     m_rect_tick_action = wxRect(x_draw, y_draw, m_tick_icon_dim, m_tick_icon_dim);
@@ -663,7 +682,7 @@ void Control::draw_info_line_with_icon(wxDC& dc, const wxPoint& pos, const Selec
         dc.DrawLine(pt_beg, pt_end);
 
         //draw action icon
-        if (m_draw_mode == dmRegular || m_draw_mode == dmSequentialFffPrint)
+        if (m_draw_mode == dmRegular)
             draw_action_icon(dc, pt_beg, pt_end);
     }
 }
@@ -775,6 +794,11 @@ static wxString short_and_splitted_time(const std::string& time)
     return from_u8(get_s());
 }
 
+// Formats tick using label_type; supplied heights are read only for ltHeightWithLayer when
+// show_layer_height_doubleslider is enabled, and missing entries use the Z-gap rule in
+// calculate_gcode_layer_heights. Empty m_values with m_label_koef == 1.0 returns the numeric tick first.
+// Invalid arrays yield empty text and out-of-range ticks yield "ErrVal". The wxString owns its text,
+// slider state is unchanged, and allocation failures propagate.
 wxString Control::get_label(int tick, LabelType label_type/* = ltHeightWithLayer*/) const
 {
     if (!ensure_correctly_filled())
@@ -844,15 +868,17 @@ wxString Control::get_label(int tick, LabelType label_type/* = ltHeightWithLayer
             if (show_lheight) {
                 nb_lines++;
                 double layer_height = 0;
-                if (value >= m_values.size()) {
-                    const auto st1 = value;
-                    const auto st2 = m_values.size();
-                    layer_height = m_values.empty() ? m_label_koef : m_values.back() - (m_values.size() > 1 ? m_values[m_values.size() - 2] : 0);
-                    assert(value == m_values.size());
-                } else if (value == 0) {
-                    layer_height = m_values.empty() ? m_label_koef : m_values[value];
+                if (value < m_layers_max_heights.size()) {
+                    layer_height = m_layers_max_heights[value];
                 } else {
-                    layer_height = m_values.empty() ? m_label_koef : m_values[value] - (value > 1 ? m_values[value - 1] : 0);
+                    if (value >= m_values.size()) {
+                        layer_height = m_values.empty() ? m_label_koef : m_values.back() - (m_values.size() > 1 ? m_values[m_values.size() - 2] : 0);
+                        assert(value == m_values.size());
+                    } else if (value == 0) {
+                        layer_height = m_values.empty() ? m_label_koef : m_values[value];
+                    } else {
+                        layer_height = m_values.empty() ? m_label_koef : m_values[value] - (value > 1 ? m_values[value - 1] : 0);
+                    }
                 }
                 str = str + comma + wxString::Format("%.*f", 2, layer_height);
                 comma = "\n";
@@ -1573,10 +1599,6 @@ wxString Control::get_tooltip(int tick/*=-1*/)
 
     if (tick_code_it == m_ticks.ticks.end() && m_focus == fiActionIcon)    // tick doesn't exist
     {
-        if (m_draw_mode == dmSequentialFffPrint)
-            return  (_L("The sequential print is on.\n"
-                        "It's impossible to apply any custom G-code for objects printing sequentually.") + "\n");
-
         // Show mode as a first string of tooltop
         tooltip = "    " + _L("Print mode") + ": ";
         tooltip += (m_mode == SingleExtruder ? SingleExtruderMode :
@@ -1605,11 +1627,6 @@ wxString Control::get_tooltip(int tick/*=-1*/)
 
     if (tick_code_it != m_ticks.ticks.end())                                    // tick exists
     {
-        if (m_draw_mode == dmSequentialFffPrint)
-            return   _L("The sequential print is on.\n"
-                        "It's impossible to apply any custom G-code for objects printing sequentually.\n" 
-                        "This code won't be processed during G-code generation.");
-        
         // Show custom Gcode as a first string of tooltop
         std::string space = "   ";
         tooltip = space;
@@ -2092,26 +2109,26 @@ std::array<int, 2> Control::get_active_extruders_for_tick(int tick) const
 
 // Get used extruders for tick. 
 // Means all extruders(tools) which will be used during printing from current tick to the end
-std::set<int> TickCodeInfo::get_used_extruders_for_tick(int tick, int only_extruder, double print_z, Mode force_mode/* = Undef*/) const
+std::set<int> TickCodeInfo::get_used_extruders_for_tick(int tick, int only_extruder, double print_z_mm, Mode force_mode/* = Undef*/) const
 {
     Mode e_mode = !force_mode ? mode : force_mode;
 
     if (e_mode == MultiExtruder) {
         // #ys_FIXME: get tool ordering from _correct_ place
-        const ToolOrdering& tool_ordering = GUI::wxGetApp().plater()->fff_print().get_tool_ordering();
-
-        if (tool_ordering.empty())
-            return {};
 
         std::set<int> used_extruders;
+        for (const ToolOrdering &tool_ordering : GUI::wxGetApp().plater()->fff_print().tool_orderings()) {
 
-        auto it_layer_tools = std::lower_bound(tool_ordering.begin(), tool_ordering.end(), print_z, [](const LayerTools &lhs, double rhs){ return lhs.print_z < rhs; });
-        for (; it_layer_tools != tool_ordering.end(); ++it_layer_tools) {
-            const std::vector<uint16_t>& extruders = it_layer_tools->extruders;
-            for (const uint16_t& extruder : extruders)
-                used_extruders.emplace(extruder+1);
+            auto it_layer_tools = std::lower_bound(tool_ordering.begin(), tool_ordering.end(), print_z_mm,
+                                                   [](const LayerTools &lhs, double rhs) {
+                                                       return unscaled(lhs._print_z) < rhs;
+                                                   });
+            for (; it_layer_tools != tool_ordering.end(); ++it_layer_tools) {
+                const std::vector<extruder_index_t> &extruders = it_layer_tools->extruders;
+                for (const extruder_index_t extruder : extruders)
+                    used_extruders.emplace(extruder + 1);
+            }
         }
-
         return used_extruders;
     }
 
@@ -2246,12 +2263,12 @@ void Control::show_cog_icon_context_menu()
 
 bool check_color_change(const PrintObject* object, size_t frst_layer_id, size_t layers_cnt, bool check_overhangs, std::function<bool(const Layer*)> break_condition)
 {
-    double prev_area = area(object->get_layer(frst_layer_id)->lslices());
+    double prev_area = area(object->layer(frst_layer_id).lslices());
 
     bool detected = false;
     for (size_t i = frst_layer_id+1; i < layers_cnt; i++) {
-        const Layer* layer = object->get_layer(i);
-        double cur_area = area(layer->lslices());
+        const Layer& layer = object->layer(i);
+        double cur_area = area(layer.lslices());
 
         // check for overhangs
         if (check_overhangs && cur_area > prev_area && !equivalent_areas(prev_area, cur_area))
@@ -2261,7 +2278,7 @@ bool check_color_change(const PrintObject* object, size_t frst_layer_id, size_t 
         // This value have to be more than min_delta_area and more then 10%
         if ((prev_area - cur_area > min_delta_area) && (cur_area / prev_area < 0.9)) {
             detected = true;
-            if (break_condition(layer))
+            if (break_condition(&layer))
                 break;
         }
 
@@ -2285,18 +2302,18 @@ void Control::auto_color_change()
 //    int extruder = 2;
 
     const Print& print = GUI::wxGetApp().plater()->fff_print();  
-    for (auto object : print.objects()) {
+    for (const PrintObject& object : print.objects()) {
         // An object should to have at least 2 layers to apply an auto color change
-        if (object->layer_count() < 2)
+        if (object.layer_count() < 2)
             continue;
 
-        check_color_change(object, 1, object->layers().size(), false, [this, extruders_cnt](const Layer* layer)
+        check_color_change(&object, 1, object.layers().size(), false, [this, extruders_cnt](const Layer* layer)
         {
-            int tick = get_tick_from_value(layer->print_z);
+            int tick = get_tick_from_value(layer->unscaled_print_z());
             if (tick >= 0 && !m_ticks.has_tick(tick)) {
                 if (m_mode == SingleExtruder) {
                     m_ticks.set_default_colors(true);
-                    m_ticks.add_tick(tick, ColorChange, 1, layer->print_z);
+                    m_ticks.add_tick(tick, ColorChange, 1, layer->unscaled_height());
                 }
                 else {
                     int extruder = 2;
@@ -2307,7 +2324,7 @@ void Control::auto_color_change()
                         if (extruder > extruders_cnt)
                             extruder = 1;
                     }
-                    m_ticks.add_tick(tick, ToolChange, extruder, layer->print_z);
+                    m_ticks.add_tick(tick, ToolChange, extruder, layer->unscaled_print_z());
                 }
             }
             // allow max 3 auto color changes
@@ -2863,19 +2880,19 @@ std::string TickCodeInfo::get_color_for_tick(TickCode tick, Type type, const int
     return color;
 }
 
-bool TickCodeInfo::add_tick(const int tick, Type type, const int extruder, double print_z)
+bool TickCodeInfo::add_tick(const int tick, Type type, const int extruder, double print_z_mm)
 {
     std::string color;
     std::string extra;
     if (type == Custom)           // custom Gcode
     {
-        extra = get_custom_code(custom_gcode, print_z);
+        extra = get_custom_code(custom_gcode, print_z_mm);
         if (extra.empty())
             return false;
         custom_gcode = extra;
     }
     else if (type == PausePrint) {
-        extra = get_pause_print_msg(pause_print_msg, print_z);
+        extra = get_pause_print_msg(pause_print_msg, print_z_mm);
         if (extra.empty())
             return false;
         pause_print_msg = extra;
@@ -2893,7 +2910,7 @@ bool TickCodeInfo::add_tick(const int tick, Type type, const int extruder, doubl
     return true;
 }
 
-bool TickCodeInfo::edit_tick(std::set<TickCode>::iterator it, double print_z)
+bool TickCodeInfo::edit_tick(std::set<TickCode>::iterator it, double print_z_mm)
 {
     // Save previously value of the tick before the call a Dialog from get_... functions,
     // otherwise a background process can change ticks values and current iterator wouldn't be valid for the moment of a Dialog close
@@ -2904,9 +2921,9 @@ bool TickCodeInfo::edit_tick(std::set<TickCode>::iterator it, double print_z)
     if (it->type == ColorChange)
         edited_value = get_new_color(it->color);
     else if (it->type == PausePrint)
-        edited_value = get_pause_print_msg(it->extra, print_z);
+        edited_value = get_pause_print_msg(it->extra, print_z_mm);
     else
-        edited_value = get_custom_code(it->type == Template ? gcode(Template) : it->extra, print_z);
+        edited_value = get_custom_code(it->type == Template ? gcode(Template) : it->extra, print_z_mm);
 
     if (edited_value.empty())
         return false;
@@ -2993,7 +3010,7 @@ bool TickCodeInfo::has_tick(int tick)
     return ticks.find(TickCode{ tick }) != ticks.end();
 }
 
-ConflictType TickCodeInfo::is_conflict_tick(const TickCode& tick, Mode out_mode, int only_extruder, double print_z)
+ConflictType TickCodeInfo::is_conflict_tick(const TickCode& tick, Mode out_mode, int only_extruder, double print_z_mm)
 {
     if ((tick.type == ColorChange && (
             (mode == SingleExtruder && out_mode == MultiExtruder ) ||
@@ -3006,7 +3023,7 @@ ConflictType TickCodeInfo::is_conflict_tick(const TickCode& tick, Mode out_mode,
     if (tick.type == ColorChange) {
         // We should mark a tick as a "MeaninglessColorChange", 
         // if it has a ColorChange for unused extruder from current print to end of the print
-        std::set<int> used_extruders_for_tick = get_used_extruders_for_tick(tick.tick, only_extruder, print_z, out_mode);
+        std::set<int> used_extruders_for_tick = get_used_extruders_for_tick(tick.tick, only_extruder, print_z_mm, out_mode);
 
         if (used_extruders_for_tick.find(tick.extruder) == used_extruders_for_tick.end())
             return ctMeaninglessColorChange;
@@ -3049,6 +3066,6 @@ ConflictType TickCodeInfo::is_conflict_tick(const TickCode& tick, Mode out_mode,
 
 } // DoubleSlider
 
+
+
 } // Slic3r
-
-

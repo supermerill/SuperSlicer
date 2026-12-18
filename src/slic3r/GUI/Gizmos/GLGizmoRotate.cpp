@@ -1,22 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Rotation gizmos edit selected scene transforms. Tower proxies use volume_id 0
+   for the global tower and owner-index+1 for instance towers; instance-tower
+   rotation stays in object configuration rather than mouse manipulation. */
 #include "GLGizmoRotate.hpp"
-#include "slic3r/GUI/GLCanvas3D.hpp"
-#include "slic3r/GUI/ImGuiWrapper.hpp"
-#include "slic3r/GUI/GUI_ObjectManipulation.hpp"
-
-#include "slic3r/GUI/GUI_App.hpp"
-#include "slic3r/GUI/GUI.hpp"
-#include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/Jobs/RotoptimizeJob.hpp"
-
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/Model.hpp"
 
 #include <GL/glew.h>
 
+#include "libslic3r/Model.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI_ObjectManipulation.hpp"
+#include "slic3r/GUI/ImGuiWrapper.hpp"
+#include "slic3r/GUI/Jobs/RotoptimizeJob.hpp"
+#include "slic3r/GUI/Jobs/Worker.hpp"
+#include "slic3r/GUI/Plater.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -153,10 +160,11 @@ void GLGizmoRotate::on_render()
 
     m_grabbers.front().matrix = local_transform(selection);
 
-#if ENABLE_GL_CORE_PROFILE
-    if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
-        glsafe(::glLineWidth((m_hover_id != -1) ? 2.0f : 1.5f));
+    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
+        float min = std::min(1.5f, OpenGLManager::get_gl_info().get_min_line_width());
+        float bigger = min <= 1.5f ? 2.f : min + 1.f;
+        glsafe(::glLineWidth((m_hover_id != -1) ? bigger : min));
+    }
 
 #if ENABLE_GL_CORE_PROFILE
     GLShaderProgram* shader = OpenGLManager::get_gl_info().is_core_profile() ? wxGetApp().get_shader("dashed_thick_lines") : wxGetApp().get_shader("flat");
@@ -570,13 +578,16 @@ std::string GLGizmoRotate3D::on_get_name() const
     return _u8L("Rotate");
 }
 
+// Inspect borrowed selection without mutation; instance-tower proxies use config rotation and cannot activate this mouse gizmo, while other existing selection restrictions remain in effect.
 bool GLGizmoRotate3D::on_is_activable() const
 {
     const Selection& selection = m_parent.get_selection();
+    if (selection.is_wipe_tower() && selection.get_first_volume()->volume_idx() > 0)
+        return false;
 
     // not activable if volume selected is a seam modifier
     ModelVolume* volume = get_selected_volume(selection);
-    if (volume && volume->is_seam_position()) {
+    if (volume && volume->type() == ModelVolumeType::SEAM_POSITION_CENTER) {
         return false;
     }
 

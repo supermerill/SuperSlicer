@@ -1,15 +1,20 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2020 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_FileParserError_hpp_
 #define slic3r_FileParserError_hpp_
 
-#include "libslic3r.h"
-
-#include <string>
-#include <boost/filesystem/path.hpp>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+
+#include <boost/filesystem/path.hpp>
+
+#include "Exception.hpp"
+#include "libslic3r.h"
 
 namespace Slic3r {
 

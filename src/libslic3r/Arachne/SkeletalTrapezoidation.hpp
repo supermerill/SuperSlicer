@@ -19,7 +19,7 @@
 #include "SkeletalTrapezoidationJoint.hpp"
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategy.hpp"
 #include "SkeletalTrapezoidationGraph.hpp"
-#include "../Geometry/Voronoi.hpp"
+#include "libslic3r/Geometry/Voronoi.hpp"
 
 //#define ARACHNE_DEBUG
 //#define ARACHNE_DEBUG_VORONOI
@@ -65,8 +65,8 @@ class SkeletalTrapezoidation
     coord_t transition_filter_dist; //!< Filter transition mids (i.e. anchors) closer together than this
     coord_t allowed_filter_deviation; //!< The allowed line width deviation induced by filtering
     coord_t beading_propagation_transition_dist; //!< When there are different beadings propagated from below and from above, use this transitioning distance
-    static constexpr coord_t central_filter_dist = scaled<coord_t>(0.02); //!< Filter areas marked as 'central' smaller than this
-    static constexpr coord_t snap_dist = scaled<coord_t>(0.02); //!< Generic arithmatic inaccuracy. Only used to determine whether a transition really needs to insert an extra edge.
+    static constexpr coord_t central_filter_dist = scale_i(0.02); //!< Filter areas marked as 'central' smaller than this
+    static constexpr coord_t snap_dist = scale_i(0.02); //!< Generic arithmatic inaccuracy. Only used to determine whether a transition really needs to insert an extra edge.
 
     /*!
      * The strategy to use to fill a certain shape with lines.
@@ -129,6 +129,11 @@ public:
 
 #ifdef ARACHNE_DEBUG
     Polygons outline;
+#endif
+#if defined(ARACHNE_DEBUG) || defined(ARACHNE_DEBUG_VORONOI)
+    // Trace id appended to debug output file names, shared by all traces of one
+    // wall generation.
+    unsigned m_trace_id = 0;
 #endif
 
 protected:

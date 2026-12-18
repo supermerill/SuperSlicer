@@ -1,18 +1,22 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Enrico Turri @enricoturri1966, Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "GLGizmoMove.hpp"
+
+#include <GL/glew.h>
+
+#include <wx/utils.h>
+
+#include "libslic3r/Model.hpp"
+
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI_ObjectManipulation.hpp"
 #include "slic3r/GUI/Plater.hpp"
-#include "libslic3r/Model.hpp"
-
-#include <GL/glew.h>
-
-#include <wx/utils.h> 
-
 namespace Slic3r {
 namespace GUI {
 
@@ -134,10 +138,11 @@ void GLGizmoMove3D::on_render()
     m_grabbers[2].center = { 0.0, 0.0, half_box_size.z() + Offset };
     m_grabbers[2].color = AXES_COLOR[2];
 
-#if ENABLE_GL_CORE_PROFILE
-    if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
-        glsafe(::glLineWidth((m_hover_id != -1) ? 2.0f : 1.5f));
+    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
+        float min = std::min(1.5f, OpenGLManager::get_gl_info().get_min_line_width());
+        float bigger = min <= 1.5f ? 2.f : min + 1.f;
+        glsafe(::glLineWidth((m_hover_id != -1) ? bigger : min));
+    }
 
     auto render_grabber_connection = [this, &zero](unsigned int id) {
         if (m_grabbers[id].enabled) {

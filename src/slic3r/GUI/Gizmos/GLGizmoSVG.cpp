@@ -1,39 +1,45 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "GLGizmoSVG.hpp"
+
+#include <array>
+#include <chrono> // measure enumeration of fonts
+#include <fstream>
+#include <sstream> // save for svg
+
+#include <boost/log/trivial.hpp>
+
+#include <GL/glew.h>
+
+#include <wx/display.h> // detection of change DPI
+
+#include "libslic3r/ClipperUtils.hpp" // union_ex
+#include "libslic3r/Emboss.hpp" // heal_shape
+#include "libslic3r/Geometry.hpp" // covex hull 2d
+#include "libslic3r/Model.hpp"
+#include "libslic3r/NSVGUtils.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/SVG.hpp"      // debug store
+#include "libslic3r/Timer.hpp" // covex hull 2d
+
+#include "imgui/imgui_stdlib.h" // using std::string for inputs
+#include "nanosvg/nanosvg.h"    // load SVG file
+#include "slic3r/GUI/CameraUtils.hpp"
+#include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
 #include "slic3r/GUI/GUI_ObjectManipulation.hpp"
+#include "slic3r/GUI/Jobs/EmbossJob.hpp"
+#include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/GUI/MainFrame.hpp" // to update title when add text
+#include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/MsgDialog.hpp"
-#include "slic3r/GUI/format.hpp"
-#include "slic3r/GUI/CameraUtils.hpp"
-#include "slic3r/GUI/Jobs/EmbossJob.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
-
-#include "libslic3r/Point.hpp"      
-#include "libslic3r/SVG.hpp"      // debug store
-#include "libslic3r/Geometry.hpp" // covex hull 2d
-#include "libslic3r/Timer.hpp" // covex hull 2d
-#include "libslic3r/Emboss.hpp" // heal_shape
-
-#include "libslic3r/NSVGUtils.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/ClipperUtils.hpp" // union_ex
-
-#include "imgui/imgui_stdlib.h" // using std::string for inputs
-#include "nanosvg/nanosvg.h"    // load SVG file
-
-#include <wx/display.h> // detection of change DPI
-#include <boost/log/trivial.hpp>
-
-#include <GL/glew.h>
-#include <chrono> // measure enumeration of fonts
-#include <sstream> // save for svg
-#include <array>
-#include <fstream>
-
 using namespace Slic3r;
 using namespace Slic3r::Emboss;
 using namespace Slic3r::GUI;
@@ -335,7 +341,7 @@ bool GLGizmoSVG::on_mouse(const wxMouseEvent &mouse_event)
 {
     // not selected volume
     if (m_volume == nullptr ||
-        get_model_volume(m_volume_id, m_parent.get_selection().get_model()->objects) == nullptr ||
+        get_model_volume(m_volume_id, m_parent.get_selection().get_model()->object_ptrs()) == nullptr ||
         !m_volume->emboss_shape.has_value()) return false;
 
     if (on_mouse_for_rotation(mouse_event)) return true;
@@ -365,7 +371,7 @@ void GLGizmoSVG::on_render() {
     if (const Selection &selection = m_parent.get_selection(); 
         selection.volumes_count() != 1 || // only one selected volume
         m_volume == nullptr || // already selected volume in gizmo
-        get_model_volume(m_volume_id, selection.get_model()->objects) == nullptr) // still exist model
+        get_model_volume(m_volume_id, selection.get_model()->object_ptrs()) == nullptr) // still exist model
         return;
 
     bool is_surface_dragging = m_surface_drag.has_value();
@@ -1155,7 +1161,7 @@ void GLGizmoSVG::set_volume_by_selection()
     if (gl_volume == nullptr)
         return reset_volume();
 
-    const ModelObjectPtrs &objects = selection.get_model()->objects;
+    const ModelObjectPtrs &objects = selection.get_model()->object_ptrs();
     ModelVolume *volume =get_model_volume(*gl_volume, objects);
     if (volume == nullptr)
         return reset_volume();
@@ -1242,7 +1248,7 @@ void GLGizmoSVG::calculate_scale() {
 
     Transform3d to_world = gl_volume->world_matrix();
 
-    const ModelVolume *volume_ptr = get_model_volume(*gl_volume, selection.get_model()->objects);
+    const ModelVolume *volume_ptr = get_model_volume(*gl_volume, selection.get_model()->object_ptrs());
     assert(volume_ptr != nullptr);
     assert(volume_ptr->emboss_shape.has_value());
     // Fix for volume loaded from 3mf
@@ -1304,7 +1310,7 @@ void GLGizmoSVG::close()
     // close gizmo == open it again
     auto &mng = m_parent.get_gizmos_manager();
     if (mng.get_current_type() == GLGizmosManager::Svg)
-        mng.open_gizmo(GLGizmosManager::Svg);
+        mng.open_gizmo(GLGizmosManager::Svg, false);
     reset_volume();
 }
 
@@ -2042,7 +2048,7 @@ void GLGizmoSVG::draw_model_type()
         // which discard m_volume pointer and set it to nullptr also selection is cleared so gizmo is automaticaly closed
         auto &mng = m_parent.get_gizmos_manager();
         if (mng.get_current_type() != GLGizmosManager::Svg)
-            mng.open_gizmo(GLGizmosManager::Svg);
+            mng.open_gizmo(GLGizmosManager::Svg, false);
         // TODO: select volume back - Ask @Sasa
     }
 }

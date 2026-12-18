@@ -1,16 +1,13 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2018 Martin Loidl @LoidlM
 ///|/ Copyright (c) Slic3r 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "GUI.hpp"
-#include "GUI_App.hpp"
-#include "format.hpp"
-#include "I18N.hpp"
 
-#include "libslic3r/AppConfig.hpp"
-#include "libslic3r/LocalesUtils.hpp"
+#include "GUI.hpp"
 
 #include <string>
 
@@ -20,6 +17,12 @@
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+
+#include "format.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
 #if __APPLE__
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #elif _WIN32
@@ -42,6 +45,10 @@ namespace Slic3r {
 class AppConfig;
 
 namespace GUI {
+
+// Append descriptions of borrowed substitutions to changes, preserving verbatim labels; allocations may throw.
+// Explicit choice labels use stored translations; choices without labels use their setting's translation policy.
+static void add_config_substitutions(const ConfigSubstitutions& conf_substitutions, wxString& changes);
 
 #if __APPLE__
 IOPMAssertionID assertionID;
@@ -177,7 +184,7 @@ static void add_config_substitutions(const ConfigSubstitutions& conf_substitutio
 			auto idx = def->enum_def->enum_to_index(conf_substitution.new_value->get_int());
 			new_val = idx.has_value() ?
 				wxString("\"") + def->enum_def->value(*idx) + "\"" + " (" +
-					_(from_u8(def->enum_def->label(*idx))) + ")" :
+					I18N::enum_display_label(*def, *idx) + ")" :
 				_L("Undefined");
 			break;
 		}
@@ -215,7 +222,8 @@ static void add_config_substitutions(const ConfigSubstitutions& conf_substitutio
 			new_val.Replace("!", "Disabled:");
 		}
 
-		changes += format_wxstr("<tr><td><b>\"%1%\" (%2%)</b></td><td>: ", def->opt_key, _(def->label)) +
+		changes += format_wxstr("<tr><td><b>\"%1%\" (%2%)</b></td><td>: ", def->opt_key,
+									 I18N::translate_in_domain(def->label, def->translation_domain, def->untranslated)) +
 				   format_wxstr(_L("%1% was substituted with %2%"), bold_string(conf_substitution.old_value), bold(new_val)) + 
 				   "</td></tr>";
 	}

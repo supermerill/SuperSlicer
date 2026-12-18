@@ -1,37 +1,42 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) 2020 Sergey Kovalev @RandoMan70
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "MKS.hpp"
 
 #include <algorithm>
-#include <ctime>
 #include <chrono>
+#include <ctime>
 #include <thread>
+
+#include <boost/algorithm/string.hpp>
+#include <boost/asio.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
-#include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
-#include <boost/asio.hpp>
-#include <boost/algorithm/string.hpp>
+#include <boost/property_tree/ptree.hpp>
 
-#include <wx/frame.h>
+#include <wx/checkbox.h>
 #include <wx/event.h>
+#include <wx/frame.h>
 #include <wx/progdlg.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
-#include <wx/checkbox.h>
 
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+
+#include "libslic3r/Updater/Http.hpp"
+#include "TCPConsole.hpp"
+#include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/MsgDialog.hpp"
-#include "slic3r/GUI/format.hpp"
-#include "Http.hpp"
-
 namespace fs = boost::filesystem;
 namespace pt = boost::property_tree;
 

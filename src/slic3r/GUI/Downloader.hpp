@@ -1,17 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 David Kocík @kocikdav
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_Downloader_hpp_
 #define slic3r_Downloader_hpp_
 
-#include "DownloaderFileGet.hpp"
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include <boost/filesystem/path.hpp>
-#include <wx/wx.h>
+
+#include <wx/event.h>
 
 namespace Slic3r {
 namespace GUI {
 
+class FileGet;
 class NotificationManager;
 
 enum DownloadState

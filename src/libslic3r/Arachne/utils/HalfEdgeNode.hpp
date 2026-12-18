@@ -4,9 +4,7 @@
 #ifndef UTILS_HALF_EDGE_NODE_H
 #define UTILS_HALF_EDGE_NODE_H
 
-#include <list>
-
-#include "../../Point.hpp"
+#include "libslic3r/Point.hpp"
 
 namespace Slic3r::Arachne
 {

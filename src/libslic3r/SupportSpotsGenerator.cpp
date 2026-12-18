@@ -2,49 +2,56 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "SupportSpotsGenerator.hpp"
 
-#include "BoundingBox.hpp"
-#include "ExPolygon.hpp"
-#include "ExtrusionEntity.hpp"
-#include "ExtrusionEntityCollection.hpp"
-#include "GCode/ExtrusionProcessor.hpp"
-#include "Line.hpp"
-#include "Point.hpp"
-#include "Polygon.hpp"
-#include "PrincipalComponents2D.hpp"
-#include "Print.hpp"
-#include "PrintBase.hpp"
-#include "PrintConfig.hpp"
-#include "Tesselate.hpp"
-#include "Thread.hpp"
-#include "Utils.hpp"
-#include "libslic3r.h"
-#include "tbb/blocked_range.h"
-#include "tbb/blocked_range2d.h"
-#include "tbb/parallel_reduce.h"
-#include <algorithm>
-#include <boost/log/trivial.hpp>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <functional>
 #include <limits>
-#include <oneapi/tbb/concurrent_vector.h>
-#include <oneapi/tbb/parallel_for.h>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
-#include <stack>
 #include <utility>
 #include <vector>
 
-#include "AABBTreeLines.hpp"
-#include "KDTreeIndirect.hpp"
-#include "libslic3r/Layer.hpp"
+#include <boost/log/trivial.hpp>
+
+#include <oneapi/tbb/concurrent_vector.h>
+#include <oneapi/tbb/parallel_for.h>
+
+#include <stack>
+
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Layer.hpp"
+
+#include "AABBTreeLines.hpp"
+#include <algorithm>
+#include "BoundingBox.hpp"
+#include "ExPolygon.hpp"
+#include "ExtrusionEntity.hpp"
+#include "ExtrusionGeometryUnits.hpp"
+#include "GCode/ExtrusionProcessor.hpp"
 #include "Geometry/ConvexHull.hpp"
+#include "KDTreeIndirect.hpp"
+#include "libslic3r.h"
+#include "Line.hpp"
+#include "Point.hpp"
+#include "PointUtils.hpp"
+#include "Polygon.hpp"
+#include "PrincipalComponents2D.hpp"
+#include "Print.hpp"
+#include "PrintObject.hpp"
+#include "PrintBase.hpp"
+#include "Config/PrintConfig.hpp"
+#include <tbb/blocked_range.h>
+#include <tbb/blocked_range2d.h>
+#include <tbb/parallel_reduce.h>
+#include "Tesselate.hpp"
+#include "Thread.hpp"
+#include "Utils.hpp"
 
 // #define DETAILED_DEBUG_LOGS
 // #define DEBUG_FILES
@@ -58,11 +65,36 @@ constexpr bool debug_files = false;
 #endif
 
 
+/* Estimate local support needs, curl and object-part stability from sliced layers.
+   Geometry readers retain continuous units and effective inherited attributes;
+   compatible runs preserve accumulated distance and curvature. Property-only
+   commands add no analysis segment. ObjectPart integrates each stored path with
+   its active width, restoring sibling scopes rather than reading legacy types.
+   Borrowed source trees must stay unchanged while their analysis views are used.
+   Projections, integral accumulators and support results own their values; source
+   identities are retained only for correlation, not for geometry ownership.
+
+       compute_local_supports()
+           |-- gather_entities_to_check()
+           |   |-- collect_extrusion_geometry_units()
+           |   `-- extrusion_geometry_runs()
+           `-- check_extrusion_entity_stability() [one compatible run]
+       ObjectPart::ObjectPart()
+           |-- collect_extrusion_geometry_units() [effective widths per branch]
+           `-- Integrals [planar area, centroid and moments]
+       estimate_supports_malformations() / estimate_malformations()
+           `-- stored units and runs -> projected ExtrusionLine values
+*/
+
+//Superslicer: this file is not correct for superslicer.
+// it recreate brim that already exist, it tries to check thigns by id intead of getting it directly.
+// it find problem where there isn't.
+
 namespace Slic3r::SupportSpotsGenerator {
 
 ExtrusionLine::ExtrusionLine() : a(Vec2f::Zero()), b(Vec2f::Zero()), len(0.0), origin_entity(nullptr) {}
-ExtrusionLine::ExtrusionLine(const Vec2f &a, const Vec2f &b, float len, const ExtrusionEntity *origin_entity)
-    : a(a), b(b), len(len), origin_entity(origin_entity)
+ExtrusionLine::ExtrusionLine(const Vec2f &a, const Vec2f &b, float len, const ExtrusionEntity *origin_entity, ExtrusionRole origin_role)
+    : a(a), b(b), len(len), origin_entity(origin_entity), origin_role(origin_role)
 {}
 
 ExtrusionLine::ExtrusionLine(const Vec2f &a, const Vec2f &b)
@@ -71,11 +103,31 @@ ExtrusionLine::ExtrusionLine(const Vec2f &a, const Vec2f &b)
 
 bool ExtrusionLine::is_external_perimeter() const
 {
-    assert(origin_entity != nullptr);
-    return origin_entity->role().is_external_perimeter();
+    return origin_role.is_external_perimeter();
 }
 
 using LD = AABBTreeLines::LinesDistancer<ExtrusionLine>;
+
+// Return the largest reference flow width in mm (Flow::width()) across regions,
+// or zero for an empty set. Maps bridge infill and external perimeter to
+// external perimeter flow, gap fill and internal infill to infill, solid infill
+// to solid infill, top solid infill to top solid infill, and all other roles to
+// perimeter flow.
+float get_flow_width(const LayerRegionSetCPtrs &regions, ExtrusionRole role);
+
+// Analyze one compatible run without breaking its accumulated distances or curvature.
+std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionGeometryRun &run,
+                                                         const LayerRegionSetCPtrs &layer_regions,
+                                                         const LD &prev_layer_lines,
+                                                         const AABBTreeLines::LinesDistancer<Linef> &prev_layer_boundary,
+                                                         const Params &params);
+
+// Borrow the object extrusion roots used to integrate this island's material.
+std::vector<const ExtrusionEntity*> gather_extrusions(const LayerSliceIsland &slice_island, const Layer *layer);
+
+struct EnitityToCheck;
+// Keep compatible runs and source scopes in the stability search's unit order.
+std::vector<EnitityToCheck> gather_entities_to_check(const Layer *layer);
 
 struct SupportGridFilter
 {
@@ -93,8 +145,8 @@ public:
         cell_size = Vec3f(voxel_size, voxel_size, voxel_size);
 
         Vec2crd size_half = po->size().head<2>().cwiseQuotient(Vec2crd(2, 2)) + Vec2crd::Ones();
-        Vec3f   min       = unscale(Vec3crd(-size_half.x(), -size_half.y(), 0)).cast<float>() - cell_size;
-        Vec3f   max       = unscale(Vec3crd(size_half.x(), size_half.y(), po->height())).cast<float>() + cell_size;
+        Vec3f   min       = unscale_p(Vec3crd(-size_half.x(), -size_half.y(), 0)).cast<float>() - cell_size;
+        Vec3f   max       = unscale_p(Vec3crd(size_half.x(), size_half.y(), po->height())).cast<float>() + cell_size;
 
         origin     = min;
         size       = max - min;
@@ -160,10 +212,10 @@ Integrals::Integrals(const Polygon &polygon)
         *this = Integrals{};
         return;
     }
-    Vec2f p0 = unscaled(polygon.first_point()).cast<float>();
+    Vec2f p0 = unscale_p(polygon.first_point()).cast<float>();
     for (size_t i = 2; i < polygon.points.size(); i++) {
-        Vec2f p1 = unscaled(polygon.points[i - 1]).cast<float>();
-        Vec2f p2 = unscaled(polygon.points[i]).cast<float>();
+        Vec2f p1 = unscale_p(polygon.points[i - 1]).cast<float>();
+        Vec2f p2 = unscale_p(polygon.points[i]).cast<float>();
 
         float sign = cross2(p1 - p0, p2 - p1) > 0 ? 1.0f : -1.0f;
 
@@ -190,16 +242,16 @@ Integrals::Integrals(const Polylines& polylines, const std::vector<float>& width
         Lines polyline{polylines[i].lines()};
         float width{widths[i]};
         for (const Line& line : polyline) {
-            Vec2f line_direction = unscaled(line.vector()).cast<float>();
+            Vec2f line_direction = unscale_p(line.vector()).cast<float>();
             Vec2f normal{line_direction.y(), -line_direction.x()};
             normal.normalize();
 
-            Vec2f line_a = unscaled(line.a).cast<float>();
-            Vec2f line_b = unscaled(line.b).cast<float>();
-            Vec2crd a = scaled(Vec2f{line_a + normal * width/2});
-            Vec2crd b = scaled(Vec2f{line_b + normal * width/2});
-            Vec2crd c = scaled(Vec2f{line_b - normal * width/2});
-            Vec2crd d = scaled(Vec2f{line_a - normal * width/2});
+            Vec2f line_a = unscale_p(line.a).cast<float>();
+            Vec2f line_b = unscale_p(line.b).cast<float>();
+            Vec2crd a = scale_p(Vec2f{line_a + normal * width/2});
+            Vec2crd b = scale_p(Vec2f{line_b + normal * width/2});
+            Vec2crd c = scale_p(Vec2f{line_b - normal * width/2});
+            Vec2crd d = scale_p(Vec2f{line_a - normal * width/2});
 
             const Polygon ractangle({a, b, c, d});
             Integrals integrals{ractangle};
@@ -221,19 +273,24 @@ SliceConnection estimate_slice_connection(size_t slice_idx, const Layer *layer)
 {
     SliceConnection connection;
 
-    const LayerSlice   &slice       = layer->lslices_ex[slice_idx];
-    Polygons           slice_polys  = to_polygons(layer->lslices()[slice_idx]);
-    BoundingBox slice_bb = get_extents(slice_polys);
+    const LayerSliceIsland &layer_island_ptr  = layer->islands()[slice_idx];
+    Polygons           slice_polys  = to_polygons(layer_island_ptr.get_slice()/*layer->lslices()[slice_idx]*/);
+    BoundingBox slice_bb = layer_island_ptr.get_bounding_box(); //get_extents(slice_polys);
     const Layer        *lower_layer = layer->lower_layer;
 
-    std::unordered_set<size_t> linked_slices_below;
-    for (const auto &link : slice.overlaps_below) { linked_slices_below.insert(link.slice_idx); }
+    //std::unordered_set<size_t> linked_slices_below;
+    std::unordered_set<const LayerSliceIsland*> linked_slices_below;
+    for (const auto &link : layer_island_ptr.overlaps_below) { linked_slices_below.insert(link.to); }
     if (linked_slices_below.empty())
         return connection;
 
     ExPolygons below{};
-    for (const auto &linked_slice_idx_below : linked_slices_below) { below.push_back(lower_layer->lslices()[linked_slice_idx_below]); }
-    Polygons below_polys = to_polygons(below);
+    for (const LayerSliceIsland *linked_slice_below : linked_slices_below) { 
+        //below.push_back(lower_layer->lslices()[linked_slice_idx_below]);
+        below.push_back(linked_slice_below->get_slice());
+    }
+    // need union_ instead of to_polygon because 'below' isn't sorted.
+    Polygons below_polys = union_(below);
     if (below_polys.empty())
         return connection;
 
@@ -241,13 +298,12 @@ SliceConnection estimate_slice_connection(size_t slice_idx, const Layer *layer)
 
     Polygons overlap = intersection(ClipperUtils::clip_clipper_polygons_with_subject_bbox(slice_polys, below_bb),
                                     ClipperUtils::clip_clipper_polygons_with_subject_bbox(below_polys, slice_bb));
-    ensure_valid(overlap);
     if (overlap.empty())
         return connection;
 
     const Integrals integrals{overlap};
     connection.area += integrals.area;
-    connection.centroid_accumulator += Vec3f(integrals.x_i.x(), integrals.x_i.y(), layer->print_z * integrals.area);
+    connection.centroid_accumulator += Vec3f(integrals.x_i.x(), integrals.x_i.y(), layer->unscaled_print_z() * integrals.area);
     connection.second_moment_of_area_accumulator += integrals.x_i_squared;
     connection.second_moment_of_area_covariance_accumulator += integrals.xy;
 
@@ -260,15 +316,15 @@ PrecomputedSliceConnections precompute_slices_connections(const PrintObject *po)
     PrecomputedSliceConnections result{};
     for (size_t lidx = 0; lidx < po->layer_count(); lidx++) {
         result.emplace_back(std::vector<SliceConnection>{});
-        for (size_t slice_idx = 0; slice_idx < po->get_layer(lidx)->lslices_ex.size(); slice_idx++) {
+        for (size_t slice_idx = 0; slice_idx < po->layer(lidx).islands().size(); slice_idx++) {
             result[lidx].push_back(SliceConnection{});
         }
     }
 
     Slic3r::parallel_for(size_t(0), po->layers().size(), [po, &result](size_t lidx) {
-            const Layer *l = po->get_layer(lidx);
-            Slic3r::parallel_for(size_t(0), l->lslices_ex.size(), [lidx, l, &result](size_t slice_idx) {
-                    result[lidx][slice_idx] = estimate_slice_connection(slice_idx, l);
+            const Layer &l = po->layer(lidx);
+            Slic3r::parallel_for(size_t(0), l.islands().size(), [lidx, &l, &result](size_t slice_idx) {
+                    result[lidx][slice_idx] = estimate_slice_connection(slice_idx, &l);
                 }
             );
         }
@@ -277,17 +333,29 @@ PrecomputedSliceConnections precompute_slices_connections(const PrintObject *po)
     return result;
 };
 
-float get_flow_width(const LayerRegion *region, ExtrusionRole role)
+float get_flow_width(const LayerRegionSetCPtrs &regions, ExtrusionRole role)
 {
-    if (role == ExtrusionRole::BridgeInfill) return region->flow(FlowRole::frExternalPerimeter).width();
-    if (role == ExtrusionRole::ExternalPerimeter) return region->flow(FlowRole::frExternalPerimeter).width();
-    if (role == ExtrusionRole::GapFill) return region->flow(FlowRole::frInfill).width();
-    if (role == ExtrusionRole::Perimeter) return region->flow(FlowRole::frPerimeter).width();
-    if (role == ExtrusionRole::SolidInfill) return region->flow(FlowRole::frSolidInfill).width();
-    if (role == ExtrusionRole::InternalInfill) return region->flow(FlowRole::frInfill).width();
-    if (role == ExtrusionRole::TopSolidInfill) return region->flow(FlowRole::frTopSolidInfill).width();
-    // default
-    return region->flow(FlowRole::frPerimeter).width();
+    //get biggest
+    float max = 0;
+    for (const LayerRegion *region : regions) {
+        if (role == ExtrusionRole::BridgeInfill)
+            max = std::max(max, region->flow(FlowRole::frExternalPerimeter).width());
+        else if (role == ExtrusionRole::ExternalPerimeter)
+            max = std::max(max, region->flow(FlowRole::frExternalPerimeter).width());
+        else if (role == ExtrusionRole::GapFill)
+            max = std::max(max, region->flow(FlowRole::frInfill).width());
+        else if (role == ExtrusionRole::Perimeter)
+            max = std::max(max, region->flow(FlowRole::frPerimeter).width());
+        else if (role == ExtrusionRole::SolidInfill)
+            max = std::max(max, region->flow(FlowRole::frSolidInfill).width());
+        else if (role == ExtrusionRole::InternalInfill)
+            max = std::max(max, region->flow(FlowRole::frInfill).width());
+        else if (role == ExtrusionRole::TopSolidInfill)
+            max = std::max(max, region->flow(FlowRole::frTopSolidInfill).width());
+        else // default
+            max = std::max(max, region->flow(FlowRole::frPerimeter).width());
+    }
+    return max;
 }
 
 float estimate_curled_up_height(
@@ -329,20 +397,22 @@ float estimate_curled_up_height(
     return curled_up_height;
 }
 
-std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionEntity                      *entity,
-                                                            const LayerRegion                          *layer_region,
+std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionGeometryRun                 &run,
+                                                            const LayerRegionSetCPtrs                  &layer_regions,
                                                             const LD                                   &prev_layer_lines,
                                                             const AABBTreeLines::LinesDistancer<Linef> &prev_layer_boundary,
                                                             const Params                               &params)
 {
-    assert(!entity->is_collection());
-    if (entity->role().is_bridge() && !entity->role().is_perimeter()) {
+    assert(!layer_regions.empty());
+    const ArcPolyline polyline = extrusion_geometry_polyline(run);
+    const ExtrusionRole role = extrusion_geometry_role(run);
+    if (role.is_bridge() && !role.is_perimeter()) {
         // pure bridges are handled separately, beacuse we need to align the forward and backward direction support points
-        if (entity->length() < scale_(params.min_distance_to_allow_local_supports)) {
+        if (polyline.length() < scale_d(params.min_distance_to_allow_local_supports)) {
             return {};
         }
-        const float                                    flow_width = get_flow_width(layer_region, entity->role());
-        const Polyline entity_points = entity->as_polyline().to_polyline(scale_t(flow_width*4));
+        const float                                    flow_width = get_flow_width(layer_regions, role);
+        const Polyline entity_points = polyline.to_polyline(scale_i(flow_width*4));
         std::vector<ExtrusionProcessor::ExtendedPoint> annotated_points =
             ExtrusionProcessor::estimate_points_properties<true, true, true, true>(entity_points.points, prev_layer_boundary,
                                                                                    flow_width, params.bridge_distance);
@@ -362,7 +432,7 @@ std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionEntit
             float             line_len        = (prev_point.position - curr_point.position).norm();
             Vec2d line_dir = line_len > EPSILON ? Vec2d((curr_point.position - prev_point.position) / double(line_len)) : Vec2d::Zero();
 
-            ExtrusionLine line_out{prev_point.position.cast<float>(), curr_point.position.cast<float>(), line_len, entity};
+            ExtrusionLine line_out{prev_point.position.cast<float>(), curr_point.position.cast<float>(), line_len, run.unit_root, role};
 
             float max_bridge_len = std::max(params.support_points_interface_radius * 2.0f,
                                             params.bridge_distance /
@@ -391,13 +461,13 @@ std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionEntit
         return lines_out;
 
     } else { // single extrusion path, with possible varying parameters
-        if (entity->length() < scale_(params.min_distance_to_allow_local_supports)) {
+        if (polyline.length() < scale_d(params.min_distance_to_allow_local_supports)) {
             return {};
         }
 
-        const float flow_width = get_flow_width(layer_region, entity->role());
+        const float flow_width = get_flow_width(layer_regions, role);
         // Compute only unsigned distance - prev_layer_lines can contain unconnected paths, thus the sign of the distance is unreliable
-        const Polyline entity_points = entity->as_polyline().to_polyline(scale_t(flow_width*4));
+        const Polyline entity_points = polyline.to_polyline(scale_i(flow_width*4));
         std::vector<ExtrusionProcessor::ExtendedPoint> annotated_points =
             ExtrusionProcessor::estimate_points_properties<true, true, false, false>(entity_points.points, prev_layer_lines,
                                                                                      flow_width, params.bridge_distance);
@@ -410,7 +480,7 @@ std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionEntit
             ExtrusionProcessor::ExtendedPoint       &curr_point = annotated_points[i];
             const ExtrusionProcessor::ExtendedPoint &prev_point = i > 0 ? annotated_points[i - 1] : annotated_points[i];
             float                                    line_len   = (prev_point.position - curr_point.position).norm();
-            ExtrusionLine line_out{prev_point.position.cast<float>(), curr_point.position.cast<float>(), line_len, entity};
+            ExtrusionLine line_out{prev_point.position.cast<float>(), curr_point.position.cast<float>(), line_len, run.unit_root, role};
 
             Vec2f middle                               = 0.5 * (line_out.a + line_out.b);
             auto [middle_distance, bottom_line_idx, x] = prev_layer_lines.distance_from_lines_extra<false>(middle);
@@ -451,7 +521,7 @@ std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionEntit
             }
 
             line_out.curled_up_height = estimate_curled_up_height(middle_distance, 0.5 * (prev_point.curvature + curr_point.curvature),
-                                                                  layer_region->layer()->height, flow_width, bottom_line.curled_up_height,
+                                                                  (*layer_regions.begin())->layer()->unscaled_height(), flow_width, bottom_line.curled_up_height,
                                                                   params);
 
             lines_out.push_back(line_out);
@@ -504,7 +574,7 @@ float compute_second_moment(
 }
 
 ObjectPart::ObjectPart(
-    const std::vector<const ExtrusionEntityCollection*>& extrusion_collections,
+    const std::vector<const ExtrusionEntity*>& extrusion_collections,
     const bool connected_to_bed,
     const coordf_t print_head_z,
     const coordf_t layer_height,
@@ -517,45 +587,30 @@ ObjectPart::ObjectPart(
     const coordf_t bottom_z = print_head_z - layer_height;
     const coordf_t center_z = print_head_z - layer_height / 2;
 
-    class EEAcu : public ExtrusionVisitorRecursiveConst
-    {
-    public:
-        using ExtrusionVisitorRecursiveConst::use;
-        ObjectPart *to_fill;
-        const coordf_t layer_h;
-        const coordf_t centerz;
-        const coordf_t bottomz;
-        EEAcu(ObjectPart *obj, coordf_t lh, coordf_t center_z, coordf_t bottom_z) : to_fill(obj), layer_h(lh), centerz(center_z), bottomz(bottom_z) {}
-        void use_polyline(Polyline &&polyline, float width) {
-            const Integrals integrals{{polyline}, {width}};
-            const float volume = integrals.area * layer_h;
-            to_fill->volume += volume;
-            to_fill->volume_centroid_accumulator += to_3d(integrals.x_i, centerz * integrals.area) / integrals.area * volume;
-            if (to_fill->connected_to_bed) {
-                to_fill->sticking_area += integrals.area;
-                to_fill->sticking_centroid_accumulator += to_3d(integrals.x_i, bottomz * integrals.area);
-                to_fill->sticking_second_moment_of_area_accumulator += integrals.x_i_squared;
-                to_fill->sticking_second_moment_of_area_covariance_accumulator += integrals.xy;
+    for (const ExtrusionEntity *collection : extrusion_collections) {
+        for (const ExtrusionGeometryUnit &unit : collect_extrusion_geometry_units(*collection)) {
+            for (const ExtrusionGeometryLeaf &leaf : unit.leaves) {
+                if (leaf.attributes == nullptr || leaf.polyline->size() < 2)
+                    continue;
+                Polyline polyline = leaf.polyline->to_polyline(leaf.attributes->width / 10);
+                if (leaf.polyline->has_z_offset()) {
+                    // Project vertical segments before applying the unchanged planar integral.
+                    polyline.douglas_peucker(SCALED_EPSILON * 2);
+                    if (polyline.length() <= SCALED_EPSILON)
+                        continue;
+                }
+                const Integrals integrals{{polyline}, {leaf.attributes->width}};
+                const float volume = integrals.area * layer_height;
+                this->volume += volume;
+                this->volume_centroid_accumulator += to_3d(integrals.x_i, center_z * integrals.area) / integrals.area * volume;
+                if (this->connected_to_bed) {
+                    this->sticking_area += integrals.area;
+                    this->sticking_centroid_accumulator += to_3d(integrals.x_i, bottom_z * integrals.area);
+                    this->sticking_second_moment_of_area_accumulator += integrals.x_i_squared;
+                    this->sticking_second_moment_of_area_covariance_accumulator += integrals.xy;
+                }
             }
         }
-        void use(const ExtrusionPath &path) override {
-            use_polyline(path.as_polyline().to_polyline(path.width()/10), path.width());
-        }
-        void use(const ExtrusionPath3D &path) override {
-            Polyline poly = path.as_polyline().to_polyline(path.width()/10);
-            poly.douglas_peucker(SCALED_EPSILON * 2);
-            if(poly.length() > SCALED_EPSILON)
-                use_polyline(std::move(poly), path.width());
-        }
-    };
-    
-    ObjectPart *me = this;
-    EEAcu visitor(me, layer_height, center_z, bottom_z);
-    for (const ExtrusionEntityCollection *collection : extrusion_collections) {
-        if (collection->empty()) {
-            continue;
-        }
-        collection->visit(visitor);
     }
     //    ExtrusionEntityCollection coll = collection->flatten(false);
     //    for (const ExtrusionEntity* entity: coll.entities()) {
@@ -644,9 +699,9 @@ float ObjectPart::compute_elastic_section_modulus(
     if (second_moment_of_area < EPSILON) { return 0.0f; }
 
     Vec2f centroid                = integrals.x_i / integrals.area;
-    float extreme_fiber_dist      = line_alg::distance_to(Linef(centroid.head<2>().cast<double>(),
+    float extreme_fiber_dist      = std::sqrt(line_alg::distance_to_squared(Linef(centroid.head<2>().cast<double>(),
                                                                 (centroid.head<2>() + Vec2f(line_dir.y(), -line_dir.x())).cast<double>()),
-                                                          extreme_point.head<2>().cast<double>());
+                                                          extreme_point.head<2>().cast<double>()));
 
     float elastic_section_modulus = second_moment_of_area / extreme_fiber_dist;
 
@@ -776,29 +831,17 @@ std::tuple<float, SupportPointCause> ObjectPart::is_stable_while_extruding(const
     }
 }
 
-std::vector<const ExtrusionEntityCollection*> gather_extrusions(const LayerSlice& slice, const Layer* layer) {
+std::vector<const ExtrusionEntity*> gather_extrusions(const LayerSliceIsland& slice_island, const Layer* layer) {
     // TODO reserve might be good, benchmark
-    std::vector<const ExtrusionEntityCollection*> result;
+    std::vector<const ExtrusionEntity*> result;
 
-    for (const auto &island : slice.islands) {
-        const LayerRegion *perimeter_region = layer->get_region(island.perimeters.region());
-        for (size_t perimeter_idx : island.perimeters) {
-            auto collection = static_cast<const ExtrusionEntityCollection *>(
-                perimeter_region->perimeters().entities()[perimeter_idx]
-            );
-            result.push_back(collection);
-        }
-        for (const LayerExtrusionRange &fill_range : island.fills) {
-            const LayerRegion *fill_region = layer->get_region(fill_range.region());
-            for (size_t fill_idx : fill_range) {
-                auto collection = static_cast<const ExtrusionEntityCollection *>(
-                   fill_region->fills().entities()[fill_idx]
-                );
-                result.push_back(collection);
-            }
-        }
-        const ExtrusionEntityCollection& collection = perimeter_region->thin_fills();
-        result.push_back(&collection);
+    for (const LayerRegionIsland &region_island_ptr : slice_island.regions_islands()) {
+        if(region_island_ptr.has_extrusion(LayerRegionIsland::PERIMETERS))
+            result.push_back(&region_island_ptr.extrusion(LayerRegionIsland::PERIMETERS));
+        if(region_island_ptr.has_extrusion(LayerRegionIsland::INFILLS))
+            result.push_back(&region_island_ptr.extrusion(LayerRegionIsland::INFILLS));
+        if(region_island_ptr.has_extrusion(LayerRegionIsland::GAP_FILLS))
+            result.push_back(&region_island_ptr.extrusion(LayerRegionIsland::GAP_FILLS));
     }
     return result;
 }
@@ -818,7 +861,7 @@ Polygons get_brim(const Layer* layer, const size_t slice_idx, const float brim_w
         Polygon brim_hole = slice_polygon.contour;
         brim_hole.reverse();
         // For very small polygons, the expand may result in empty vector, even thought the input is correct.
-        Polygons c = expand(slice_polygon.contour, scale_t(brim_width_outer));
+        Polygons c = expand(slice_polygon.contour, scale_i(brim_width_outer));
         if (!c.empty()) {
             brim.push_back(ExPolygon{c.front(), brim_hole});
         }
@@ -827,7 +870,7 @@ Polygons get_brim(const Layer* layer, const size_t slice_idx, const float brim_w
         Polygons brim_contours = slice_polygon.holes;
         polygons_reverse(brim_contours);
         for (const Polygon &brim_contour : brim_contours) {
-            Polygons brim_holes = shrink({brim_contour}, scale_t(brim_width_inner));
+            Polygons brim_holes = shrink({brim_contour}, scale_i(brim_width_inner));
             polygons_reverse(brim_holes);
             ExPolygon inner_brim{brim_contour};
             inner_brim.holes = brim_holes;
@@ -942,49 +985,28 @@ struct LocalSupports {
 
 struct EnitityToCheck
 {
-    const ExtrusionEntity *e;
-    const LayerRegion     *region;
+    ExtrusionGeometryRun run;
+    LayerRegionSetCPtrs regions;
     size_t                 slice_idx;
 };
 
-// TODO DRY: Very similar to gather extrusions.
 std::vector<EnitityToCheck> gather_entities_to_check(const Layer* layer) {
-    auto get_flat_entities = [](const ExtrusionEntity *e) {
-        std::vector<const ExtrusionEntity *> entities;
-        std::vector<const ExtrusionEntity *> queue{e};
-        while (!queue.empty()) {
-            const ExtrusionEntity *next = queue.back();
-            queue.pop_back();
-            if (next->is_collection()) {
-                for (const ExtrusionEntity *e : static_cast<const ExtrusionEntityCollection *>(next)->entities()) {
-                    queue.push_back(e);
-                }
-            } else {
-                entities.push_back(next);
-            }
-        }
-        return entities;
-    };
-
     std::vector<EnitityToCheck> entities_to_check;
-    for (size_t slice_idx = 0; slice_idx < layer->lslices_ex.size(); ++slice_idx) {
-        const LayerSlice &slice = layer->lslices_ex.at(slice_idx);
-        for (const auto &island : slice.islands) {
-            for (const LayerExtrusionRange &fill_range : island.fills) {
-                const LayerRegion *fill_region = layer->get_region(fill_range.region());
-                for (size_t fill_idx : fill_range) {
-                    for (const ExtrusionEntity *e : get_flat_entities(fill_region->fills().entities()[fill_idx])) {
-                        if (e->role() == ExtrusionRole::BridgeInfill) {
-                            entities_to_check.push_back({e, fill_region, slice_idx});
-                        }
+    for (size_t slice_idx = 0; slice_idx < layer->islands().size(); ++slice_idx) {
+        const LayerSliceIsland &layer_island_ptr = layer->islands()[slice_idx];
+        for (const LayerRegionIsland &region_island_ptr : layer_island_ptr.regions_islands()) {
+            for (const ExtrusionRole category : {LayerRegionIsland::INFILLS, LayerRegionIsland::PERIMETERS}) {
+                if (!region_island_ptr.has_extrusion(category))
+                    continue;
+                const std::vector<ExtrusionGeometryUnit> units = collect_extrusion_geometry_units(region_island_ptr.extrusion(category));
+                // The stability search visits separate units in its historical LIFO order.
+                for (size_t unit_idx = units.size(); unit_idx-- > 0;) {
+                    std::vector<ExtrusionGeometryRun> runs = extrusion_geometry_runs(units[unit_idx]);
+                    for (ExtrusionGeometryRun &run : runs) {
+                        if (category == LayerRegionIsland::INFILLS && extrusion_geometry_role(run) != ExtrusionRole::BridgeInfill)
+                            continue;
+                        entities_to_check.push_back({std::move(run), region_island_ptr.regions(), slice_idx});
                     }
-                }
-            }
-
-            const LayerRegion *perimeter_region = layer->get_region(island.perimeters.region());
-            for (size_t perimeter_idx : island.perimeters) {
-                for (const ExtrusionEntity *e : get_flat_entities(perimeter_region->perimeters().entities()[perimeter_idx])) {
-                    entities_to_check.push_back({e, perimeter_region, slice_idx});
                 }
             }
         }
@@ -1006,8 +1028,8 @@ LocalSupports compute_local_supports(
         (previous_layer_boundary ? AABBTreeLines::LinesDistancer<Linef>{*previous_layer_boundary} : AABBTreeLines::LinesDistancer<Linef>{});
 
     if constexpr (debug_files) {
-        for (const auto &e_to_check : entities_to_check) {
-            for (const auto &line : check_extrusion_entity_stability(e_to_check.e, e_to_check.region, prev_layer_ext_perim_lines,
+        for (const EnitityToCheck &e_to_check : entities_to_check) {
+            for (const ExtrusionLine &line : check_extrusion_entity_stability(e_to_check.run, e_to_check.regions, prev_layer_ext_perim_lines,
                                                                      prev_layer_boundary_distancer, params)) {
                 if (line.support_point_generated.has_value()) {
                     unstable_lines_per_slice[e_to_check.slice_idx].push_back(line);
@@ -1024,7 +1046,7 @@ LocalSupports compute_local_supports(
                               for (size_t entity_idx = r.begin(); entity_idx < r.end(); ++entity_idx) {
                                   const auto &e_to_check = entities_to_check[entity_idx];
                                   for (const auto &line :
-                                       check_extrusion_entity_stability(e_to_check.e, e_to_check.region, prev_layer_ext_perim_lines,
+                                        check_extrusion_entity_stability(e_to_check.run, e_to_check.regions, prev_layer_ext_perim_lines,
                                                                         prev_layer_boundary_distancer, params)) {
                                       if (line.support_point_generated.has_value()) {
                                           unstable_lines_per_slice[e_to_check.slice_idx].push_back(line);
@@ -1062,9 +1084,9 @@ SliceMappings update_active_object_parts(const Layer                        *lay
 {
     SliceMappings new_slice_mappings;
 
-    for (size_t slice_idx = 0; slice_idx < layer->lslices_ex.size(); ++slice_idx) {
-        const LayerSlice &slice             = layer->lslices_ex.at(slice_idx);
-        const std::vector<const ExtrusionEntityCollection*> extrusion_collections{gather_extrusions(slice, layer)};
+    for (size_t slice_idx = 0; slice_idx < layer->islands().size(); ++slice_idx) {
+        const LayerSliceIsland &layer_island_ptr = layer->islands()[slice_idx];
+        const std::vector<const ExtrusionEntity*> extrusion_collections{gather_extrusions(layer_island_ptr, layer)};
         const bool connected_to_bed = int(layer->id()) == params.raft_layers_count;
 
         const std::optional<Polygons> brim{
@@ -1075,17 +1097,17 @@ SliceMappings update_active_object_parts(const Layer                        *lay
         ObjectPart new_part{
             extrusion_collections,
             connected_to_bed,
-            layer->print_z,
-            layer->height,
+            layer->unscaled_print_z(),
+            layer->unscaled_height(),
             brim
         };
 
         const SliceConnection &connection_to_below = precomputed_slice_connections[slice_idx];
 
 #ifdef DETAILED_DEBUG_LOGS
-        std::cout << "SLICE IDX: " << slice_idx << std::endl;
-        for (const auto &link : slice.overlaps_below) {
-            std::cout << "connected to slice below: " << link.slice_idx << "  by area : " << link.area << std::endl;
+        std::cout << "SLICE IDX: " << slice_idx << ", ptr:" << uint64_t(layer_island_ptr.get()) << std::endl;
+        for (const auto &link : layer_island_ptr.overlaps_below) {
+            std::cout << "connected to slice below: " << (uint64_t(link.to)) << "  by area : " << link.area << std::endl;
         }
         connection_to_below.print_info("CONNECTION TO BELOW");
 #endif
@@ -1100,10 +1122,19 @@ SliceMappings update_active_object_parts(const Layer                        *lay
             // MERGE parts
             {
                 std::unordered_set<size_t> parts_ids;
-                for (const auto &link : slice.overlaps_below) {
-                    size_t part_id = active_object_parts.get_flat_id(previous_slice_mappings.index_to_object_part_mapping.at(link.slice_idx));
+                assert(layer->lower_layer);
+                for (const auto &link : layer_island_ptr.overlaps_below) {
+                    size_t below_idx = size_t(-1);
+                    for (size_t i = 0; i < layer->lower_layer->islands().size(); ++i) {
+                        if (&layer->lower_layer->islands()[i] == link.to) {
+                            below_idx = i;
+                            break;
+                        }
+                    }
+                    assert(below_idx != size_t(-1));
+                    const size_t part_id = active_object_parts.get_flat_id(previous_slice_mappings.index_to_object_part_mapping.at(below_idx));
                     parts_ids.insert(part_id);
-                    transfered_weakest_connection.add(previous_slice_mappings.index_to_weakest_connection.at(link.slice_idx));
+                    transfered_weakest_connection.add(previous_slice_mappings.index_to_weakest_connection.at(below_idx));
                 }
 
                 final_part_id = *parts_ids.begin();
@@ -1117,7 +1148,7 @@ SliceMappings update_active_object_parts(const Layer                        *lay
                     }
                 }
             }
-            const float bottom_z = layer->bottom_z();
+            const float bottom_z = (float)unscaled(layer->scaled_bottom_z());
             auto estimate_conn_strength = [bottom_z](const SliceConnection &conn) {
                 if (conn.area < EPSILON) { // connection is empty, does not exists. Return max strength so that it is not picked as the
                                            // weakest connection.
@@ -1194,23 +1225,23 @@ std::tuple<SupportPoints, PartialObjects> check_stability(const PrintObject     
 
     for (size_t layer_idx = 0; layer_idx < po->layer_count(); ++layer_idx) {
         cancel_func();
-        const Layer *layer                 = po->get_layer(layer_idx);
-        float        bottom_z              = layer->bottom_z();
+        const Layer &layer                 = po->layer(layer_idx);
+        float        bottom_z              = (float)unscaled(layer.scaled_bottom_z());
 
-        slice_mappings = update_active_object_parts(layer, params, precomputed_slices_connections[layer_idx], slice_mappings, active_object_parts, partial_objects);
+        slice_mappings = update_active_object_parts(&layer, params, precomputed_slices_connections[layer_idx], slice_mappings, active_object_parts, partial_objects);
 
-        std::optional<Linesf> prev_layer_boundary = layer->lower_layer != nullptr ?
-                                                        std::optional{to_unscaled_linesf(layer->lower_layer->lslices())} :
+        std::optional<Linesf> prev_layer_boundary = layer.lower_layer != nullptr ?
+                                                        std::optional{to_unscaled_linesf(layer.lower_layer->lslices())} :
                                                         std::nullopt;
 
         LocalSupports local_supports{
-            compute_local_supports(gather_entities_to_check(layer), prev_layer_boundary, prev_layer_ext_perim_lines, layer->lslices_ex.size(), params)};
+            compute_local_supports(gather_entities_to_check(&layer), prev_layer_boundary, prev_layer_ext_perim_lines, layer.islands().size(), params)};
 
         std::vector<ExtrusionLine> current_layer_ext_perims_lines{};
         current_layer_ext_perims_lines.reserve(prev_layer_ext_perim_lines.get_lines().size());
         // All object parts updated, and for each slice we have coresponding weakest connection.
         // We can now check each slice and its corresponding weakest connection and object part for stability.
-        for (size_t slice_idx = 0; slice_idx < layer->lslices_ex.size(); ++slice_idx) {
+        for (size_t slice_idx = 0; slice_idx < layer.islands().size(); ++slice_idx) {
             ObjectPart                &part         = active_object_parts.access(slice_mappings.index_to_object_part_mapping[slice_idx]);
             SliceConnection           &weakest_conn = slice_mappings.index_to_weakest_connection[slice_idx];
 
@@ -1295,7 +1326,7 @@ std::tuple<SupportPoints, PartialObjects> full_search(const PrintObject *po, con
     return results;
 }
 
-void estimate_supports_malformations(SupportLayerPtrs &layers, float flow_width, const Params &params)
+void estimate_supports_malformations(LayerUPtrs &layers, float flow_width, const Params &params)
 {
 #ifdef DEBUG_FILES
     FILE *debug_file = boost::nowide::fopen(debug_out_path("supports_malformations.obj").c_str(), "w");
@@ -1304,39 +1335,62 @@ void estimate_supports_malformations(SupportLayerPtrs &layers, float flow_width,
 
     AABBTreeLines::LinesDistancer<ExtrusionLine> prev_layer_lines{};
 
-    for (SupportLayer *l : layers) {
+    for (LayerUPtr &l : layers) {
         l->curled_lines.clear();
         std::vector<ExtrusionLine> current_layer_lines;
-        ExtrusionEntityCollection coll = l->support_fills.flatten(false);
-        for (const ExtrusionEntity *extrusion : coll.entities()) {
-            Polyline pl = extrusion->as_polyline().to_polyline(scale_t(flow_width*4));
-            Polygon  pol(pl.points);
-            pol.make_counter_clockwise();
-
-            auto annotated_points = ExtrusionProcessor::estimate_points_properties<true, true, false, false>(pol.points, prev_layer_lines,
-                                                                                                             flow_width);
-
-            for (size_t i = 0; i < annotated_points.size(); ++i) {
-                const ExtrusionProcessor::ExtendedPoint &a = i > 0 ? annotated_points[i - 1] : annotated_points[i];
-                const ExtrusionProcessor::ExtendedPoint &b = annotated_points[i];
-                ExtrusionLine line_out{a.position.cast<float>(), b.position.cast<float>(), float((a.position - b.position).norm()),
-                                       extrusion};
-
-                Vec2f middle                               = 0.5 * (line_out.a + line_out.b);
-                auto [middle_distance, bottom_line_idx, x] = prev_layer_lines.distance_from_lines_extra<false>(middle);
-                ExtrusionLine bottom_line                  = prev_layer_lines.get_lines().empty() ? ExtrusionLine{} :
-                                                                                                    prev_layer_lines.get_line(bottom_line_idx);
-
-                Vec2f v1   = (bottom_line.b - bottom_line.a);
-                Vec2f v2   = (a.position.cast<float>() - bottom_line.a);
-                auto  d    = (v1.x() * v2.y()) - (v1.y() * v2.x());
-                float sign = (d > 0) ? -1.0f : 1.0f;
-
-                line_out.curled_up_height = estimate_curled_up_height(middle_distance * sign, 0.5 * (a.curvature + b.curvature), l->height,
-                                                                      flow_width, bottom_line.curled_up_height, params);
-
-                current_layer_lines.push_back(line_out);
+        std::vector<const ExtrusionEntity *> coll;
+        for (const LayerSliceIsland &island : l->islands()) {
+            for (const LayerRegionIsland &region_island : island.regions_islands()) {
+                if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                    coll.push_back(&region_island.extrusion(LayerRegionIsland::SUPPORT));
+                }
+                if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                    coll.push_back(&region_island.extrusion(LayerRegionIsland::SUPPORT_INTERFACE));
+                }
             }
+        }
+        for (const ExtrusionEntity *extrusion : coll) {
+          for (const ExtrusionGeometryUnit &unit : collect_extrusion_geometry_units(*extrusion)) {
+            for (const ExtrusionGeometryRun &run : extrusion_geometry_runs(unit)) {
+                const ArcPolyline arcpolyline = extrusion_geometry_polyline(run);
+                const ExtrusionRole role = extrusion_geometry_role(run);
+                Polyline pl = arcpolyline.to_polyline(scale_i(flow_width * 4));
+                Polygon pol(pl.points);
+                pol.make_counter_clockwise();
+
+                auto annotated_points =
+                    ExtrusionProcessor::estimate_points_properties<true, true, false, false>(pol.points,
+                                                                                             prev_layer_lines,
+                                                                                             flow_width);
+
+                for (size_t i = 0; i < annotated_points.size(); ++i) {
+                    const ExtrusionProcessor::ExtendedPoint &a = i > 0 ? annotated_points[i - 1] :
+                                                                         annotated_points[i];
+                    const ExtrusionProcessor::ExtendedPoint &b = annotated_points[i];
+                    ExtrusionLine line_out{a.position.cast<float>(), b.position.cast<float>(),
+                                           float((a.position - b.position).norm()), run.unit_root, role};
+
+                    Vec2f middle = 0.5 * (line_out.a + line_out.b);
+                    auto [middle_distance, bottom_line_idx,
+                          x] = prev_layer_lines.distance_from_lines_extra<false>(middle);
+                    ExtrusionLine bottom_line = prev_layer_lines.get_lines().empty() ?
+                        ExtrusionLine{} :
+                        prev_layer_lines.get_line(bottom_line_idx);
+
+                    Vec2f v1 = (bottom_line.b - bottom_line.a);
+                    Vec2f v2 = (a.position.cast<float>() - bottom_line.a);
+                    auto d = (v1.x() * v2.y()) - (v1.y() * v2.x());
+                    float sign = (d > 0) ? -1.0f : 1.0f;
+
+                    line_out.curled_up_height = estimate_curled_up_height(middle_distance * sign,
+                                                                          0.5 * (a.curvature + b.curvature),
+                                                                          l->unscaled_height(), flow_width,
+                                                                          bottom_line.curled_up_height, params);
+
+                    current_layer_lines.push_back(line_out);
+                }
+            }
+          }
         }
 
         for (const ExtrusionLine &line : current_layer_lines) {
@@ -1367,7 +1421,7 @@ void estimate_supports_malformations(SupportLayerPtrs &layers, float flow_width,
 #endif
 }
 
-void estimate_malformations(LayerPtrs &layers, const Params &params)
+void estimate_malformations(LayerUPtrs &layers, const Params &params)
 {
 #ifdef DEBUG_FILES
     FILE *debug_file = boost::nowide::fopen(debug_out_path("object_malformations.obj").c_str(), "w");
@@ -1376,20 +1430,26 @@ void estimate_malformations(LayerPtrs &layers, const Params &params)
 
     LD prev_layer_lines{};
 
-    for (Layer *l : layers) {
+    for (LayerUPtr &l : layers) {
         l->curled_lines.clear();
         std::vector<Linef> boundary_lines = l->lower_layer != nullptr ? to_unscaled_linesf(l->lower_layer->lslices()) : std::vector<Linef>();
         AABBTreeLines::LinesDistancer<Linef> prev_layer_boundary{std::move(boundary_lines)};
         std::vector<ExtrusionLine>           current_layer_lines;
-        for (const LayerRegion *layer_region : l->regions()) {
-            ExtrusionEntityCollection collection = layer_region->perimeters().flatten(false);
-            for (const ExtrusionEntity *extrusion : collection.entities()) {
-                if (!extrusion->role().is_external_perimeter())
+        for (const LayerSliceIsland &layer_island_ptr : l->islands()) {
+          for (const LayerRegionIsland &region_island_ptr : layer_island_ptr.regions_islands()) {
+            if(!region_island_ptr.has_extrusion(LayerRegionIsland::PERIMETERS))
+                continue;
+            const ExtrusionEntity &root = region_island_ptr.extrusion(LayerRegionIsland::PERIMETERS);
+            for (const ExtrusionGeometryUnit &unit : collect_extrusion_geometry_units(root)) {
+              for (const ExtrusionGeometryRun &run : extrusion_geometry_runs(unit)) {
+                const ExtrusionRole role = extrusion_geometry_role(run);
+                if (!role.is_external_perimeter())
                     continue;
 
                 Points extrusion_pts;
-                extrusion->collect_points(extrusion_pts);
-                float flow_width       = get_flow_width(layer_region, extrusion->role());
+                for (const ExtrusionGeometryLeaf &leaf : run.leaves)
+                    append(extrusion_pts, leaf.polyline->to_polyline().points);
+                float flow_width       = get_flow_width(region_island_ptr.regions(), role);
                 auto  annotated_points = ExtrusionProcessor::estimate_points_properties<true, true, false, false>(extrusion_pts,
                                                                                                                  prev_layer_lines,
                                                                                                                  flow_width,
@@ -1398,7 +1458,7 @@ void estimate_malformations(LayerPtrs &layers, const Params &params)
                     const ExtrusionProcessor::ExtendedPoint &a = i > 0 ? annotated_points[i - 1] : annotated_points[i];
                     const ExtrusionProcessor::ExtendedPoint &b = annotated_points[i];
                     ExtrusionLine line_out{a.position.cast<float>(), b.position.cast<float>(), float((a.position - b.position).norm()),
-                                           extrusion};
+                                           run.unit_root, role};
 
                     Vec2f middle                               = 0.5 * (line_out.a + line_out.b);
                     auto [middle_distance, bottom_line_idx, x] = prev_layer_lines.distance_from_lines_extra<false>(middle);
@@ -1410,11 +1470,13 @@ void estimate_malformations(LayerPtrs &layers, const Params &params)
                                                                                                                                      1.0f;
 
                     line_out.curled_up_height = estimate_curled_up_height(middle_distance * sign, 0.5 * (a.curvature + b.curvature),
-                                                                          l->height, flow_width, bottom_line.curled_up_height, params);
+                                                                          l->unscaled_height(), flow_width, bottom_line.curled_up_height, params);
 
                     current_layer_lines.push_back(line_out);
                 }
+              }
             }
+          }
         }
 
         for (const ExtrusionLine &line : current_layer_lines) {

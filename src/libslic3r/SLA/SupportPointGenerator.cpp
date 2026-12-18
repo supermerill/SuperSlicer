@@ -5,6 +5,7 @@
 #include <oneapi/tbb/parallel_for.h>
 
 #include "SupportPointGenerator.hpp"
+#include "AABBMesh.hpp"
 #include "Execution/ExecutionTBB.hpp"
 #include "Geometry/ConvexHull.hpp"
 #include "Model.hpp"
@@ -15,6 +16,7 @@
 #include "Tesselate.hpp"
 #include "MinAreaBoundingBox.hpp"
 #include "libslic3r.h"
+#include "PointUtils.hpp"
 
 #include <iostream>
 #include <random>
@@ -151,7 +153,7 @@ static std::vector<SupportPointGenerator::MyLayer> make_layers(
             if (area >= pixel_area)
                 // FIXME this is not a correct centroid of a polygon with holes.
                 layer.islands.emplace_back(layer, island, get_extents(island.contour),
-                                           unscaled<float>(island.contour.centroid()), area, height);
+                                           unscale_p(island.contour.centroid()).cast<float>(), area, height);
         }
     }, 32 /*gransize*/);
 
@@ -400,15 +402,15 @@ void sample_expolygon_boundary(const ExPolygon &   expoly,
                                std::vector<Vec2f> &out,
                                std::mt19937 &      /*rng*/)
 {
-    double  point_stepping_scaled = scale_(1.f) / samples_per_mm;
+    double  point_stepping_scaled = scale_d(1.f) / samples_per_mm;
     for (size_t i_contour = 0; i_contour <= expoly.holes.size(); ++ i_contour) {
         const Polygon &contour = (i_contour == 0) ? expoly.contour :
                                                     expoly.holes[i_contour - 1];
 
         const Points pts = contour.equally_spaced_points(point_stepping_scaled);
         for (size_t i = 0; i < pts.size(); ++ i)
-            out.emplace_back(unscale<float>(pts[i].x()),
-                             unscale<float>(pts[i].y()));
+            out.emplace_back((float)unscaled(pts[i].x()),
+                             (float)unscaled(pts[i].y()));
     }
 }
 
@@ -553,7 +555,7 @@ void SupportPointGenerator::uniformly_cover(const ExPolygons& islands, Structure
     if (flags & icfIsNew) {
         auto chull = Geometry::convex_hull(islands);
         auto rotbox = MinAreaBoundigBox{chull, MinAreaBoundigBox::pcConvex};
-        Vec2d bbdim = {unscaled(rotbox.width()), unscaled(rotbox.height())};
+        Vec2d bbdim = {unscaled(coordf_t(rotbox.width())), unscaled(coordf_t(rotbox.height()))};
 
         if (bbdim.x() > bbdim.y()) std::swap(bbdim.x(), bbdim.y());
         double aspectr = bbdim.y() / bbdim.x();

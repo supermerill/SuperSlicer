@@ -1,20 +1,25 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv, Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Declares the View3D and Preview panels for print previews.
+   Preview presents layer Z positions, print times, surface areas, and G-code heights. */
 #ifndef slic3r_GUI_Preview_hpp_
 #define slic3r_GUI_Preview_hpp_
 
+#include <functional>
+#include <string>
+#include <vector>
+
 #include <wx/panel.h>
 
-#include "libslic3r/Point.hpp"
 #include "libslic3r/CustomGCode.hpp"
-
-#include <string>
-#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Point.hpp"
 
 #include "GCodeViewer.hpp"
-
 class wxGLCanvas;
 class wxBoxSizer;
 class wxStaticText;
@@ -25,6 +30,7 @@ class wxCheckBox;
 namespace Slic3r {
 
 class DynamicPrintConfig;
+struct GCodeProcessorResult;
 class Print;
 class BackgroundSlicingProcess;
 class Model;
@@ -199,10 +205,13 @@ private:
     void on_size(wxSizeEvent& evt);
 
     // Create/Update/Reset double slider on 3dPreview
+    // Create and bind the owned layer slider with SLA or regular FFF presentation.
     wxBoxSizer* create_layers_slider_sizer();
     void check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_from_model,
         const std::vector<double>& layers_z);
     void reset_layers_slider();
+    // Refresh the layer slider for the supplied Z sequence and its available G-code annotations.
+    // Refresh layer heights, marker data and technology mode, optionally retaining the Z range.
     void update_layers_slider(const std::vector<double>& layers_z, bool show_gcode_data = false, bool keep_z_range = false);
     void update_layers_slider_mode();
     // update vertical DoubleSlider after keyDown in canvas

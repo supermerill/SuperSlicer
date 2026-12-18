@@ -1,39 +1,48 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2021 Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-// LICENSE
-//
-//   This software is dual-licensed to the public domain and under the following
-//   license: you are granted a perpetual, irrevocable license to copy, modify,
-//   publish, and distribute this file as you see fit.
-//
-// VERSION 
-//   0.2.0  (2017-02-18)  Scored matches perform exhaustive search for best score
-//   0.1.0  (2016-03-28)  Initial release
-//
-// AUTHOR
-//   Forrest Smith
-//
-// NOTES
-//   Compiling
-//     You MUST add '#define FTS_FUZZY_MATCH_IMPLEMENTATION' before including this header in ONE source file to create implementation.
-//
-//   fuzzy_match_simple(...)
-//     Returns true if each character in pattern is found sequentially within str
-//
-//   fuzzy_match(...)
-//     Returns true if pattern is found AND calculates a score.
-//     Performs exhaustive search via recursion to find all possible matches and match with highest score.
-//     Scores values have no intrinsic meaning. Possible score range is not normalized and varies with pattern.
-//     Recursion is limited internally (default=10) to prevent degenerate cases (pattern="aaaaaa" str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-//     Uses uint8_t for match indices. Therefore patterns are limited to max_matches characters.
-//     Score system should be tuned for YOUR use case. Words, sentences, file names, or method names all prefer different tuning.
-
 
 #ifndef FTS_FUZZY_MATCH_H
 #define FTS_FUZZY_MATCH_H
 
+// LICENSE
+//
+/*
+This software is dual-licensed to the public domain and under the following
+  license: you are granted a perpetual, irrevocable license to copy, modify,
+  publish, and distribute this file as you see fit.
+
+VERSION
+  0.2.0  (2017-02-18)  Scored matches perform exhaustive search for best score
+  0.1.0  (2016-03-28)  Initial release
+
+AUTHOR
+  Forrest Smith
+
+NOTES
+  Compiling
+    You MUST add '#define FTS_FUZZY_MATCH_IMPLEMENTATION' before including this header in ONE source file to create implementation.
+
+  fuzzy_match_simple(...)
+    Returns true if each character in pattern is found sequentially within str
+
+  fuzzy_match(...)
+    Returns true if pattern is found AND calculates a score.
+    Performs exhaustive search via recursion to find all possible matches and match with highest score.
+    Scores values have no intrinsic meaning. Possible score range is not normalized and varies with pattern.
+    Recursion is limited internally (default=10) to prevent degenerate cases (pattern="aaaaaa" str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    Uses uint16_t for match indices. Therefore patterns are limited to max_matches characters.
+    Score system should be tuned for YOUR use case. Words, sentences, file names, or method names all prefer different tuning.
+
+The application uses the wide-character overloads declared below. Match positions
+are pos_type (uint16_t), not byte-sized indices. Matching compares characters
+without case and can expand mapped characters through fold_to_ascii(); the
+resulting positions still refer to the original input string. max_matches limits
+the number of stored matches independently of the position type's width.
+*/
 
 #include <cstdint> // uint8_t
 #include <ctype.h> // ::tolower, ::toupper
@@ -42,7 +51,7 @@
 
 #include <cstdio>
 
-#include "../Utils/ASCIIFolding.hpp"
+#include "libslic3r/Utils/ASCIIFolding.hpp"
 
 // Public interface
 namespace fts {

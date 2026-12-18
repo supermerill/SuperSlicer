@@ -1,17 +1,19 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) 2023 Robert Schiele @schiele
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_ExtrusionRole_hpp_
 #define slic3r_ExtrusionRole_hpp_
 
-#include "enum_bitmask.hpp"
-
+#include <cassert>
+#include <cstdint>
 #include <string>
 #include <string_view>
-#include <cstdint>
-#include <cassert>
+
+#include "enum_bitmask.hpp"
 
 namespace Slic3r {
 //that's good and clean but a pain in the ass to debug with the debuggeur.
@@ -123,21 +125,26 @@ enum ExtrusionRoleModifier : uint16_t {
     // Support material extrusion
     ERM_Support = 1 << 2, //4
     ERM_Skirt = 1 << 3, //8 //(brim if not external)
-    ERM_Wipe = 1 << 4, //16
-    ERM_Mill = 1 << 5, //32
+    // wipe tower alone -> moves.. ; with ERM_Solid -> wiping ; with ERM_Bridge -> ramming
+    ERM_WipeTower = 1 << 4, //16
+    // Movement without material deposition.
+    ERM_Travel = 1 << 5, //32
+    ERM_Mill = 1 << 6, //64
     // 2) Extrusion modifiers
-    ERM_External = 1 << 6, //64
-    ERM_Solid = 1 << 7, //128
-    ERM_Ironing = 1 << 8, //256
-    ERM_Bridge = 1 << 9, //512
+    ERM_External = 1 << 7, //128
+    ERM_Solid = 1 << 8, //256
+    ERM_Ironing = 1 << 9, //512
+    ERM_Bridge = 1 << 10, //1024
     // Variable width extrusion (also gapfill or thinwall if external)
-    ERM_Thin = 1 << 10, //1024
+    ERM_Thin = 1 << 11, //2048
+    // Process modifiers used by semantic travel phases.
+    ERM_Wipe = 1 << 12, //4096
+    ERM_Retract = 1 << 13, //8192
+    ERM_Unretract = 1 << 14, //16384
     // 3) Special types
     // Indicator that the extrusion role was mixed from multiple differing extrusion roles,
     // for example from Support and SupportInterface.
-    ERM_Mixed = 1 << 11, //2048
-    //Travel
-    ERM_Travel = 1 << 12, //4096
+    ERM_Mixed = 1 << 15, //32768
     // Stopper, there should be maximum 16 modifiers defined for uint16_t bit mask.
     //Count
 };
@@ -180,7 +187,7 @@ struct ExtrusionRole
 {
 private:
     ExtrusionRoleModifier m;
-    static constexpr const ExtrusionRoleModifier BaseType{ERM_Perimeter | ERM_Infill | ERM_Support | ERM_Skirt | ERM_Wipe | ERM_Mill | ERM_Travel | ERM_Mixed};
+    static constexpr const ExtrusionRoleModifier BaseType{ERM_Perimeter | ERM_Infill | ERM_Support | ERM_Skirt | ERM_WipeTower | ERM_Mill | ERM_Travel | ERM_Mixed};
 public:
     ExtrusionRole() = delete;
     ExtrusionRole(ExtrusionRoleModifier mods) : m(mods) {
@@ -237,14 +244,21 @@ public:
     // Support interface material, printed with soluble plastic.
     static constexpr const ExtrusionRoleModifier SupportMaterialInterface{ExtrusionRoleModifier::ERM_Support |
                                                                           ExtrusionRoleModifier::ERM_External};
-    // Wipe tower material.
-    static constexpr const ExtrusionRoleModifier WipeTower{ExtrusionRoleModifier::ERM_Wipe};
     // Milling
     static constexpr const ExtrusionRoleModifier Milling{ExtrusionRoleModifier::ERM_Mill};
     // Extrusion role for a collection with multiple extrusion roles.
     static constexpr const ExtrusionRoleModifier Mixed{ExtrusionRoleModifier::ERM_Mixed};
     // Travel
     static constexpr const ExtrusionRoleModifier Travel{ExtrusionRoleModifier::ERM_Travel};
+    // Wipe tower material.
+    // wieptower thingy
+    static constexpr const ExtrusionRoleModifier WipeTower{ExtrusionRoleModifier::ERM_WipeTower};
+    // wieptower ramming
+    static constexpr const ExtrusionRoleModifier WipeTowerRamming{ExtrusionRoleModifier::ERM_WipeTower |
+                                                                          ExtrusionRoleModifier::ERM_Bridge};
+    // wipetower wiping
+    static constexpr const ExtrusionRoleModifier WipeTowerWipe{ExtrusionRoleModifier::ERM_WipeTower |
+                                                                          ExtrusionRoleModifier::ERM_Solid};
     
     bool is_perimeter() const { return (m & ExtrusionRoleModifier::ERM_Perimeter); }
     bool is_external_perimeter() const { return this->is_perimeter() && this->is_external(); } // includes external overhang
@@ -262,7 +276,8 @@ public:
 
     // Brim is currently marked as skirt.
     bool is_skirt() const { return (m & ExtrusionRoleModifier::ERM_Skirt); }
-
+    
+    bool is_wipetower() const { return (m & ExtrusionRoleModifier::ERM_WipeTower); }
     
     ExtrusionRole operator|(ExtrusionRole b) const { return ExtrusionRole(this->m | b.m); }
     ExtrusionRole operator&(ExtrusionRole b) const { return ExtrusionRole(this->m & b.m); }
@@ -297,10 +312,13 @@ public:
 
 // Special flags describing loop
 enum ExtrusionLoopRole : uint16_t {
-    // useless
+    // if there is no tag, then it's not a loop
+    elrNotALoop = 0, // 1
+    // It means this is a loop
     elrDefault = 1 << 0, // 1
     // doesn't contains more contour: it's the most internal one
     elrInternal = 1 << 1, // 2
+    // skirt/brim loop
     elrSkirt    = 1 << 2, // 4
     // it's a modifier that indicate that the loop is around a hole, not around the infill
     elrHole = 1 << 3, // 8
@@ -308,6 +326,8 @@ enum ExtrusionLoopRole : uint16_t {
     elrVase = 1 << 4, // 16
     // it's a modifier that indicate that the loop does not contains an inner loop, used for random seam
     elrFirstLoop = 1 << 5, // 32
+    // don't put the seam here
+    elrNoSeam = 1 << 6, // 64
 };
 
 // Be careful when editing this list, you also have to add values to other lists like

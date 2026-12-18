@@ -32,7 +32,8 @@ TEST_CASE_METHOD(PolylineTestCase, "Clip", "[Polyline]") {
 
 TEST_CASE_METHOD(PolylineTestCase, "Append", "[Polyline]") {
     Polyline tested_polyline{polyline};
-    tested_polyline.append(tested_polyline);
+    const Points appended_points = tested_polyline.points;
+    tested_polyline.append(appended_points);
     Points expected{polyline.points};
     expected.insert(expected.end(), polyline.points.begin(), polyline.points.end());
 
@@ -81,14 +82,14 @@ SCENARIO("Simplify polyne, template", "[Polyline]")
     Points polyline{ {0,0}, {1000,0}, {2000,0}, {2000,1000}, {2000,2000}, {1000,2000}, {0,2000}, {0,1000}, {0,0} };
     WHEN("simplified with Douglas-Peucker with back inserter") {
         Points out;
-        douglas_peucker<int64_t>(polyline.begin(), polyline.end(), std::back_inserter(out), 10, [](const Point &p) { return p; });
+        douglas_peucker(polyline.begin(), polyline.end(), std::back_inserter(out), 10);
         THEN("simplified correctly") {
             REQUIRE(out == Points{ {0,0}, {2000,0}, {2000,2000}, {0,2000}, {0,0} });
         }
     }
     WHEN("simplified with Douglas-Peucker in place") {
         Points out{ polyline };
-        out.erase(douglas_peucker<int64_t>(out.begin(), out.end(), out.begin(), 10, [](const Point &p) { return p; }), out.end());
+        out.erase(douglas_peucker(out.begin(), out.end(), out.begin(), 10), out.end());
         THEN("simplified correctly") {
             REQUIRE(out == Points{ {0,0}, {2000,0}, {2000,2000}, {0,2000}, {0,0} });
         }
@@ -97,41 +98,43 @@ SCENARIO("Simplify polyne, template", "[Polyline]")
 
 SCENARIO("Simplify polyline", "[Polyline]")
 {
+    // Douglas-Peucker keeps a minimum tolerance of 100 units (0.1 um): coordinates are in millimeters.
+    const auto p = [](double x, double y) { return Point::new_scale(x, y); };
     GIVEN("polyline 1") {
-        auto polyline = Polyline{ {0,0},{1,0},{2,0},{2,1},{2,2},{1,2},{0,2},{0,1},{0,0} };
+        auto polyline = Polyline{ p(0,0), p(1,0), p(2,0), p(2,1), p(2,2), p(1,2), p(0,2), p(0,1), p(0,0) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(1.);
+            polyline.simplify(scale_d(1.));
             THEN("simplified correctly") {
-                REQUIRE(polyline == Polyline{ {0,0}, {2,0}, {2,2}, {0,2}, {0,0} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(2,0), p(2,2), p(0,2), p(0,0) });
             }
         }
     }
     GIVEN("polyline 2") {
-        auto polyline = Polyline{ {0,0}, {50,50}, {100,0}, {125,-25}, {150,50} };
+        auto polyline = Polyline{ p(0,0), p(50,50), p(100,0), p(125,-25), p(150,50) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(25.);
+            polyline.simplify(scale_d(25.));
             THEN("not simplified") {
-                REQUIRE(polyline == Polyline{ {0,0}, {50,50}, {125,-25}, {150,50} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(50,50), p(125,-25), p(150,50) });
             }
         }
     }
 
     GIVEN("polyline 3") {
-        auto polyline = Polyline{ {0,0}, {100,0}, {50,10} };
+        auto polyline = Polyline{ p(0,0), p(100,0), p(50,10) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(25.);
+            polyline.simplify(scale_d(25.));
             THEN("not simplified") {
-                REQUIRE(polyline == Polyline{ {0,0}, {100, 0}, {50,10} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(100,0), p(50,10) });
             }
         }
     }
 
     GIVEN("polyline 4") {
-        auto polyline = Polyline{ {0,0}, {20,0}, {50,0}, {80,0}, {100,0} };
+        auto polyline = Polyline{ p(0,0), p(20,0), p(50,0), p(80,0), p(100,0) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(2.);
+            polyline.simplify(scale_d(2.));
             THEN("not simplified") {
-                REQUIRE(polyline == Polyline{ {0,0}, {100,0} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(100,0) });
             }
         }
     }

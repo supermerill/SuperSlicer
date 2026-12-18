@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Enrico Turri @enricoturri1966, Lukáš Hejl @hejllukas, David Kocík @kocikdav, Vojtěch Král @vojtechkral
 ///|/
 ///|/ ported from lib/Slic3r/GUI/AboutDialog.pm:
@@ -7,27 +8,29 @@
 ///|/ Copyright (c) 2012 Henrik Brix Andersen @henrikbrixandersen
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "AboutDialog.hpp"
-#include "I18N.hpp"
 
-#include "libslic3r/Utils.hpp"
-#include "libslic3r/Color.hpp"
-#include "GUI.hpp"
-#include "GUI_App.hpp"
-#include "MainFrame.hpp"
-#include "format.hpp"
+#include "AboutDialog.hpp"
 
 #include <wx/clipbrd.h>
 
-namespace Slic3r { 
+#include "libslic3r/Color.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "format.hpp"
+#include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "MainFrame.hpp"
+namespace Slic3r {
 namespace GUI {
 
 AboutDialogLogo::AboutDialogLogo(wxWindow* parent)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize)
 {
     this->SetBackgroundColour(*wxWHITE);
-    this->logo = wxBitmap(from_u8(Slic3r::var(SLIC3R_APP_KEY"_192px.png")), wxBITMAP_TYPE_PNG);
+    this->logo = get_bmp_bundle(wxGetApp().dark_icon_name(), 192)->GetBitmap(wxSize(192, 192));
     this->SetMinSize(this->logo.GetSize());
     
     this->Bind(wxEVT_PAINT, &AboutDialogLogo::onRepaint, this);
@@ -253,15 +256,16 @@ AboutDialog::AboutDialog()
     wxBoxSizer* vsizer = new wxBoxSizer(wxVERTICAL); 	
     hsizer->Add(vsizer, 2, wxEXPAND|wxLEFT, 20);
 
+    // title is in the logo
     // title
-    {
-        wxStaticText* title = new wxStaticText(this, wxID_ANY, wxGetApp().is_editor() ? SLIC3R_APP_NAME : GCODEVIEWER_APP_NAME, wxDefaultPosition, wxDefaultSize);
-        wxFont title_font = GUI::wxGetApp().bold_font();
-        title_font.SetFamily(wxFONTFAMILY_ROMAN);
-        title_font.SetPointSize(int(2.5 * title_font.GetPointSize()));//title_font.SetPointSize(24);
-        title->SetFont(title_font);
-        vsizer->Add(title, 0, wxALIGN_LEFT | wxTOP, 10);
-    }
+    //{
+    //    wxStaticText* title = new wxStaticText(this, wxID_ANY, wxGetApp().is_editor() ? SLIC3R_APP_NAME : GCODEVIEWER_APP_NAME, wxDefaultPosition, wxDefaultSize);
+    //    wxFont title_font = GUI::wxGetApp().bold_font();
+    //    title_font.SetFamily(wxFONTFAMILY_ROMAN);
+    //    title_font.SetPointSize(int(2.5 * title_font.GetPointSize()));//title_font.SetPointSize(24);
+    //    title->SetFont(title_font);
+    //    vsizer->Add(title, 0, wxALIGN_LEFT | wxTOP, 10);
+    //}
     
     // version
     {
@@ -276,7 +280,47 @@ AboutDialog::AboutDialog()
         version->SetFont(version_font);
         vsizer->Add(version, 0, wxALIGN_LEFT | wxBOTTOM, 10);
     }
+    // id
+    {
+        auto version_string = _L("Slicer ID")+ " '" + std::string(SLIC3R_APP_KEY) + "'";
+        wxStaticText* version = new wxStaticText(this, wxID_ANY, version_string.c_str(), wxDefaultPosition, wxDefaultSize);
+        wxFont version_font = GetFont();
+        #ifdef __WXMSW__
+        version_font.SetPointSize(version_font.GetPointSize()-1);
+        #else
+            version_font.SetPointSize(11);
+        #endif
+        version->SetFont(version_font);
+        vsizer->Add(version, 0, wxALIGN_LEFT | wxBOTTOM, 10);
+    }
     
+    // build information
+    {
+        const wxString build_string = format_wxstr("%1%: %2%", _L("Build type"), SLIC3R_BUILD_TYPE);
+        wxStaticText* build = new wxStaticText(this, wxID_ANY, build_string, wxDefaultPosition, wxDefaultSize);
+        wxFont build_font = GetFont();
+        #ifdef __WXMSW__
+        build_font.SetPointSize(build_font.GetPointSize()-1);
+        #else
+            build_font.SetPointSize(11);
+        #endif
+        build->SetFont(build_font);
+        vsizer->Add(build, 0, wxALIGN_LEFT | wxBOTTOM, 10);
+    }
+    // target platform
+    {
+        const wxString platform_string = format_wxstr("%1%: %2%", _L("Platform"), SLIC3R_PLATFORM);
+        wxStaticText* platform = new wxStaticText(this, wxID_ANY, platform_string, wxDefaultPosition, wxDefaultSize);
+        wxFont platform_font = GetFont();
+        #ifdef __WXMSW__
+        platform_font.SetPointSize(platform_font.GetPointSize()-1);
+        #else
+            platform_font.SetPointSize(11);
+        #endif
+        platform->SetFont(platform_font);
+        vsizer->Add(platform, 0, wxALIGN_LEFT | wxBOTTOM, 10);
+    }
+
     // text
     m_html = new wxHtmlWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxHW_SCROLLBAR_AUTO/*NEVER*/);
     {
@@ -399,7 +443,11 @@ void AboutDialog::onCopyrightBtn(wxEvent &)
 void AboutDialog::onCopyToClipboard(wxEvent&)
 {
     wxTheClipboard->Open();
-    wxTheClipboard->SetData(new wxTextDataObject(_L("Version") + " " + std::string(SLIC3R_VERSION)));
+    wxTheClipboard->SetData(new wxTextDataObject(format_wxstr(
+        "%1% %2%\n%3%: %4%\n%5%: %6%",
+        _L("Version"), SLIC3R_VERSION,
+        _L("Build type"), SLIC3R_BUILD_TYPE,
+        _L("Platform"), SLIC3R_PLATFORM)));
     wxTheClipboard->Close();
 }
 

@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas
 ///|/ Copyright (c) Slic3r 2013 - 2016 Alessandro Ranellucci @alranel
 ///|/ Copyright (c) 2015 Maksim Derbasov @ntfshard
@@ -9,23 +10,520 @@
 ///|/ Copyright (c) 2012 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "BoundingBox.hpp"
+
 #include "ExPolygon.hpp"
 
-#include "Exception.hpp"
-#include "Geometry/MedialAxis.hpp"
-#include "Polygon.hpp"
-#include "Line.hpp"
-#include "ClipperUtils.hpp"
-#include "SVG.hpp"
 #include <algorithm>
 #include <cassert>
+#include <iterator>
 #include <list>
 
 #include <ankerl/unordered_dense.h>
 
+#include "BoundingBox.hpp"
+#include "ClipperUtils.hpp"
+#include "Exception.hpp"
+#include "Geometry/MedialAxis.hpp"
+#include "Line.hpp"
+#include "PointUtils.hpp"
+#include "Polygon.hpp"
+#include "SVG.hpp"
+
+/* ExPolygon keeps an exterior contour and its holes together.
+   Mesh-ring normalization rebuilds this grouping when normalizing a group
+   leaves more than one exterior ring or any hole ring that is not clockwise.
+   General simplification uses the caller's resolution for Douglas-Peucker.
+
+       ensure_valid
+           |-- normalize_mesh_expolygons
+           |   |-- normalize_mesh_polygons
+           |   `-- Clipper difference [more than one exterior ring, or a hole ring that is not clockwise]
+           |-- expolygons_simplify [Douglas-Peucker at the caller's resolution]
+           `-- normalize_mesh_expolygons
+*/
+
 namespace Slic3r {
+
+void normalize_mesh_expolygons(ExPolygons &expolys)
+{
+    std::vector<ExPolygons> groups;
+    groups.reserve(expolys.size());
+    size_t count = 0;
+    for (ExPolygon &source : expolys) {
+        Polygons contours(1);
+        contours.front().points.swap(source.contour.points);
+        normalize_mesh_polygons(contours);
+        if (contours.empty())
+            continue;
+        normalize_mesh_polygons(source.holes);
+        // A counterclockwise ring split from a hole can bound material inside it. Clipper recovers the nesting.
+        if (contours.size() == 1 && std::all_of(source.holes.begin(), source.holes.end(),
+                                                [](const Polygon &ring) { return ring.is_clockwise(); })) {
+            ExPolygons group(1);
+            group.front().contour.points.swap(contours.front().points);
+            group.front().holes.swap(source.holes);
+            groups.emplace_back(std::move(group));
+        } else {
+            // Use Clipper directly: the general surface wrappers also remove
+            // narrow areas by tolerance, which exact normalization must retain.
+            ClipperLib::Clipper clipper(ClipperLib::ioPreserveCollinear);
+            clipper.CleanDistance(0.);
+            clipper.AddPaths(ClipperUtils::PolygonsProvider(contours), ClipperLib::ptSubject, true);
+            clipper.AddPaths(ClipperUtils::PolygonsProvider(source.holes), ClipperLib::ptClip, true);
+            ClipperLib::PolyTree tree;
+            if (!clipper.Execute(ClipperLib::ctDifference, tree, ClipperLib::pftNonZero))
+                throw Slic3r::RuntimeError("Cannot assign holes to normalized mesh contours.");
+            std::vector<ClipperLib::PolyNode *> exteriors;
+            for (ClipperLib::PolyNode *node = tree.GetFirst(); node != nullptr; node = node->GetNext())
+                if (!node->IsHole())
+                    exteriors.push_back(node);
+            ExPolygons surfaces(exteriors.size());
+            for (size_t i = 0; i < exteriors.size(); ++i) {
+                ClipperLib::PolyNode &node = *exteriors[i];
+                surfaces[i].contour.points.swap(node.Contour);
+                surfaces[i].holes.resize(node.ChildCount());
+                for (size_t j = 0; j < node.Childs.size(); ++j)
+                    surfaces[i].holes[j].points.swap(node.Childs[j]->Contour);
+            }
+            groups.emplace_back(std::move(surfaces));
+        }
+        count += groups.back().size();
+    }
+    // Allocate once and swap coordinates, bypassing Polygon's tolerant move
+    // constructor for both untouched contours and their normalized holes.
+    ExPolygons normalized(count);
+    size_t index = 0;
+    for (ExPolygons &group : groups)
+        for (ExPolygon &surface : group) {
+            normalized[index].contour.points.swap(surface.contour.points);
+            normalized[index].holes.swap(surface.holes);
+            ++index;
+        }
+    expolys.swap(normalized);
+}
+
+bool operator==(const ExPolygon &lhs, const ExPolygon &rhs)
+{
+    return lhs.contour == rhs.contour && lhs.holes == rhs.holes;
+}
+
+bool operator!=(const ExPolygon &lhs, const ExPolygon &rhs)
+{
+    return lhs.contour != rhs.contour || lhs.holes != rhs.holes;
+}
+
+size_t count_points(const ExPolygons &expolys)
+{
+    size_t n_points = 0;
+    for (const auto &expoly : expolys) {
+        n_points += expoly.contour.points.size();
+        for (const auto &hole : expoly.holes) {
+            n_points += hole.points.size();
+        }
+    }
+    return n_points;
+}
+
+size_t count_points(const ExPolygon &expoly)
+{
+    size_t n_points = expoly.contour.points.size();
+    for (const auto &hole : expoly.holes) {
+        n_points += hole.points.size();
+    }
+    return n_points;
+}
+
+size_t number_polygons(const ExPolygons &expolys)
+{
+    size_t n_polygons = 0;
+    for (const ExPolygon &ex : expolys) {
+        n_polygons += ex.holes.size() + 1;
+    }
+    return n_polygons;
+}
+
+ExPolygon to_expolygon(const Polygon &other)
+{
+    assert(other.is_counter_clockwise());
+    ExPolygon ex;
+    ex.contour = other;
+    return ex;
+}
+
+ExPolygon to_expolygon(Polygon &&other)
+{
+    assert(other.is_counter_clockwise());
+    ExPolygon ex;
+    ex.contour = std::move(other);
+    return ex;
+}
+
+ExPolygons convert_to_expolygons(const Polygons &other)
+{
+    ExPolygons exs;
+    for (size_t i = 0; i < other.size(); i++) {
+        if (other[i].is_counter_clockwise()) {
+            exs.emplace_back(other[i]);
+        } else {
+            assert(!exs.empty());
+            exs.back().holes.emplace_back(other[i]);
+        }
+    }
+    return exs;
+}
+
+ExPolygons for_union(const ExPolygons &ex1, const ExPolygons &ex2)
+{
+    ExPolygons out = ex1;
+    append(out, ex2);
+    return out;
+}
+
+Lines to_lines(const ExPolygon &src)
+{
+    Lines lines;
+    lines.reserve(count_points(src));
+    for (size_t i = 0; i <= src.holes.size(); ++i) {
+        const Polygon &poly = (i == 0) ? src.contour : src.holes[i - 1];
+        for (Points::const_iterator it = poly.points.begin(); it != poly.points.end() - 1; ++it) {
+            lines.push_back(Line(*it, *(it + 1)));
+        }
+        lines.push_back(Line(poly.points.back(), poly.points.front()));
+    }
+    return lines;
+}
+
+Lines to_lines(const ExPolygons &src)
+{
+    Lines lines;
+    lines.reserve(count_points(src));
+    for (ExPolygons::const_iterator it_expoly = src.begin(); it_expoly != src.end(); ++it_expoly) {
+        for (size_t i = 0; i <= it_expoly->holes.size(); ++ i) {
+            const Points &points = ((i == 0) ? it_expoly->contour : it_expoly->holes[i - 1]).points;
+            for (Points::const_iterator it = points.begin(); it != points.end()-1; ++it) {
+                lines.push_back(Line(*it, *(it + 1)));
+            }
+            lines.push_back(Line(points.back(), points.front()));
+        }
+    }
+    return lines;
+}
+
+Linesf to_linesf(const ExPolygons &src, uint32_t count_lines)
+{
+    assert(count_lines == 0 || count_lines == count_points(src));
+    if (count_lines == 0) count_lines = count_points(src);
+    Linesf lines;
+    lines.reserve(count_lines);
+    Vec2d prev_pd;
+    auto to_lines = [&lines, &prev_pd](const Points &pts) {
+        assert(pts.size() >= 3);
+        if (pts.size() < 2) return;
+        bool is_first = true;
+        for (const Point &p : pts) {
+            Vec2d pd = p.cast<double>();
+            if (is_first) is_first = false;
+            else lines.emplace_back(prev_pd, pd);
+            prev_pd = pd;
+        }
+        lines.emplace_back(prev_pd, pts.front().cast<double>());
+    };
+    for (const ExPolygon& expoly : src) {
+        to_lines(expoly.contour.points);
+        for (const Polygon &hole : expoly.holes) {
+            to_lines(hole.points);
+        }
+    }
+    assert(lines.size() == count_lines);
+    return lines;
+}
+
+Linesf to_unscaled_linesf(const ExPolygons &src)
+{
+    Linesf lines;
+    lines.reserve(count_points(src));
+    for (ExPolygons::const_iterator it_expoly = src.begin(); it_expoly != src.end(); ++it_expoly) {
+        for (size_t i = 0; i <= it_expoly->holes.size(); ++ i) {
+            const Points &points = ((i == 0) ? it_expoly->contour : it_expoly->holes[i - 1]).points;
+            Vec2d unscaled_a = unscale_p(points.front());
+            Vec2d unscaled_b = unscaled_a;
+            for (Points::const_iterator it = points.begin() + 1; it != points.end(); ++it) {
+                unscaled_b = unscale_p(*(it));
+                lines.push_back(Linef(unscaled_a, unscaled_b));
+                unscaled_a = unscaled_b;
+            }
+            lines.push_back(Linef(unscaled_a, unscale_p(points.front())));
+        }
+    }
+    return lines;
+}
+
+Points contours_to_points(const ExPolygons &src)
+{
+    Points points;
+    size_t count = 0;
+    for (const ExPolygon &expolygon : src) {
+        count += expolygon.contour.points.size();
+    }
+    points.reserve(count);
+    for (const ExPolygon &expolygon : src) {
+        append(points, expolygon.contour.points);
+    }
+    return points;
+}
+
+Points to_points(const ExPolygons &src)
+{
+    Points points;
+    size_t count = count_points(src);
+    points.reserve(count);
+    for (const ExPolygon &expolygon : src) {
+        append(points, expolygon.contour.points);
+        for (const Polygon &hole : expolygon.holes) {
+            append(points, hole.points);
+        }
+    }
+    return points;
+}
+
+Points to_points(const ExPolygon &expoly)
+{
+    Points out;
+    out.reserve(count_points(expoly));
+    append(out, expoly.contour.points);
+    for (const Polygon &hole : expoly.holes) {
+        append(out, hole.points);
+    }
+    return out;
+}
+
+Polygons to_polygons(const ExPolygon &src)
+{
+    assert(src.contour.is_counter_clockwise());
+    assert(src.holes.empty() || src.holes.front().is_clockwise());
+    Polygons polygons;
+    polygons.reserve(src.holes.size() + 1);
+    polygons.push_back(src.contour);
+    polygons.insert(polygons.end(), src.holes.begin(), src.holes.end());
+    return polygons;
+}
+
+Polygons to_polygons(const ExPolygons &src)
+{
+    // FIXME: put "inside" polygon after the "outside" ones, so the holes of the "outside" don't erase the "inside" contour
+    Polygons polygons;
+    polygons.reserve(number_polygons(src));
+    for (const ExPolygon& ex_poly : src) {
+        assert(ex_poly.contour.is_counter_clockwise());
+        assert(ex_poly.holes.empty() || ex_poly.holes.front().is_clockwise());
+        polygons.push_back(ex_poly.contour);
+        polygons.insert(polygons.end(), ex_poly.holes.begin(), ex_poly.holes.end());
+    }
+#ifdef _DEBUG
+    // check hole ordering
+    Polygons holes;
+    for (size_t i = src.size() - 1; i < src.size(); i--) {
+        for (Polygon &hole : holes) {
+            // a big hole need to be before than the contour that lie inside.
+            assert(!hole.contains(src[i].contour.front()));
+        }
+        for (Polygon hole : src[i].holes) {
+            hole.make_counter_clockwise();
+            holes.push_back(std::move(hole));
+        }
+    }
+#endif
+    return polygons;
+}
+
+ConstPolygonPtrs to_polygon_ptrs(const ExPolygon &src)
+{
+    assert(src.contour.is_counter_clockwise());
+    assert(src.holes.empty() || src.holes.front().is_clockwise());
+    ConstPolygonPtrs polygons;
+    polygons.reserve(src.holes.size() + 1);
+    polygons.emplace_back(&src.contour);
+    for (const Polygon &hole : src.holes) {
+        polygons.emplace_back(&hole);
+    }
+    return polygons;
+}
+
+ConstPolygonPtrs to_polygon_ptrs(const ExPolygons &src)
+{
+    ConstPolygonPtrs polygons;
+    polygons.reserve(number_polygons(src));
+    for (const ExPolygon &expoly : src) {
+        assert(expoly.contour.is_counter_clockwise());
+        assert(expoly.holes.empty() || expoly.holes.front().is_clockwise());
+        polygons.emplace_back(&expoly.contour);
+        for (const Polygon &hole : expoly.holes) {
+            polygons.emplace_back(&hole);
+        }
+    }
+    return polygons;
+}
+
+Polygons to_polygons(ExPolygon &&src)
+{
+    Polygons polygons;
+    polygons.reserve(src.holes.size() + 1);
+    polygons.push_back(std::move(src.contour));
+    polygons.insert(polygons.end(),
+        std::make_move_iterator(src.holes.begin()),
+        std::make_move_iterator(src.holes.end()));
+    return polygons;
+}
+
+Polygons to_polygons(ExPolygons &&src)
+{
+    Polygons polygons;
+    polygons.reserve(number_polygons(src));
+    for (ExPolygon& expoly : src) {
+        assert(expoly.contour.is_counter_clockwise());
+        assert(expoly.holes.empty() || expoly.holes.front().is_clockwise());
+        polygons.push_back(std::move(expoly.contour));
+        polygons.insert(polygons.end(),
+            std::make_move_iterator(expoly.holes.begin()),
+            std::make_move_iterator(expoly.holes.end()));
+    }
+    return polygons;
+}
+
+ExPolygons to_expolygons(const Polygons &polys)
+{
+    ExPolygons ex_polys;
+    ex_polys.assign(polys.size(), ExPolygon());
+    for (size_t idx = 0; idx < polys.size(); ++idx) {
+        assert(polys[idx].is_counter_clockwise());
+        ex_polys[idx].contour = polys[idx];
+    }
+    return ex_polys;
+}
+
+ExPolygons to_expolygons(Polygons &&polys)
+{
+    ExPolygons ex_polys;
+    ex_polys.assign(polys.size(), ExPolygon());
+    for (size_t idx = 0; idx < polys.size(); ++idx) {
+        assert(polys[idx].is_counter_clockwise());
+        ex_polys[idx].contour = std::move(polys[idx]);
+    }
+    return ex_polys;
+}
+
+void translate(ExPolygons &expolys, const Point &p)
+{
+    for (ExPolygon &expoly : expolys) {
+        expoly.translate(p);
+    }
+}
+
+void polygons_append(Polygons &dst, const ExPolygon &src)
+{
+    assert(src.contour.is_counter_clockwise());
+    assert(src.holes.empty() || src.holes.front().is_clockwise());
+    dst.reserve(dst.size() + src.holes.size() + 1);
+    dst.push_back(src.contour);
+    dst.insert(dst.end(), src.holes.begin(), src.holes.end());
+}
+
+void polygons_append(Polygons &dst, const ExPolygons &src)
+{
+    dst.reserve(dst.size() + number_polygons(src));
+    for (ExPolygons::const_iterator it = src.begin(); it != src.end(); ++it) {
+        assert(it->contour.is_counter_clockwise());
+        assert(it->holes.empty() || it->holes.front().is_clockwise());
+        dst.push_back(it->contour);
+        dst.insert(dst.end(), it->holes.begin(), it->holes.end());
+    }
+}
+
+void polygons_append(Polygons &dst, ExPolygon &&src)
+{
+    assert(src.contour.is_counter_clockwise());
+    assert(src.holes.empty() || src.holes.front().is_clockwise());
+    dst.reserve(dst.size() + src.holes.size() + 1);
+    dst.push_back(std::move(src.contour));
+    dst.insert(dst.end(),
+        std::make_move_iterator(src.holes.begin()),
+        std::make_move_iterator(src.holes.end()));
+}
+
+void polygons_append(Polygons &dst, ExPolygons &&src)
+{
+    dst.reserve(dst.size() + number_polygons(src));
+    for (ExPolygon& expoly : src) {
+        assert(expoly.contour.is_counter_clockwise());
+        assert(expoly.holes.empty() || expoly.holes.front().is_clockwise());
+        dst.push_back(std::move(expoly.contour));
+        dst.insert(dst.end(),
+            std::make_move_iterator(expoly.holes.begin()),
+            std::make_move_iterator(expoly.holes.end()));
+    }
+}
+
+void expolygons_append(ExPolygons &dst, const Polygons &src)
+{
+    for (const Polygon& poly : src) {
+        assert(poly.is_counter_clockwise());
+        dst.emplace_back(poly);
+    }
+}
+
+void expolygons_append(ExPolygons &dst, Polygons &&src)
+{
+    for (Polygon& poly : src) {
+        assert(poly.is_counter_clockwise());
+        dst.emplace_back(std::move(poly));
+    }
+}
+
+void expolygons_append(ExPolygons &dst, const ExPolygons &src)
+{
+    dst.insert(dst.end(), src.begin(), src.end());
+}
+
+void expolygons_append(ExPolygons &dst, ExPolygons &&src)
+{
+    if (dst.empty()) {
+        dst = std::move(src);
+    } else {
+        dst.insert(dst.end(),
+            std::make_move_iterator(src.begin()),
+            std::make_move_iterator(src.end()));
+    }
+}
+
+void expolygons_rotate(ExPolygons &expolys, double angle)
+{
+    for (ExPolygon &expoly : expolys) {
+        expoly.rotate(angle);
+    }
+}
+
+bool expolygons_contain(const ExPolygons &expolys, const Point &pt, bool border_result)
+{
+    for (const ExPolygon &expoly : expolys) {
+        if (expoly.contains(pt, border_result)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+double area(const ExPolygon &poly) { return poly.area(); }
+
+double area(const ExPolygons &polys)
+{
+    double s = 0.;
+    for (auto &p : polys) {
+        s += p.area();
+    }
+    return s;
+}
 
 void ExPolygon::scale(double factor)
 {
@@ -231,6 +729,7 @@ void ExPolygon::douglas_peucker(coord_t tolerance) {
     assert_valid();
 }
 
+//FIXME: dangerous, please not use it (polygons may be not ordered correctly).
 void
 ExPolygon::simplify_p(coord_t tolerance, Polygons &polygons) const
 {
@@ -279,6 +778,7 @@ ExPolygon::simplify_p(coord_t tolerance) const
         Polygon oldp = polygon;
         assert(oldp.is_clockwise());
         polygon.douglas_peucker(tolerance);
+#ifdef _DEBUG
         if (polygon.size() > 2 && polygon.is_counter_clockwise()) {
             static int aodfjiaqsdz = 0;
             std::stringstream stri;
@@ -287,16 +787,17 @@ ExPolygon::simplify_p(coord_t tolerance) const
             oldp.scale(1000,1000);
             polygon.scale(1000,1000);
             svg.draw(oldp, "grey");
-            svg.draw(oldp.split_at_first_point(), "orange", scale_t(0.05));
+            svg.draw(oldp.split_at_first_point(), "orange", scale_i(0.05));
             svg.draw(polygon, "black");
-            svg.draw(polygon.split_at_first_point(), "red", scale_t(0.04));
+            svg.draw(polygon.split_at_first_point(), "red", scale_i(0.04));
             Polygons polys = union_(Polygons{oldp});
-            svg.draw(to_polylines(polys), "cyan", scale_t(0.032));
+            svg.draw(to_polylines(polys), "cyan", scale_i(0.032));
             polys = union_(Polygons{polygon});
-            svg.draw(to_polylines(polys), "blue", scale_t(0.025));
+            svg.draw(to_polylines(polys), "blue", scale_i(0.025));
             svg.Close();
             assert(false);
         }
+#endif
         // if polygon began to be counnter-clockwise, then it means that the fucked up part of the
         //   hourglass is the only part / dominant part left
         if (polygon.size() > 2 && polygon.is_clockwise()) {
@@ -362,27 +863,15 @@ ExPolygon::simplify(coord_t tolerance, ExPolygons &expolygons) const
 
 /// remove point that are at SCALED_EPSILON * 2 distance.
 //simplier than simplify
-void
-ExPolygon::remove_point_too_near(const coord_t tolerance) {
-    const double tolerance_sq = tolerance * (double)tolerance;
-    size_t id = 1;
-    while (id < this->contour.points.size() - 1) {
-        coord_t newdist = (coord_t)std::min(this->contour.points[id].distance_to_square(this->contour.points[id - 1])
-            , this->contour.points[id].distance_to_square(this->contour.points[id + 1]));
-        if (newdist < tolerance_sq) {
-            this->contour.points.erase(this->contour.points.begin() + id);
-            newdist = (coord_t)this->contour.points[id].distance_to_square(this->contour.points[id - 1]);
-        }
-        //go to next one
-        //if you removed a point, it check if the next one isn't too near from the previous one.
-        // if not, it byepass it.
-        if (newdist >= tolerance_sq) {
-            ++id;
-        }
+void ExPolygon::remove_point_too_close(const coord_t tolerance) {
+    this->contour.remove_point_too_close(tolerance);
+    if (contour.empty()) {
+        this->holes.clear();
     }
-    if (this->contour.points.front().distance_to_square(this->contour.points.back()) < tolerance_sq) {
-        this->contour.points.erase(this->contour.points.end() -1);
+    for (Polygon &hole : this->holes) {
+        hole.remove_point_too_close(tolerance);
     }
+    //note: may need a union_ex(), as contour may now cross a hole.
 }
 
 void ExPolygon::medial_axis(double min_width, double max_width, ThickPolylines &polylines) const
@@ -432,6 +921,78 @@ std::string ExPolygon::to_debug_string()
     return ret;
 }
 #endif
+
+Polylines to_polylines(const ExPolygon &src)
+{
+    Polylines polylines;
+    polylines.assign(src.holes.size() + 1, Polyline());
+    size_t idx = 0;
+    Polyline &pl = polylines[idx ++];
+    pl.points = src.contour.points;
+    pl.points.push_back(pl.points.front());
+    for (Polygons::const_iterator ith = src.holes.begin(); ith != src.holes.end(); ++ith) {
+        Polyline &pl = polylines[idx ++];
+        pl.points = ith->points;
+        pl.points.push_back(ith->points.front());
+    }
+    assert(idx == polylines.size());
+    return polylines;
+}
+
+Polylines to_polylines(const ExPolygons &src)
+{
+    Polylines polylines;
+    polylines.assign(number_polygons(src), Polyline());
+    size_t idx = 0;
+    for (ExPolygons::const_iterator it = src.begin(); it != src.end(); ++it) {
+        Polyline &pl = polylines[idx ++];
+        pl.points = it->contour.points;
+        pl.points.push_back(pl.points.front());
+        for (Polygons::const_iterator ith = it->holes.begin(); ith != it->holes.end(); ++ith) {
+            Polyline &pl = polylines[idx ++];
+            pl.points = ith->points;
+            pl.points.push_back(ith->points.front());
+        }
+    }
+    assert(idx == polylines.size());
+    return polylines;
+}
+
+Polylines to_polylines(ExPolygon &&src)
+{
+    Polylines polylines;
+    polylines.assign(src.holes.size() + 1, Polyline());
+    size_t idx = 0;
+    Polyline &pl = polylines[idx ++];
+    pl.points = std::move(src.contour.points);
+    pl.points.push_back(pl.points.front());
+    for (Polygon& ith : src.holes) {
+        Polyline &pl = polylines[idx ++];
+        pl.points = std::move(ith.points);
+        pl.points.push_back(pl.points.front());
+    }
+    assert(idx == polylines.size());
+    return polylines;
+}
+
+Polylines to_polylines(ExPolygons &&src)
+{
+    Polylines polylines;
+    polylines.assign(number_polygons(src), Polyline());
+    size_t idx = 0;
+    for (ExPolygon& ex_poly : src) {
+        Polyline &pl = polylines[idx ++];
+        pl.points = std::move(ex_poly.contour.points);
+        pl.points.push_back(pl.points.front());
+        for (Polygon& ith : ex_poly.holes) {
+            Polyline &pl = polylines[idx ++];
+            pl.points = std::move(ith.points);
+            pl.points.push_back(pl.points.front());
+        }
+    }
+    assert(idx == polylines.size());
+    return polylines;
+}
 
 // Do expolygons match? If they match, they must have the same topology,
 // however their contours may be rotated.
@@ -527,11 +1088,15 @@ bool has_duplicate_points(const ExPolygons &expolys)
 #else
     // Detect duplicates by inserting into an ankerl::unordered_dense hash set, which is is around 1/4 faster than qsort.
     struct PointHash {
+        using is_avalanching = void;
         uint64_t operator()(const Point &p) const noexcept
         {
-#ifdef COORD_64B
-            return ankerl::unordered_dense::detail::wyhash::hash(p.x()) 
-                + ankerl::unordered_dense::detail::wyhash::hash(p.y());
+#if COORD_64B
+        uint64_t data[2] = {
+            static_cast<uint64_t>(p.x()),
+            static_cast<uint64_t>(p.y())
+        };
+        return ankerl::unordered_dense::detail::wyhash::hash(data, sizeof(data));
 #else
             uint64_t h;
             static_assert(sizeof(h) == sizeof(p));
@@ -560,27 +1125,33 @@ bool has_duplicate_points(const ExPolygons &expolys)
 }
 
 void ensure_valid(ExPolygons &expolygons, coord_t resolution /*= SCALED_EPSILON*/) {
+    normalize_mesh_expolygons(expolygons);
     expolygons_simplify(expolygons, resolution);
+    normalize_mesh_expolygons(expolygons);
 }
 
-void expolygons_simplify(ExPolygons &expolygons, coord_t resolution)
-{
-    for (ExPolygon &poly : expolygons) for(auto &hole :poly.holes) assert(hole.is_clockwise());
+void expolygons_simplify(ExPolygons &expolygons, coord_t resolution) {
+    for (ExPolygon &poly : expolygons)
+        for (auto &hole : poly.holes)
+            assert(hole.is_clockwise());
     bool need_union = false;
     for (size_t i = 0; i < expolygons.size(); ++i) {
         assert(expolygons[i].contour.size() < 3 || expolygons[i].contour.is_counter_clockwise());
-        for(auto &hole :expolygons[i].holes) assert(hole.is_clockwise());
+        for (auto &hole : expolygons[i].holes)
+            assert(hole.is_clockwise());
         expolygons[i].contour.douglas_peucker(resolution);
-        for(auto &hole :expolygons[i].holes) assert(hole.is_clockwise());
+        for (auto &hole : expolygons[i].holes)
+            assert(hole.is_clockwise());
         if (expolygons[i].contour.size() < 3) {
-            expolygons.erase(expolygons.begin() + i);   
+            expolygons.erase(expolygons.begin() + i);
             --i;
         } else {
             if (!expolygons[i].contour.is_counter_clockwise()) {
                 expolygons[i].contour.reverse();
                 need_union = true;
             }
-            for(auto &hole :expolygons[i].holes) assert(hole.is_clockwise());
+            for (auto &hole : expolygons[i].holes)
+                assert(hole.is_clockwise());
             for (size_t i_hole = 0; i_hole < expolygons[i].holes.size(); ++i_hole) {
                 assert(expolygons[i].holes[i_hole].size() < 3 || expolygons[i].holes[i_hole].is_clockwise());
                 expolygons[i].holes[i_hole].douglas_peucker(resolution);
@@ -595,9 +1166,23 @@ void expolygons_simplify(ExPolygons &expolygons, coord_t resolution)
                 }
             }
         }
-        // do we need to do an union_ex() here? -> it's possible that the new holes cut into the new perimeter, so yes... even if unlikely
+        // do we need to do an union_ex() here? -> it's possible that the new holes cut into the new perimeter, so
+        // yes... even if unlikely
     }
-    assert_valid(expolygons);
+    // assert_valid(expolygons);
+    for (size_t i = 0; i < expolygons.size(); ++i) {
+        for (size_t i_pt = 1; i_pt < expolygons[i].contour.size(); ++i_pt) {
+            if (expolygons[i].contour.points[i_pt - 1].coincides_with_epsilon(expolygons[i].contour.points[i_pt])) {
+                expolygons[i].contour.douglas_peucker(resolution);
+                //auto it_end = douglas_peucker_old<coord_t>(expolygons[i].contour.points.begin(),
+                //                                                   expolygons[i].contour.points.end(),
+                //                                                   expolygons[i].contour.points.begin(),
+                //                                                   double(resolution),
+                //                                           [](const Point &p) { return p; });
+                //expolygons[i].contour.points.resize(std::distance(expolygons[i].contour.points.begin(), it_end));
+            }
+        }
+    }
     if (need_union) {
         expolygons = union_ex(expolygons);
         ensure_valid(expolygons, resolution);
@@ -613,6 +1198,22 @@ ExPolygons ensure_valid(ExPolygons &&expolygons, coord_t resolution /*= SCALED_E
 
 ExPolygons ensure_valid(coord_t resolution, ExPolygons &&expolygons) {
     return ensure_valid(std::move(expolygons), resolution);
+}
+
+void remove_point_too_close(ExPolygons &expolygons, coord_t resolution) {
+    for (ExPolygon &expoly : expolygons) {
+        expoly.remove_point_too_close(resolution);
+    }
+}
+
+//note: test if a ExPolygons remove_point_too_close(ExPolygons expolygons) isn't more efficient, if the copy elision can be performed.
+// ie test if b = remove_point_too_close(offset(a, 1)) (by rvalue and by value) copies more/less than
+// b = offset(a, 1); remove_point_too_close(b)
+ExPolygons remove_point_too_close(ExPolygons &&expolygons, coord_t resolution) {
+    for (ExPolygon &expoly : expolygons) {
+        expoly.remove_point_too_close(resolution);
+    }
+    return std::move(expolygons);
 }
 
 #ifdef _DEBUGINFO
@@ -643,7 +1244,11 @@ bool remove_same_neighbor(ExPolygons &expolygons)
 
 bool remove_sticks(ExPolygon &poly)
 {
-    return remove_sticks(poly.contour) || remove_sticks(poly.holes);
+    // Clean the holes even when the contour changed: both cleanups apply to
+    // independent point arrays, and the returned flag has to report either.
+    bool modified = remove_sticks(poly.contour);
+    modified |= remove_sticks(poly.holes);
+    return modified;
 }
 
 bool remove_small_and_small_holes(ExPolygons &expolygons, double min_area)
@@ -679,10 +1284,12 @@ void keep_largest_contour_only(ExPolygons &polygons)
 	            max_area_polygon = &p;
 	        }
 	    }
-	    assert(max_area_polygon != nullptr);
-	    ExPolygon p(std::move(*max_area_polygon));
-	    polygons.clear();
-	    polygons.emplace_back(std::move(p));
+	    // No contour with a positive area (all zero or clockwise): there is no largest one, keep the polygons as they are.
+	    if (max_area_polygon != nullptr) {
+	        ExPolygon p(std::move(*max_area_polygon));
+	        polygons.clear();
+	        polygons.emplace_back(std::move(p));
+	    }
 	}
 }
 

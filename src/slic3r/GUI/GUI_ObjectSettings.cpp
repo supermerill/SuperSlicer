@@ -1,27 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Vojtěch Král @vojtechkral, Enrico Turri @enricoturri1966
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "GUI_ObjectSettings.hpp"
-#include "GUI_ObjectList.hpp"
-#include "GUI_Factories.hpp"
 
-#include "OptionsGroup.hpp"
-#include "GUI_App.hpp"
-#include "wxExtensions.hpp"
-#include "Plater.hpp"
-#include "ScriptExecutor.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/Model.hpp"
+#include "GUI_ObjectSettings.hpp"
 
 #include <boost/algorithm/string.hpp>
 
-#include "I18N.hpp"
-#include "format.hpp"
-#include "ConfigManipulation.hpp"
-
 #include <wx/wupdlock.h>
 
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+
+#include "ConfigManipulation.hpp"
+#include "format.hpp"
+#include "GUI_App.hpp"
+#include "GUI_Factories.hpp"
+#include "GUI_ObjectList.hpp"
+#include "I18N.hpp"
+#include "OptionsGroup.hpp"
+#include "Plater.hpp"
+#include "ScriptExecutor.hpp"
+#include "wxExtensions.hpp"
 namespace Slic3r
 {
 namespace GUI
@@ -267,7 +269,7 @@ void ObjectSettings::update_config_values(ModelConfig* config)
         const int obj_idx = objects_model->GetObjectIdByItem(item);
         assert(obj_idx >= 0);
         // for object's part first of all update konfiguration from object 
-        main_config.apply(wxGetApp().model().objects[obj_idx]->config.get(), true);
+        main_config.apply(wxGetApp().model().objects()[obj_idx].config.get(), true);
         // and then from its own config
     }
 
@@ -275,8 +277,16 @@ void ObjectSettings::update_config_values(ModelConfig* config)
     if (printer_technology == ptFFF) 
         config_manipulation.update_print_fff_config(&main_config);
 
-    printer_technology == ptFFF  ?  config_manipulation.toggle_print_fff_options(&main_config) :
-                                    config_manipulation.toggle_print_sla_options(&main_config) ;
+    // Only the settings displayed in the object settings list need their
+    // activation rules evaluated.
+    std::vector<OptionKeyIdx> visible_settings;
+    for (const std::shared_ptr<ConfigOptionsGroup> &group : m_og_settings)
+        if (group)
+            for (const OptionKeyIdx &key : group->field_keys())
+                visible_settings.push_back(key);
+
+    printer_technology == ptFFF  ?  config_manipulation.toggle_print_fff_options(&main_config, &visible_settings) :
+                                    config_manipulation.toggle_print_sla_options(&main_config, &visible_settings) ;
 }
 
 void ObjectSettings::UpdateAndShow(const bool show)

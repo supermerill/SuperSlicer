@@ -1,0 +1,11 @@
+{
+  "format_version": 1,
+  "versions": {
+    "2.7.63.1": [
+      "Use a pipeline session to insert nozzle-cleaning events. This package requires a host that executes STEP_EXTRUSION_EDIT with the pipeline runner."
+    ],
+    "2.7.63.0": [
+      "Add per-tool nozzle-cleaning intervals and transition-aware script insertion."
+    ]
+  }
+}

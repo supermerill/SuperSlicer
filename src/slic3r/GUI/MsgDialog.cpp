@@ -1,34 +1,36 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Enrico Turri @enricoturri1966, David Kocík @kocikdav, Lukáš Hejl @hejllukas, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "MsgDialog.hpp"
 
-#include <wx/settings.h>
-#include <wx/sizer.h>
-#include <wx/stattext.h>
-#include <wx/button.h>
-#include <wx/statbmp.h>
-#include <wx/scrolwin.h>
-#include <wx/clipbrd.h>
-#include <wx/checkbox.h>
-#include <wx/html/htmlwin.h>
+#include "MsgDialog.hpp"
 
 #include <boost/algorithm/string/replace.hpp>
 
+#include <wx/button.h>
+#include <wx/checkbox.h>
+#include <wx/clipbrd.h>
+#include <wx/html/htmlwin.h>
+#include <wx/scrolwin.h>
+#include <wx/settings.h>
+#include <wx/sizer.h>
+#include <wx/statbmp.h>
+#include <wx/stattext.h>
+
+#include "libslic3r/Color.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Utils.hpp"
-#include "libslic3r/Color.hpp"
-#include "GUI.hpp"
-#include "format.hpp"
-#include "I18N.hpp"
+
 #include "ConfigWizard.hpp"
-#include "wxExtensions.hpp"
-#include "slic3r/GUI/MainFrame.hpp"
+#include "format.hpp"
+#include "GUI.hpp"
 #include "GUI_App.hpp"
-
+#include "I18N.hpp"
+#include "slic3r/GUI/MainFrame.hpp"
 #include "Widgets/CheckBox.hpp"
-
+#include "wxExtensions.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -111,7 +113,7 @@ void MsgDialog::apply_style(long style)
 
     std::string icon_name = style & wxICON_WARNING        ? "exclamation" :
                             style & wxICON_INFORMATION    ? "info"        :
-                            style & wxICON_QUESTION       ? "question"    : SLIC3R_APP_KEY;
+                            style & wxICON_QUESTION       ? "question"    : wxGetApp().dark_icon_name();
     logo->SetBitmap(*get_bmp_bundle(icon_name, 64));
 }
 
@@ -228,7 +230,7 @@ void ErrorDialog::create(const HtmlContent& content, int icon_width)
     add_msg_content(this, content_sizer, content);
 
     // Use a small bitmap with monospaced font, as the error text will not be wrapped.
-    logo->SetBitmap(*get_bmp_bundle(SLIC3R_APP_KEY "_192px.png", icon_width, -1 , "#606060"/*grayscale*/));
+    logo->SetBitmap(*get_bmp_bundle(wxGetApp().dark_icon_name(), icon_width, -1 , "#606060"/*grayscale*/));
 
     SetMaxSize(wxSize(-1, CONTENT_MAX_HEIGHT*wxGetApp().em_unit()));
 

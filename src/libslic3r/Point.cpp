@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Tomáš Mészáros @tamasmeszaros
 ///|/ Copyright (c) Slic3r 2013 - 2016 Alessandro Ranellucci @alranel
 ///|/ Copyright (c) 2014 Petr Ledvina @ledvinap
@@ -9,15 +10,25 @@
 ///|/ Copyright (c) Slic3r 2011 - 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "Point.hpp"
-#include "Line.hpp"
-#include "MultiPoint.hpp"
-#include "Int128.hpp"
-#include "BoundingBox.hpp"
+
 #include <algorithm>
 
+#include "BoundingBox.hpp"
+#include "Int128.hpp"
+#include "Line.hpp"
+#include "LocalesUtils.hpp"
+#include "MultiPoint.hpp"
+
 namespace Slic3r {
+
+std::string to_string(const Vec2crd &pt) { return std::string("[") + float_to_string_decimal_point(pt.x()) + ", " + float_to_string_decimal_point(pt.y()) + "]"; }
+std::string to_string(const Vec2d   &pt) { return std::string("[") + float_to_string_decimal_point(pt.x()) + ", " + float_to_string_decimal_point(pt.y()) + "]"; }
+std::string to_string(const Vec3crd &pt) { return std::string("[") + float_to_string_decimal_point(pt.x()) + ", " + float_to_string_decimal_point(pt.y()) + ", " + float_to_string_decimal_point(pt.z()) + "]"; }
+std::string to_string(const Vec3d   &pt) { return std::string("[") + float_to_string_decimal_point(pt.x()) + ", " + float_to_string_decimal_point(pt.y()) + ", " + float_to_string_decimal_point(pt.z()) + "]"; }
 
 std::vector<Vec3f> transform(const std::vector<Vec3f>& points, const Transform3f& t)
 {
@@ -127,17 +138,17 @@ BoundingBoxf get_extents(const std::vector<Vec2d> &pts)
 
 int nearest_point_index(const Points &points, const Point &pt)
 {
-    int64_t distance = std::numeric_limits<int64_t>::max();
+    lengthsqr_t distance = std::numeric_limits<lengthsqr_t>::max();
     int     idx      = -1;
 
     for (const Point &pt2 : points) {
         // If the X distance of the candidate is > than the total distance of the
         // best previous candidate, we know we don't want it.
-        int64_t d = sqr<int64_t>(pt2.x() - pt.x());
+        lengthsqr_t d = coord_int_sqr(pt2.x() - pt.x());
         if (d < distance) {
             // If the Y distance of the candidate is > than the total distance of the
             // best previous candidate, we know we don't want it.
-            d += sqr<int64_t>(pt2.y() - pt.y());
+            d += coord_int_sqr(pt2.y() - pt.y());
             if (d < distance) {
                 idx      = &pt2 - points.data();
                 distance = d;
@@ -166,7 +177,7 @@ Point Point::projection_onto(const Point &line_a, const Point &line_b) const
     double lx    = (double) (line_b(0) - line_a(0));
     double ly    = (double) (line_b(1) - line_a(1));
     double theta = ((double) (line_b(0) - (*this) (0)) * lx + (double) (line_b(1) - (*this) (1)) * ly) /
-                   (sqr<double>(lx) + sqr<double>(ly));
+                   (sqr(lx) + sqr(ly));
 
     if (0.0 <= theta && theta <= 1.0) {
         Vec2d float_vec = theta * line_a.cast<coordf_t>() + (1.0 - theta) * line_b.cast<coordf_t>();

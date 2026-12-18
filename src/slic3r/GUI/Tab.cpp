@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Tomáš Mészáros @tamasmeszaros, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2021 Martin Budden
 ///|/ Copyright (c) 2021 Ilya @xorza
@@ -16,20 +17,25 @@
 ///|/ Copyright (c) 2012 Henrik Brix Andersen @henrikbrixandersen
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#include "Tab.hpp"
+
 // #include "libslic3r/GCodeSender.hpp"
 #include "slic3r/GUI/BedShapeDialog.hpp"
 #include "slic3r/Utils/Serial.hpp"
-#include "Tab.hpp"
 
-#include "libslic3r/Log.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/Utils.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
-#include <libslic3r/Slicing.hpp>
 #include "libslic3r/GCode/GCodeWriter.hpp"
 #include "libslic3r/GCode/Thumbnails.hpp"
+#include "libslic3r/Log.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/SLA/SLAPrintConfig.hpp"
+#include "libslic3r/Slicing.hpp"
+#include "libslic3r/Utils.hpp"
 
 #include "BonjourDialog.hpp"
 #include "ButtonsDescription.hpp"
@@ -47,7 +53,7 @@
 #include "Plater.hpp"
 #include "PresetComboBoxes.hpp"
 #include "PresetHints.hpp"
-#include "slic3r/Utils/Http.hpp"
+#include "libslic3r/Updater/Http.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
 #include "slic3r/Utils/Serial.hpp"
 #include "SavePresetDialog.hpp"
@@ -56,6 +62,10 @@
 #include "Widgets/CheckBox.hpp"
 #include "WipeTowerDialog.hpp"
 
+#include <array>
+#include <charconv>
+#include <sstream>
+#include <unordered_set>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -68,6 +78,8 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/fstream.hpp>
+#include <boost/property_tree/ini_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
 
 #include <wx/app.h>
 #include <wx/bmpcbox.h>
@@ -88,6 +100,39 @@
 #ifdef WIN32
     #include <CommCtrl.h>
 #endif // WIN32
+
+/*
+Build and update the application's print, filament and printer settings tabs.
+Each tab presents the edited preset through option groups, tracks changes and
+compatibility, and coordinates preset selection with Plater. The tab edits
+configuration; background processing applies that configuration to a Print.
+
+Rebuilding pages or switching presets must preserve the distinction between
+saved profiles and their edited copies. Actions that are choices for one export
+belong to that export request, not to a permanent profile field merely because
+they appear beside printer settings in the interface.
+Scripted layout settings may set a nonnegative integer maximum through max$.
+Invalid suffixes are logged without changing the definition; native settings
+retain their configuration-defined bounds.
+
+Representative direct calls (branches are not a timeline):
+
+    Tab::create_pages()
+        |-- load_implemented_ui_fragments()
+        |-- merged_ui_layout()
+        |-- boost::replace_all()
+        |-- current_group->append_line()
+        |-- boost::split()
+        `-- this->create_options_page()
+
+    Tab::on_value_change()
+        |-- plater()
+        |-- this->compatible_widget_reload()
+        |-- sidebar()
+        |-- update_wiping_button_visibility()
+        |-- update_dirty()
+        `-- update()
+*/
 
 namespace Slic3r {
 namespace GUI {
@@ -865,7 +910,7 @@ void Tab::update_changed_ui()
     if (type() == Preset::TYPE_FFF_FILAMENT) {
         // compatible_print[er]s isn't added with "#0" by the presetcollection;
         for (const std::string special_key : {"compatible_print", "compatible_prints_condition", "compatible_printers",
-                                    "compatible_printers_condition", "inherits"}) {
+                                    "compatible_printers_condition", "inherits", "filament_vendor"}) {
             auto found = dirty_options.find(OptionKeyIdx::scalar(special_key));
             if (found != dirty_options.end()) {
                 dirty_options.emplace(OptionKeyIdx{special_key, 0}, found->second);
@@ -1425,7 +1470,8 @@ void Tab::toggle_option(const std::string& opt_key, bool toggle, int32_t opt_ind
 // update the preset selection boxes (the dirty flags)
 // If value is saved before calling this function, put saved_value = true,
 // and value can be some random value because in this case it will not been used
-void Tab::load_key_value(const t_config_option_key& opt_key, const boost::any& value, bool saved_value /*= false*/, int16_t extruder_id /*-1*/)
+void Tab::load_key_value(const t_config_option_key& opt_key, const boost::any& value, bool saved_value /*= false*/,
+                         extruder_index_t extruder_id /*= EXTRUDER_ID_UNKNOWN*/)
 {
     if (!saved_value)
         m_config_base->option(opt_key)->set_any(value, extruder_id); // change_opt_value(*m_config, opt_key, value);
@@ -1924,10 +1970,73 @@ t_change Tab::set_or_add(t_change previous, t_change toadd) {
     };
 }
 
+static bool implemented_ui_fragment_value_is_enabled(const std::string &value)
+{
+    // The ini file is hand-editable, so accept the usual textual spellings for
+    // "this fragment is already implemented by the base layout".
+    return boost::algorithm::iequals(value, "1") ||
+           boost::algorithm::iequals(value, "true") ||
+           boost::algorithm::iequals(value, "yes") ||
+           boost::algorithm::iequals(value, "on") ||
+           boost::algorithm::iequals(value, "enabled");
+}
+
+static std::unordered_set<std::string> load_implemented_ui_fragments(const boost::filesystem::path &layout_dir,
+                                                                     const std::string &target_file)
+{
+    // Some layouts intentionally include controls that are normally supplied
+    // by plugin fragments. The ini sidecar lets the layout declare those
+    // fragment ids per UI file, keeping the merger from adding duplicates.
+    std::unordered_set<std::string> implemented_fragment_ids;
+    const boost::filesystem::path config_path = layout_dir / "implemented_fragments.ini";
+    if (!boost::filesystem::exists(config_path))
+        return implemented_fragment_ids;
+
+    boost::nowide::ifstream stream(config_path.string());
+    if (!stream) {
+        BOOST_LOG_TRIVIAL(warning) << "Cannot read implemented UI fragment configuration '"
+                                   << config_path.string() << "'.";
+        return implemented_fragment_ids;
+    }
+
+    boost::property_tree::ptree tree;
+    try {
+        boost::property_tree::read_ini(stream, tree);
+    } catch (const boost::property_tree::ini_parser_error &error) {
+        BOOST_LOG_TRIVIAL(warning) << "Cannot parse implemented UI fragment configuration '"
+                                   << config_path.string() << "': " << error.what();
+        return implemented_fragment_ids;
+    }
+
+    const std::string target_stem = boost::filesystem::path(target_file).stem().string();
+    const std::array<std::string, 2> section_names = { target_stem, target_file };
+    for (const std::string &section_name : section_names) {
+        // UI fragments are scoped by logical layout name, for example [print].
+        // [print.ui] is still accepted as a fallback, but the extension has no
+        // semantic value here. Use find() instead of get_child_optional():
+        // property_tree treats dots as path separators.
+        const boost::property_tree::ptree::const_assoc_iterator section = tree.find(section_name);
+        if (section == tree.not_found())
+            continue;
+
+        // Each enabled key names a plugin fragment already present in that base
+        // layout, so the fragment merger must not inject it a second time.
+        for (const boost::property_tree::ptree::value_type &entry : section->second) {
+            const std::string fragment_id = boost::algorithm::trim_copy(entry.first);
+            const std::string enabled = boost::algorithm::trim_copy(entry.second.get_value<std::string>());
+            if (!fragment_id.empty() && implemented_ui_fragment_value_is_enabled(enabled))
+                implemented_fragment_ids.insert(fragment_id);
+        }
+    }
+
+    return implemented_fragment_ids;
+}
+
 std::vector<Slic3r::GUI::PageShp> Tab::create_pages(std::string setting_type_name, int32_t idx_page, Preset::Type type_override)
 {
     //search for the file
-    const boost::filesystem::path ui_layout_file = Slic3r::GUI::get_app_config()->layout_config_path() / setting_type_name;
+    const boost::filesystem::path ui_layout_dir = Slic3r::GUI::get_app_config()->layout_config_path();
+    const boost::filesystem::path ui_layout_file = ui_layout_dir / setting_type_name;
     if (!boost::filesystem::exists(ui_layout_file)) {
         std::cerr << "Error: cannot create " << setting_type_name << "settings, cannot find file " << ui_layout_file << "\n";
         return {};
@@ -1960,7 +2069,16 @@ std::vector<Slic3r::GUI::PageShp> Tab::create_pages(std::string setting_type_nam
 
     //read file
     //std::ifstream filestream(ui_layout_file.c_str());
-    boost::nowide::ifstream filestream(ui_layout_file.string());
+    boost::nowide::ifstream ui_layout_stream(ui_layout_file.string());
+    std::ostringstream ui_layout_content;
+    ui_layout_content << ui_layout_stream.rdbuf();
+
+    const std::unordered_set<std::string> implemented_fragment_ids =
+        load_implemented_ui_fragments(ui_layout_dir, setting_type_name);
+    std::istringstream filestream(Orchestrator::instance().merged_ui_layout(
+        setting_type_name,
+        ui_layout_content.str(),
+        implemented_fragment_ids));
     std::string full_line;
     while (std::getline(filestream, full_line)) {
         //remove spaces
@@ -2044,7 +2162,7 @@ std::vector<Slic3r::GUI::PageShp> Tab::create_pages(std::string setting_type_nam
                 if ("no_search" == params[i])
                     no_search = true;
             }
-            
+
             current_group = current_page->new_optgroup(_(params.back()), no_title, !no_search, type_override);
             for (int i = 1; i < params.size() - 1; i++) {
                 if (boost::starts_with(params[i], "title_width$")) {
@@ -2436,6 +2554,17 @@ std::vector<Slic3r::GUI::PageShp> Tab::create_pages(std::string setting_type_nam
                         option.opt.max_literal = { boost::lexical_cast<double>(
                             params[i].substr(strlen("max_literal$")).c_str()), false };
 
+                } else if (is_script && boost::starts_with(params[i], "max$")) {
+                    // Change only complete ASCII integer bounds, before the scripted field is created.
+                    const std::string suffix = params[i].substr(4);
+                    int maximum = 0;
+                    const std::from_chars_result parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), maximum);
+                    if (!suffix.empty() && suffix.find_first_not_of("0123456789") == std::string::npos &&
+                        parsed.ec == std::errc() && parsed.ptr == suffix.data() + suffix.size())
+                        option.opt.max = maximum;
+                    else
+                        BOOST_LOG_TRIVIAL(error) << "Error: invalid scripted maximum in UI file '" << ui_layout_file.string()
+                            << "', setting '" << setting_id << "', token '" << params[i] << "'.";
                 } else if (is_script) {
                     //be careful, "floatX" has to deteted before "float".
                     // TODO: set default value
@@ -2497,7 +2626,7 @@ std::vector<Slic3r::GUI::PageShp> Tab::create_pages(std::string setting_type_nam
                         option.opt.set_enum_as_closed_for_scripted_enum(values_2_labels); // fake closed
                         // set the first value as default
                         ConfigOption* default_opt = option.opt.create_default_option();
-                        default_opt->set_enum_int(0); // should be generic_enum, set to first.
+                        default_opt->set_int(0); // should be generic_enum, set to first.
                         option.opt.set_default_value(default_opt);
                     } else if (boost::starts_with(params[i], "hints")) {
                         std::vector<std::string> enum_strs;
@@ -3069,11 +3198,36 @@ void TabPrint::update_description_lines()
     }
 }
 
+namespace {
+
+// Explanation of a rule-disabled setting, shared by the rule-driven tabs. The
+// style preference selects raw setting keys or the translated option labels.
+wxString gui_rule_disabled_reason(const DynamicPrintConfig *config, const OptionKeyIdx &opt_key_idx, raw_option_preset_type scope)
+{
+    if (config == nullptr)
+        return wxString();
+    const GuiRuleRegistry::ExplanationStyle style =
+        wxGetApp().app_config->get_bool("use_option_labels_in_disabled_tooltip")
+            ? GuiRuleRegistry::ExplanationStyle::TranslatedLabels
+            : GuiRuleRegistry::ExplanationStyle::RawKeys;
+    return from_u8(Orchestrator::instance().gui_rules().explain_disabled(*config, opt_key_idx, scope, style));
+}
+
+} // namespace
+
+wxString TabPrint::disabled_reason(const OptionKeyIdx &opt_key_idx) const
+{
+    return gui_rule_disabled_reason(m_config, opt_key_idx, RAW_PRESET_TYPE_FFF_PRINT);
+}
+
 void TabPrint::toggle_options()
 {
     if (!m_active_page) return;
 
-    m_config_manipulation.toggle_print_fff_options(m_config);
+    // Only the settings displayed on the active page need their activation
+    // rules evaluated; the other pages are refreshed when they are displayed.
+    const std::vector<OptionKeyIdx> visible_settings = m_active_page->field_keys();
+    m_config_manipulation.toggle_print_fff_options(m_config, &visible_settings);
     
     // toogle scripted fields
     // TODO: shouldn't work with arrays. fix it
@@ -3320,7 +3474,7 @@ void TabFilament::update_filament_overrides_page()
         m_config->opt_float("filament_retract_lift", extruder_idx) > 0
     );
 
-    for (const std::string& opt_key : print_config_def.filament_override_option_keys()) {
+    for (const std::string& opt_key : PrintConfigDef::instance().filament_override_option_keys()) {
         bool is_checked{true};
         if ( !have_retract_length
             && opt_key != "filament_retract_length"
@@ -3367,7 +3521,10 @@ void TabFilament::create_extruder_combobox()
     m_extruders_cb->Hide();
 
     m_extruders_cb->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) {
-        set_active_extruder(m_extruders_cb->GetSelection());
+        const int selected = m_extruders_cb->GetSelection();
+        if (selected < 0 || selected > (std::numeric_limits<extruder_index_t>::max)())
+            throw std::out_of_range("Selected extruder does not fit in extruder_index_t.");
+        set_active_extruder(static_cast<extruder_index_t>(selected));
     });
 
     m_h_buttons_sizer->AddSpacer(3*em_unit(this));
@@ -3406,12 +3563,14 @@ void TabFilament::update_extruder_combobox()
     m_extruders_cb->Show(extruder_cnt > 1);
 }
 
-bool TabFilament::set_active_extruder(int new_selected_extruder)
+bool TabFilament::set_active_extruder(const extruder_index_t new_selected_extruder)
 {
+    if (new_selected_extruder < EXTRUDER_ID_UNKNOWN)
+        throw std::out_of_range("Active extruder is below EXTRUDER_ID_UNKNOWN.");
     if (m_active_extruder == new_selected_extruder)
         return true;
 
-    const int old_extruder_id = m_active_extruder;
+    const extruder_index_t old_extruder_id = m_active_extruder;
     m_active_extruder = new_selected_extruder;
     m_presets_choice->set_active_extruder(m_active_extruder);
 
@@ -3471,7 +3630,7 @@ void TabFilament::toggle_options()
     if (!m_active_page)
         return;
 
-    //if ( std::find(m_active_page->descriptions.begin(), m_active_page->descriptions.end(), "cooling") != m_active_page->descriptions.end())
+    //if (std::find(m_active_page->descriptions.begin(), m_active_page->descriptions.end(), "cooling") != m_active_page->descriptions.end())
     {
         // bool fan_always_on = m_config->opt_bool("fan_always_on", 0);
 
@@ -3493,6 +3652,15 @@ void TabFilament::toggle_options()
             || m_config->opt_float("slowdown_below_layer_time", 0) > 0, 0);
 
         toggle_option("overhangs_fan_speed", !m_config->is_enabled("overhangs_dynamic_fan_speed", 0), 0);
+    }
+
+    bool use_pa = m_config->option("filament_pressure_advance")->is_enabled(0);
+    for (std::string field_name : {"filament_perimeter_pa", "filament_external_perimeter_pa", "filament_solid_infill_pa", "filament_infill_pa",
+        "filament_top_solid_infill_pa", "filament_support_material_pa", "filament_support_material_interface_pa",
+        "filament_brim_pa", "filament_bridge_pa", "filament_bridge_internal_pa", "filament_overhangs_pa",
+        "filament_gap_fill_pa", "filament_thin_walls_pa", "filament_ironing_pa", "filament_travel_pa",
+        "filament_first_layer_pa", "filament_first_layer_pa_over_raft"}) {
+        toggle_option(field_name, use_pa, 0);
     }
 
     //if (m_active_page->title() == "Advanced")
@@ -3565,27 +3733,30 @@ void TabFilament::sys_color_changed()
 void TabFilament::load_current_preset()
 {
     const std::string& selected_filament_name = m_presets->get_selected_preset_name();
-    if (m_active_extruder < 0) {
+    if (m_active_extruder == EXTRUDER_ID_UNKNOWN) {
         // active extruder was invalidated before load new project file or configuration,
         // so we have to update active extruder selection from selected filament
         const std::string& edited_filament_name = m_presets->get_edited_preset().name;
         assert(!selected_filament_name.empty() && selected_filament_name == edited_filament_name);
 
-        for (int i = 0; i < int(m_preset_bundle->extruders_filaments.size()); i++) {
+        for (size_t i = 0; i < m_preset_bundle->extruders_filaments.size(); ++i) {
             const std::string& selected_extr_filament_name = m_preset_bundle->extruders_filaments[i].get_selected_preset_name();
             if (selected_extr_filament_name == edited_filament_name) {
-                m_active_extruder = i;
+                if (i > size_t((std::numeric_limits<extruder_index_t>::max)()))
+                    throw std::out_of_range("Active extruder does not fit in extruder_index_t.");
+                m_active_extruder = static_cast<extruder_index_t>(i);
                 break;
             }
         }
-        assert(m_active_extruder >= 0);
+        assert(m_active_extruder != EXTRUDER_ID_UNKNOWN);
 
         m_presets_choice->set_active_extruder(m_active_extruder);
         if (m_active_extruder != m_extruders_cb->GetSelection())
             m_extruders_cb->Select(m_active_extruder);
     }
 
-    assert(m_active_extruder >= 0 && size_t(m_active_extruder) < m_preset_bundle->extruders_filaments.size());
+    assert(m_active_extruder != EXTRUDER_ID_UNKNOWN &&
+           size_t(m_active_extruder) < m_preset_bundle->extruders_filaments.size());
     const std::string& selected_extr_filament_name = m_preset_bundle->extruders_filaments[m_active_extruder].get_selected_preset_name();
     if (selected_extr_filament_name != selected_filament_name) {
         m_presets->select_preset_by_name(selected_extr_filament_name, false);
@@ -3805,7 +3976,7 @@ PageShp TabPrinter::build_kinematics_page()
     PageShp page = create_options_page(L("Machine limits"), "cog");
     ConfigOptionsGroupShp optgroup;
     Line line{ "", "" };
-    GCodeFlavor flavor = m_config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
+    GCodeFlavor flavor = gcode_flavor(*m_config);
     optgroup = page->new_optgroup(_L("Time estimation compensation"));
     if (flavor != gcfMarlinLegacy && flavor != gcfMarlinFirmware) {
         optgroup->append_single_option_line("time_estimation_compensation");
@@ -3835,7 +4006,7 @@ PageShp TabPrinter::build_kinematics_page()
     {
         if (opt_key_idx.key == "machine_limits_usage" &&
             static_cast<MachineLimitsUsage>(boost::any_cast<int>(value)) == MachineLimitsUsage::EmitToGCode &&
-            m_config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value == gcfKlipper)
+            gcode_flavor(*m_config) == gcfKlipper)
         {
             assert(enabled);
             DynamicPrintConfig new_conf = *m_config;
@@ -3911,7 +4082,7 @@ void TabPrinter::build_unregular_pages(bool from_initial_build/* = false*/)
 {
     size_t		n_before_extruders = m_unregular_page_pos;			//	Count of pages before Extruder pages
     bool changed = false;
-    GCodeFlavor flavor = m_config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
+    GCodeFlavor flavor = gcode_flavor(*m_config);
 
     /* ! Freeze/Thaw in this function is needed to avoid call OnPaint() for erased pages
      * and be cause of application crash, when try to change Preset in moment,
@@ -4106,25 +4277,25 @@ void TabPrinter::clear_pages()
     m_sla_print_host_upload_description_line    = nullptr;
 }
 
+wxString TabPrinter::disabled_reason(const OptionKeyIdx &opt_key_idx) const
+{
+    return gui_rule_disabled_reason(m_config, opt_key_idx, RAW_PRESET_TYPE_FFF_PRINTER);
+}
+
 void TabPrinter::toggle_options()
 {
-    if (!m_active_page || m_presets->get_edited_preset().printer_technology() != ptFFF)
+    if (!m_active_page)
+        return;
+    // The palette and its uniform-color field are shared by FFF and SLA printers.
+    toggle_option("thumbnails_color", m_config->option("thumbnail_color_mode")->get_int() == int(ThumbnailColorMode::Uniform));
+    if (m_presets->get_edited_preset().printer_technology() != ptFFF)
         return;
 
-    const DynamicPrintConfig& print_config = m_preset_bundle->fff_prints.get_edited_preset().config;
-    const DynamicPrintConfig& filament_config = m_preset_bundle->filaments.get_edited_preset().config;
-    const DynamicPrintConfig& printer_config = m_preset_bundle->printers.get_edited_preset().config;
-
-    // Print config values
-    DynamicPrintConfig full_print_config;
-    full_print_config.apply(print_config);
-    full_print_config.apply(filament_config);
-    full_print_config.apply(printer_config);
-
-    m_config_manipulation.toggle_printer_fff_options(m_config, full_print_config);
+    const std::vector<OptionKeyIdx> visible_settings = m_active_page->field_keys();
+    m_config_manipulation.toggle_printer_fff_options(m_config, &visible_settings);
     
-    if (m_last_gcode_flavor != uint8_t(m_config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value)) {
-        m_last_gcode_flavor = uint8_t(m_config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value);
+    if (m_last_gcode_flavor != uint8_t(gcode_flavor(*m_config))) {
+        m_last_gcode_flavor = uint8_t(gcode_flavor(*m_config));
         m_rebuild_kinematics_page = true;
     }
 
@@ -4139,7 +4310,7 @@ void TabPrinter::toggle_options()
         bool enabled = machine_limits_usage->value != MachineLimitsUsage::Ignore;
         bool silent_mode = (m_last_gcode_flavor == gcfMarlinLegacy || m_last_gcode_flavor == gcfMarlinFirmware) && m_config->opt_bool("silent_mode");
         int  max_field = silent_mode ? 2 : 1;
-        for (const std::string &opt : Preset::machine_limits_options())
+        for (const std::string &opt : PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_FFF_PRINTER_MACHINE_LIMITS))
             for (int i = 0; i < max_field; ++i)
                 toggle_option(opt, enabled, i);
 
@@ -4149,14 +4320,14 @@ void TabPrinter::toggle_options()
     //z step checks
     double z_step = m_config->opt_float("z_step");
     if(z_step > 0){
-        coord_t z_step_Mlong = scale_t(z_step);
+        coord_t z_step_Mlong = scale_i(z_step);
         DynamicPrintConfig new_conf;
         bool has_changed = false;
         const std::vector<double>& nozzle_diameters = m_config->option<ConfigOptionFloats>("nozzle_diameter")->get_values();
         const std::vector<FloatOrPercent>& min_layer_height = m_config->option<ConfigOptionFloatsOrPercents>("min_layer_height")->get_values();
         for (int i = 0; i < min_layer_height.size(); i++) {
             if(!min_layer_height[i].percent)
-                if (min_layer_height[i].value != 0 && scale_t(min_layer_height[i].value) % z_step_Mlong != 0) {
+                if (min_layer_height[i].value != 0 && scale_i(min_layer_height[i].value) % z_step_Mlong != 0) {
                     if (!has_changed)
                         new_conf = *m_config;
                     new_conf.option<ConfigOptionFloatsOrPercents>("min_layer_height")->set_at(FloatOrPercent{std::max(z_step, Slic3r::check_z_step(min_layer_height[i].value, z_step)), false}, i);
@@ -4166,7 +4337,7 @@ void TabPrinter::toggle_options()
         std::vector<FloatOrPercent> max_layer_height = m_config->option<ConfigOptionFloatsOrPercents>("max_layer_height")->get_values();
         for (int i = 0; i < max_layer_height.size(); i++) {
             if (!max_layer_height[i].percent)
-                if (scale_t(max_layer_height[i].value) % z_step_Mlong != 0) {
+                if (scale_i(max_layer_height[i].value) % z_step_Mlong != 0) {
                     if (!has_changed)
                         new_conf = *m_config;
                     new_conf.option<ConfigOptionFloatsOrPercents>("max_layer_height")->get_at(i).value = std::max(z_step, Slic3r::check_z_step(max_layer_height[i].value, z_step));
@@ -4296,6 +4467,9 @@ void Tab::load_current_preset()
 
     update();
     if (type() == Slic3r::Preset::TYPE_PRINTER) {
+        // A loaded printer brings its own G-code exporter setting: drop the exporter picked from the export button menu.
+        if (wxGetApp().plater() != nullptr)
+            wxGetApp().plater()->reset_gcode_exporter_choice();
         // For the printer profile, generate the extruder pages.
         if (preset.printer_technology() == ptFFF)
             on_preset_loaded();
@@ -4561,7 +4735,8 @@ bool Tab::select_preset(std::string preset_name, bool delete_current /*=false*/,
                 bool force_update_edited_preset = false;
                 if (pu.tab_type == Preset::TYPE_FFF_FILAMENT && pu.new_preset_compatible) {
                     // check if edited preset will be still correct after selection new printer 
-                    const int active_extruder    = dynamic_cast<const TabFilament*>(wxGetApp().get_tab(Preset::TYPE_FFF_FILAMENT))->get_active_extruder();
+                    const extruder_index_t active_extruder =
+                        dynamic_cast<const TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FFF_FILAMENT))->get_active_extruder();
                     const int extruder_count_new = int(dynamic_cast<const ConfigOptionFloats*>(new_printer_preset.config.option("nozzle_diameter"))->size());
                     // if active_extruder is bigger than extruders_count,
                     // then it means that edited filament preset will be changed and we have to check this changes
@@ -5940,7 +6115,7 @@ bool TabPrinter::apply_extruder_cnt_from_cache()
 
 void TabPrinter::update_machine_limits_description(const MachineLimitsUsage usage)
 {
-    GCodeFlavor flavor = m_config_base->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
+    GCodeFlavor flavor = gcode_flavor(*m_config_base);
     wxString text;
     switch (usage) {
     case MachineLimitsUsage::EmitToGCode:
@@ -6222,6 +6397,18 @@ void Page::refresh()
         group->refresh();
 }
 
+std::vector<OptionKeyIdx> Page::field_keys() const
+{
+    // OptionKeyIdx has const members, so range insertion (which assigns) is not
+    // available; copy each key explicitly.
+    std::vector<OptionKeyIdx> out;
+    for (const ConfigOptionsGroupShp &group : m_optgroups)
+        if (group)
+            for (const OptionKeyIdx &key : group->field_keys())
+                out.push_back(key);
+    return out;
+}
+
 Field* Page::get_field(const t_config_option_key& opt_key, int32_t opt_index /*= -1*/) const
 {
     Field* field = nullptr;
@@ -6261,6 +6448,9 @@ ConfigOptionsGroupShp Page::new_optgroup(const wxString& title, bool no_title /*
 
     optgroup->set_config_category_and_type(m_title, 
         type_override == Preset::Type::TYPE_INVALID ? m_tab->type() : type_override);
+    optgroup->m_disabled_reason_provider = [tab = m_tab](const OptionKeyIdx &opt_key_idx) {
+        return tab->disabled_reason(opt_key_idx);
+    };
     optgroup->m_on_change = [this](const OptionKeyIdx &opt_key_idx, bool enabled, const boost::any &value) {
         //! This function will be called from OptionGroup.
         //! Using of CallAfter is redundant.
@@ -6441,7 +6631,7 @@ PageShp TabSLAMaterial::create_material_overrides_page()
     //
     //const int extruder_idx = 0; // #ys_FIXME
 
-    //for (const auto& [title, keys] : print_config_def.material_override_option_keys()) {
+    //for (const auto& [title, keys] : PrintConfigDef::instance().material_override_option_keys()) {
     //    ConfigOptionsGroupShp optgroup = page->new_optgroup(L(title));
     //    for (const std::string& opt_key : keys) {
     //        optgroup->append_line(optgroup->create_single_option_line(optgroup->get_option_and_register(opt_key, extruder_idx)));
@@ -6538,10 +6728,17 @@ void TabSLAPrint::update_description_lines()
     }
 }
 
+wxString TabSLAPrint::disabled_reason(const OptionKeyIdx &opt_key_idx) const
+{
+    return gui_rule_disabled_reason(m_config, opt_key_idx, RAW_PRESET_TYPE_SLA_PRINT);
+}
+
 void TabSLAPrint::toggle_options()
 {
-    if (m_active_page)
-        m_config_manipulation.toggle_print_sla_options(m_config);
+    if (m_active_page) {
+        const std::vector<OptionKeyIdx> visible_settings = m_active_page->field_keys();
+        m_config_manipulation.toggle_print_sla_options(m_config, &visible_settings);
+    }
 }
 
 void TabSLAPrint::update()

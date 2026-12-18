@@ -1,18 +1,25 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+#ifndef slic3r_AABBTreeIndirect_hpp_
+#define slic3r_AABBTreeIndirect_hpp_
+
 // AABB tree built upon external data set, referencing the external data by integer indices.
 // The AABB tree balancing and traversal (ray casting, closest triangle of an indexed triangle mesh)
 // were adapted from libigl AABB.{cpp,hpp} Copyright (C) 2015 Alec Jacobson <alecjacobson@gmail.com>
 // while the implicit balanced tree representation and memory optimizations are Vojtech's.
 
-#ifndef slic3r_AABBTreeIndirect_hpp_
-#define slic3r_AABBTreeIndirect_hpp_
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -509,17 +516,26 @@ namespace detail {
         // Check if P in edge region of AC, if so return projection of P onto AC
         Scalar vb = d5*d2 - d1*d6;
         if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-          Scalar w = d2 / (d2 - d6);
+          Scalar denom = d2 - d6;
+          if (denom == 0)
+            return a;  // Degenerate edge (a == c), return vertex
+          Scalar w = d2 / denom;
           return a + w * ac;
         }
         // Check if P in edge region of BC, if so return projection of P onto BC
         Scalar va = d3*d6 - d5*d4;
         if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
-          Scalar w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+          Scalar denom = (d4 - d3) + (d5 - d6);
+          if (denom == 0)
+            return b;  // Degenerate edge (b == c), return vertex
+          Scalar w = (d4 - d3) / denom;
           return b + w * (c - b);
         }
         // P inside face region. Compute Q through its barycentric coordinates (u,v,w)
-        Scalar denom = Scalar(1.0) / (va + vb + vc);
+        Scalar sum = va + vb + vc;
+        if (sum == 0)
+          return a;  // Degenerate triangle (collinear points), return vertex
+        Scalar denom = Scalar(1.0) / sum;
         Scalar v = vb * denom;
         Scalar w = vc * denom;
         return a + ab * v + ac * w; // = u*a + v*b + w*c, u = va * denom = 1.0-v-w

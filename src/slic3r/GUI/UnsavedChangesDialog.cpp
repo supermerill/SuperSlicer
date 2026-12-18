@@ -1,35 +1,38 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Enrico Turri @enricoturri1966, David Kocík @kocikdav
 ///|/ Copyright (c) 2021 Pascal de Bruijn @pmjdebruijn
 ///|/ Copyright (c) 2021 Sebastian Hammerl
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "UnsavedChangesDialog.hpp"
 
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
+
 #include <boost/algorithm/string.hpp>
 
 #include <wx/tokenzr.h>
 
-#include "libslic3r/Config.hpp"
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Color.hpp"
+#include "libslic3r/Config/ConfigDef.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+
+#include "ExtraRenderers.hpp"
 #include "format.hpp"
 #include "GUI_App.hpp"
-#include "Plater.hpp"
-#include "Tab.hpp"
-#include "ExtraRenderers.hpp"
-#include "wxExtensions.hpp"
-#include "SavePresetDialog.hpp"
 #include "MainFrame.hpp"
 #include "MsgDialog.hpp"
-
+#include "Plater.hpp"
 #include "PresetComboBoxes.hpp"
-
+#include "SavePresetDialog.hpp"
+#include "Tab.hpp"
+#include "wxExtensions.hpp"
 using std::optional;
 
 #ifdef __linux__
@@ -41,6 +44,10 @@ using std::optional;
 namespace Slic3r {
 
 namespace GUI {
+
+// Return owned display text for a borrowed setting value using stored choice labels or its translation policy.
+// Ownership is unchanged; unsupported values use the existing placeholder, and allocations may throw.
+static wxString get_string_value(const OptionKeyIdx &opt_key_id, const DynamicPrintConfig& config);
 
 wxDEFINE_EVENT(EVT_DIFF_DIALOG_TRANSFER,        SimpleEvent);
 wxDEFINE_EVENT(EVT_DIFF_DIALOG_UPDATE_PRESETS,  SimpleEvent);
@@ -1222,9 +1229,12 @@ static wxString get_string_value(const OptionKeyIdx &opt_key_id, const DynamicPr
         break;
     }
     case coEnum: {
-        auto optional_str = config.option_def(opt_key)->enum_def->enum_to_label(config.option(opt_key)->get_int());
+        const ConfigOptionDef &definition = *config.option_def(opt_key);
+        const ConfigOptionEnumDef &enum_definition = *definition.enum_def;
+        const std::optional<int> index = enum_definition.enum_to_index(config.option(opt_key)->get_int());
         serialized_str = (option->is_enabled() ? "" : "Disabled:");
-        serialized_str += optional_str.has_value() ? _(from_u8(*optional_str)) : _L("Undef");
+        serialized_str += index.has_value() ?
+            I18N::enum_display_label(definition, *index) : _L("Undef");
         break;
     }
     case coPoint: {

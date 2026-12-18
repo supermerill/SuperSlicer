@@ -1,0 +1,137 @@
+"""Return perimeter providers without payload annotations for the packaged loader tests.
+
+The package manifest determines whether the host admits the providers.
+The failure providers stop publication from an island or node. The group
+provider writes a path in each region group and verifies that a later
+attempt to clear the path outside the island is refused.
+
+register_plugin
+  |-- PerimeterProbe: fail in the island or node callback.
+  `-- GroupProbe: enter each island, emit each region, then try to clear outside.
+"""
+
+import ctypes
+
+from slic3r_api import STEP_PERIMETER, unscaled
+from slic3r_api_generated import RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER, RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER
+from slic3r_extrusion_views import EPropertyAttributes, StoredExtrusionEntity
+from slic3r_pipeline import PluginCancelled, PluginPipeline, Session
+
+
+class PerimeterProbe(PluginPipeline):
+    """Raise an exception with an isolated surrogate inside a C callback."""
+
+    def __init__(self, location):
+        """Choose where the exception is raised without annotating the payload."""
+        super().__init__("@fixture_id@." + location, STEP_PERIMETER)
+        self.location = location
+
+    def pipeline_setup(self, execution):
+        """Return a session, checking phase refusal during setup when requested."""
+        if self.location == "phase":
+            self.check_refused(execution, "setup")
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Exercise either phase refusal or a contained callback failure."""
+        if self.location != "phase":
+            execution.payload.run_island(0, self.generate_island)
+
+    def pipeline_finalize(self, execution, session, status):
+        """Check normal finalization still refuses to open an island."""
+        if self.location == "phase":
+            self.check_refused(execution, "finalize")
+
+    @staticmethod
+    def check_refused(execution, phase):
+        """Require that neither forbidden phase invokes the island body."""
+        called = False
+
+        def unexpected(call, island):
+            """Record entry without touching the borrowed island."""
+            nonlocal called
+            called = True
+
+        try:
+            execution.payload.run_island(0, unexpected)
+        except RuntimeError as exc:
+            assert str(exc) == "Host did not complete the perimeter island"
+        else:
+            raise AssertionError("out-of-phase island was not refused")
+        assert not called
+        execution.call.report_warning("perimeter refusal: " + phase)
+
+    def generate_island(self, call, island):
+        """Raise immediately or let the native region traversal invoke a failing node."""
+        if self.location == "island":
+            raise RuntimeError("island \ud800")
+        regions = list(island.perimeter_island().regions())
+        if self.location == "diagnosed":
+            def fail(state, generation, node, inner, fill):
+                """Attribute the first cause and then raise a secondary exception."""
+                call.report_error("primary perimeter diagnostic")
+                raise ValueError("secondary perimeter exception")
+
+            try:
+                island.run_region_group(regions, None, None, fail)
+            except PluginCancelled:
+                return
+            except ValueError:
+                call.report_warning("secondary exception escaped")
+                raise
+            raise AssertionError("stopped region group returned normally")
+        island.run_region_group(regions, None, None, self.generate_node)
+
+    def generate_node(self, state, generation, node, inner, fill):
+        """Fail inside the native perimeter node traversal."""
+        raise RuntimeError("node \ud800")
+
+
+class GroupProbe(PluginPipeline):
+    """Exercise independent region groups without the shipped generator."""
+
+    def __init__(self):
+        """Identify the region group probe as another perimeter provider."""
+        super().__init__("@fixture_id@.groups", STEP_PERIMETER)
+
+    def pipeline_setup(self, execution):
+        """Return empty execution state; each group manages its own node state."""
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Visit all assigned islands and check that a C call after the island returns is refused."""
+        batch = execution.payload
+        for index in range(batch.island_count()):
+            targets = []
+
+            def generate(call, island):
+                """Write one path per region and copy the addresses for the refusal check."""
+                for region in island.perimeter_island().regions():
+                    flow = region.flow(RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER)
+                    for root in region.slices():
+                        assert island.run_region_group([region], root, flow, self.generate_node)
+                targets.extend(group.c_handle().value for group in island.perimeter_island().region_islands())
+
+            batch.run_island(index, generate)
+            record = batch._batch.islands[index]
+            clear = record.set_region_island_extrusion
+            for address in targets:
+                # Only the host callback is under test here; no view from it is kept.
+                assert not clear(ctypes.byref(record), address, RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER, None)
+
+    def generate_node(self, flow, generation, node, inner, fill):
+        """Transfer a single perimeter path into the borrowed node."""
+        points = node.area().contour().points()
+        with StoredExtrusionEntity(node.api, generation.perimeter_generation_plugin_storage(), points[:2]) as path:
+            attributes = path.property(EPropertyAttributes)
+            attributes.role = RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER
+            attributes.mm3_per_mm = flow.mm3_per_mm
+            attributes.width = unscaled(flow.width)
+            attributes.height = unscaled(flow.height)
+            node.extrusions().add_child_move(path)
+        return True
+
+
+def register_plugin(api):
+    """Return failure and publication variants from this installed package."""
+    return [*(PerimeterProbe(case) for case in ("island", "node", "phase", "diagnosed")), GroupProbe()]

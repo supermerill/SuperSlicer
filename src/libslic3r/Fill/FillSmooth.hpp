@@ -1,8 +1,16 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_FillSmooth_hpp_
 #define slic3r_FillSmooth_hpp_
 
-#include "../libslic3r.h"
-#include "../ExtrusionRole.hpp"
+/* Use FillSmooth through Fill::fill_surface_extrusion() after configuring its
+   layer and spacing. Deposition and ironing share native filler recipes but
+   remain separate ordered passes. Each pass owns its generic output subtree;
+   centerline-only fill_surface() is not supported by this pattern.
+*/
 
 #include "FillBase.hpp"
 
@@ -16,9 +24,12 @@ public:
         anglePass[0] = 0;
         anglePass[1] = float(M_PI/2);
         anglePass[2] = 0;
-        fillPattern[0] = InfillPattern::ipMonotonicWGapFill;//ipRectilinearWGapFill;
+        fillPattern[0] = InfillPattern::ipMonotonic;//ipRectilinearWGapFill;
+        has_gap_fill[0] = true;
         fillPattern[1] = InfillPattern::ipRectilinear;
+        has_gap_fill[1] = false;
         fillPattern[2] = InfillPattern::ipRectilinear;
+        has_gap_fill[2] = false;
         rolePass[0] = ExtrusionRole::None;// ExtrusionRole::TopSolidInfill;
         rolePass[1] = ExtrusionRole::Ironing;
         rolePass[2] = ExtrusionRole::Ironing;
@@ -49,6 +60,8 @@ protected:
     double percentFlow[3];
     //angle to add to base angle
     float anglePass[3];
+    // gapfill?
+    bool has_gap_fill[3];
     //if false, it won't overlap inside the perimeters
     bool has_overlap[3];
     // profile for base width, speed, etc.
@@ -56,77 +69,12 @@ protected:
     //fill algorithm to call
     InfillPattern fillPattern[3];
 
-    void perform_single_fill(const int idx, ExtrusionEntityCollection &eecroot, const Surface &srf_source,
+    // Append one pass after resolving its density, flow distribution and overlap region.
+    void perform_single_fill(const int idx, ExtrusionEntity &eecroot, const Surface &srf_source,
         const FillParams &params) const;
-    void fill_expolygon(const int idx, ExtrusionEntityCollection &eec, const Surface &srf_to_fill,
+    // Acquire this pass's native filler output into the supplied owned group.
+    void fill_expolygon(const int idx, ExtrusionEntity &eec, const Surface &srf_to_fill,
         const FillParams &params) const;
-};
-
-
-class FillSmoothTriple : public FillSmooth
-{
-public:
-    FillSmoothTriple() {
-        nbPass = 1; //3
-        anglePass[0] = 0;
-        anglePass[1] = float(M_PI / 2);
-        anglePass[2] = float(M_PI / 12); //align with nothing
-        fillPattern[0] = InfillPattern::ipHilbertCurve; //ipRectilinear
-        fillPattern[1] = InfillPattern::ipConcentric;
-        fillPattern[2] = InfillPattern::ipRectilinear;
-        rolePass[0] = ExtrusionRole::SolidInfill;//erSolidInfill
-        rolePass[1] = ExtrusionRole::TopSolidInfill;
-        rolePass[2] = ExtrusionRole::Ironing;
-        percentWidth[0] = 1; //0.8
-        percentWidth[1] = 1.5;
-        percentWidth[2] = 2.8;
-        percentFlow[0] = 1; //0.7
-        percentFlow[1] = 0.25;
-        percentFlow[2] = 0.15;
-        double extrusionMult = 1.0; //slight over-extrusion
-        percentFlow[0] *= extrusionMult;
-        percentFlow[1] *= extrusionMult;
-        percentFlow[2] *= extrusionMult;
-        has_overlap[0] = true;
-        has_overlap[1] = true;
-        has_overlap[2] = true;
-
-    }
-    virtual Fill* clone() const { return new FillSmoothTriple(*this); }
-
-};
-
-class FillSmoothHilbert : public FillSmooth
-{
-public:
-    FillSmoothHilbert() {
-        nbPass = 2;
-        anglePass[0] = 0;
-        anglePass[1] = float(M_PI / 4);
-        anglePass[2] = float(M_PI / 4);
-        fillPattern[0] = InfillPattern::ipHilbertCurve; //ipHilbertCurve
-        fillPattern[1] = InfillPattern::ipHilbertCurve;
-        fillPattern[2] = InfillPattern::ipRectilinear;
-        rolePass[0] = ExtrusionRole::TopSolidInfill;
-        rolePass[1] = ExtrusionRole::Ironing;
-        rolePass[2] = ExtrusionRole::Ironing;
-        percentWidth[0] = 1;
-        percentWidth[1] = 1.5;
-        percentWidth[2] = 1.0;
-        percentFlow[0] = 1;
-        percentFlow[1] = 0.0;
-        percentFlow[2] = 0.0;
-        double extrusionMult = 1.0;
-        percentFlow[0] *= extrusionMult;
-        percentFlow[1] *= extrusionMult;
-        percentFlow[2] *= extrusionMult;
-        has_overlap[0] = true;
-        has_overlap[1] = false;
-        has_overlap[2] = true;
-
-    }
-    virtual Fill* clone() const { return new FillSmoothHilbert(*this); }
-
 };
 
 

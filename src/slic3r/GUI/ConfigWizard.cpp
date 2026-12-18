@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Lukáš Hejl @hejllukas, Vojtěch Král @vojtechkral
 ///|/
 ///|/ ported from lib/Slic3r/GUI/ConfigWizard.pm:
@@ -6,7 +7,11 @@
 ///|/ Copyright (c) 2012 Henrik Brix Andersen @henrikbrixandersen
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#include "ConfigWizard.hpp"
+
 // FIXME: extract absolute units -> em
 
 #include "ConfigWizard_private.hpp"
@@ -49,10 +54,12 @@
 
 #include "libslic3r/Platform.hpp"
 #include "libslic3r/Utils.hpp"
-#include "libslic3r/Config.hpp"
+#include "libslic3r/Config/ConfigDef.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Color.hpp"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Updater/RepositoryPackageCache.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "GUI_Utils.hpp"
@@ -131,22 +138,28 @@ BundleMap BundleMap::load()
     BundleMap res;
 
     const auto vendor_dir = (boost::filesystem::path(Slic3r::data_dir()) / "vendor").make_preferred();
-    const auto archive_dir = (boost::filesystem::path(Slic3r::data_dir()) / "cache" / "vendor").make_preferred();
+#ifndef USE_GTHUB_PRESET_UPDATE
     const auto rsrc_vendor_dir = (boost::filesystem::path(resources_dir()) / "profiles").make_preferred();
     const auto cache_dir = boost::filesystem::path(Slic3r::data_dir()) / "cache"; // for Index
-    // Load Prusa bundle from the datadir/vendor directory or from datadir/cache/vendor (archive) or from resources/profiles.
+#endif
+    // Load the mandatory bundle from the installed vendor directory or from
+    // resources. Versioned cache entries join the general scan below.
 #ifdef ALLOW_PRUSA_FIRST
     // prusa bundle mandatory check at startup
     auto prusa_bundle_path = (vendor_dir / ALLOW_PRUSA_FIRST).replace_extension(".ini");
     BundleLocation prusa_bundle_loc = BundleLocation::IN_VENDOR;
+#ifndef USE_GTHUB_PRESET_UPDATE
     if (! boost::filesystem::exists(prusa_bundle_path)) {
-        prusa_bundle_path = (archive_dir / ALLOW_PRUSA_FIRST).replace_extension(".ini");
-        prusa_bundle_loc = BundleLocation::IN_ARCHIVE;
-    }
-    if (!boost::filesystem::exists(prusa_bundle_path)) {
         prusa_bundle_path = (rsrc_vendor_dir / PresetBundle::PRUSA_BUNDLE).replace_extension(".ini");
         prusa_bundle_loc = BundleLocation::IN_RESOURCES;
     }
+#else
+    if (!boost::filesystem::exists(prusa_bundle_path)) {
+        // auto-install
+        boost::filesystem::copy(boost::filesystem::path(resources_dir()) / "profiles" / ALLOW_PRUSA_FIRST,
+                                prusa_bundle_path);
+    }
+#endif
     {
         Bundle prusa_bundle;
         if (prusa_bundle.load(std::move(prusa_bundle_path), prusa_bundle_loc, true))
@@ -154,14 +167,29 @@ BundleMap BundleMap::load()
     }
 #endif
 
-    // Load the other bundles in the datadir/vendor directory
-    // and then additionally from datadir/cache/vendor (archive) and resources/profiles.
+    // Load other bundles from installed vendors, versioned cache packages and
+    // resources in that precedence order.
     // Should we concider case where archive has older profiles than resources (shouldnt happen)? -> YES, it happens during re-configuration when running older PS after newer version
-    typedef std::pair<const fs::path&, BundleLocation> DirData;
-    std::vector<DirData> dir_list { {vendor_dir, BundleLocation::IN_VENDOR},  {archive_dir, BundleLocation::IN_ARCHIVE},  {rsrc_vendor_dir, BundleLocation::IN_RESOURCES} };
-    for ( auto dir : dir_list) {
+    typedef std::pair<fs::path, BundleLocation> DirData;
+#ifndef USE_GTHUB_PRESET_UPDATE
+    std::vector<DirData> dir_list{{vendor_dir, BundleLocation::IN_VENDOR}};
+    const RepositoryPackageCache vendor_cache(boost::filesystem::path(Slic3r::data_dir()),
+                                              vendor_repository_cache_adapter());
+    for (const RepositoryCachedEntry &repository : vendor_cache.scan())
+        for (const RepositoryCachedVersion &version : repository.versions)
+            dir_list.emplace_back(version.directory / "profiles", BundleLocation::IN_ARCHIVE);
+    dir_list.emplace_back(rsrc_vendor_dir, BundleLocation::IN_RESOURCES);
+
+    // Cached versions are ordered newest-first. The first occurrence of one
+    // vendor id is therefore the package shown by the wizard; older versions
+    // remain selectable in the dedicated updater dialog.
+    for (const DirData &dir : dir_list) {
         if (!fs::exists(dir.first))
             continue;
+#else
+    DirData dir = {vendor_dir, BundleLocation::IN_VENDOR};
+    if (fs::exists(dir.first)) {
+#endif
       try {
         for (const auto &dir_entry : boost::filesystem::directory_iterator(dir.first)) {
             if (Slic3r::is_ini_file(dir_entry)) {
@@ -169,11 +197,12 @@ BundleMap BundleMap::load()
 
                 // Don't load this bundle if we've already loaded it.
                 if (res.find(id) != res.end()) { continue; }
-
+                
+#ifndef USE_GTHUB_PRESET_UPDATE
                 // Fresh index should be in archive_dir, otherwise look for it in cache 
                 // Then if not in archive or cache - it could be 3rd party profile that user just copied to vendor folder (both ini and cache)
                 
-                fs::path idx_path (cache_dir / (id + ".idx"));
+                fs::path idx_path (rsrc_vendor_dir / (id + ".idx"));
                 if (!boost::filesystem::exists(idx_path)) {
                     BOOST_LOG_TRIVIAL(error) << format("Missing index %1% when loading bundle %2%. Going to search for it in cache folder.", idx_path.string(), id);
                     idx_path = fs::path(cache_dir / (id + ".idx"));
@@ -201,6 +230,7 @@ BundleMap BundleMap::load()
                     continue;
                 }
                 const auto recommended = recommended_it->config_version;
+#endif
                 VendorProfile vp;
                 try {
                     vp = VendorProfile::from_ini(dir_entry, true);
@@ -209,9 +239,11 @@ BundleMap BundleMap::load()
                     BOOST_LOG_TRIVIAL(error) << format("Could not load bundle %1% due to corrupted profile file %2%. Message: %3%", id, dir_entry.path().string(), e.what());
                     continue;
                 }
+#ifndef USE_GTHUB_PRESET_UPDATE
                 // Don't load
                 if (vp.config_version > recommended)
                     continue;
+#endif
 
                 Bundle bundle;
                 if (bundle.load(dir_entry.path(), dir.second))
@@ -599,14 +631,26 @@ PageWelcome::PageWelcome(ConfigWizard *parent)
     , cbox_integrate(append(
         new wxCheckBox(this, wxID_ANY, _L("Perform desktop integration (Sets this binary to be searchable by the system)."))
     ))
+    , bt_new_vendor(append(
+        new wxButton(this, wxID_ANY, _L("Add more vendors"))))
+    , run_reason(ConfigWizard::RunReason::RR_USER)
 {
     welcome_text->Hide();
-    cbox_reset->Hide();
-    cbox_integrate->Hide();    
+    bt_new_vendor->Hide();
+    cbox_integrate->Hide();
+    bt_new_vendor->Bind(wxEVT_BUTTON, [this, parent](wxCommandEvent &) {
+        ConfigWizard::RunReason rr = this->run_reason;
+        parent->EndModal(wxID_CANCEL);
+        wxCommandEvent *evt = new wxCommandEvent(EVT_WIZARD_SHOW_DIALOG);
+        // set args for GUI_App::run_wizard
+        evt->SetInt(int(rr) + 8*(GUI_App::RunVendorBundleManage::RVBM_ALWAYS));
+        GUI::wxGetApp().QueueEvent(evt);
+    });
 }
 
 void PageWelcome::set_run_reason(ConfigWizard::RunReason run_reason)
 {
+    this->run_reason = run_reason;
     const bool data_empty = run_reason == ConfigWizard::RR_DATA_EMPTY;
     welcome_text->Show(data_empty);
     cbox_reset->Show(!data_empty);
@@ -1214,7 +1258,7 @@ void PageMaterials::sort_list_data(StringList* list, bool add_All_item, bool mat
     }
     if (material_type_ordering) {
         
-        const ConfigOptionDef* def = print_config_def.get("filament_type");
+        const ConfigOptionDef* def = PrintConfigDef::instance().get("filament_type");
         size_t end_of_sorted = 0;
         for (const std::string &value : def->enum_def->values()) {
             for (size_t profs = end_of_sorted; profs < other_profiles.size(); profs++)
@@ -1488,7 +1532,7 @@ PageDownloader::PageDownloader(ConfigWizard* parent)
     : ConfigWizardPage(parent, _L("Downloads from URL"), _L("Downloads"))
 {
     const AppConfig* app_config = get_app_config();
-    auto boldfont = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+    auto boldfont = wxGetApp().bold_font();
     boldfont.SetWeight(wxFONTWEIGHT_BOLD);
 
     append_spacer(VERTICAL_SPACING);
@@ -1732,7 +1776,7 @@ PageVendors::PageVendors(ConfigWizard *parent)
 
     append_text(wxString::Format(_L("Pick another vendor supported by %s"), SLIC3R_APP_NAME) + ":");
 
-    auto boldfont = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+    auto boldfont = wxGetApp().bold_font();
     boldfont.SetWeight(wxFONTWEIGHT_BOLD);
     // Copy vendors from bundle map to vector, so we can sort it without case sensitivity
     std::vector<std::pair<std::wstring, const VendorProfile*>> vendors;
@@ -1756,8 +1800,12 @@ PageVendors::PageVendors(ConfigWizard *parent)
             wizard_p()->on_3rdparty_install(vendor, cbox->IsChecked());
         });
 
-        const auto &acvendors = appconfig.vendors();
-        const bool enabled = acvendors.find(vendor->id) != acvendors.end();
+        /*const*/ bool enabled;
+        {
+            std::lock_guard<std::recursive_mutex> lk(appconfig.config_lock);
+            const VendorMap &acvendors = appconfig.vendors();
+            enabled = acvendors.find(vendor->id) != acvendors.end();
+        }
         if (enabled) {
             cbox->SetValue(true);
 
@@ -1773,19 +1821,18 @@ PageVendors::PageVendors(ConfigWizard *parent)
 }
 #endif
 
-PageFirmware::PageFirmware(ConfigWizard *parent)
+PageFirmware::PageFirmware(ConfigWizard *parent, const ConfigOptionDef &firmware_selector)
     : ConfigWizardPage(parent, _L("Firmware Type"), _L("Firmware"), 1)
-    , gcode_opt(*print_config_def.get("gcode_flavor"))
+    , gcode_opt(firmware_selector)
     , gcode_picker(nullptr)
 {
     append_text(_L("Choose the type of firmware used by your printer."));
-    append_text(_(gcode_opt.tooltip));
+    append_text(I18N::translate_in_domain(gcode_opt.tooltip, gcode_opt.translation_domain));
 
     wxArrayString choices;
     choices.Alloc(gcode_opt.enum_def->labels().size());
-    for (const auto &label : gcode_opt.enum_def->labels()) {
-        choices.Add(label);
-    }
+    for (const std::string &label : gcode_opt.enum_def->labels())
+        choices.Add(I18N::translate_in_domain(label, gcode_opt.translation_domain));
 
     gcode_picker = new wxChoice(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, choices);
     wxGetApp().UpdateDarkUI(gcode_picker);
@@ -1807,8 +1854,7 @@ void PageFirmware::apply_custom_config(DynamicPrintConfig &config)
 {
     auto sel = gcode_picker->GetSelection();
     if (sel >= 0 && (size_t)sel < gcode_opt.enum_def->labels().size()) {
-        auto *opt = new ConfigOptionEnum<GCodeFlavor>(static_cast<GCodeFlavor>(sel));
-        config.set_key_value("gcode_flavor", opt);
+        config.set_deserialize_strict("gcode_flavor", gcode_opt.enum_def->values()[sel]);
     }
 }
 
@@ -1938,11 +1984,11 @@ PageDiameters::PageDiameters(ConfigWizard *parent)
     , diam_nozzle(new DiamTextCtrl(this))
     , diam_filam (new DiamTextCtrl(this))
 {
-    auto *default_nozzle = print_config_def.get("nozzle_diameter")->get_default_value<ConfigOptionFloats>();
+    auto *default_nozzle = PrintConfigDef::instance().get("nozzle_diameter")->get_default_value<ConfigOptionFloats>();
     wxString value = double_to_string(default_nozzle != nullptr && default_nozzle->size() > 0 ? default_nozzle->get_at(0) : 0.5);
     diam_nozzle->SetValue(value);
 
-    auto *default_filam = print_config_def.get("filament_diameter")->get_default_value<ConfigOptionFloats>();
+    auto *default_filam = PrintConfigDef::instance().get("filament_diameter")->get_default_value<ConfigOptionFloats>();
     value = double_to_string(default_filam != nullptr && default_filam->size() > 0 ? default_filam->get_at(0) : 3.0);
     diam_filam->SetValue(value);
 
@@ -2043,13 +2089,13 @@ PageTemperatures::PageTemperatures(ConfigWizard *parent)
     , spin_bed (new SpinCtrlDouble(this))
 {
     spin_extr->SetIncrement(5.0);
-    const auto &def_extr = *print_config_def.get("temperature");
+    const auto &def_extr = *PrintConfigDef::instance().get("temperature");
     spin_extr->SetRange(def_extr.min, def_extr.max);
     auto *default_extr = def_extr.get_default_value<ConfigOptionInts>();
     spin_extr->SetValue(default_extr != nullptr && default_extr->size() > 0 ? default_extr->get_at(0) : 200);
 
     spin_bed->SetIncrement(5.0);
-    const auto &def_bed = *print_config_def.get("bed_temperature");
+    const auto &def_bed = *PrintConfigDef::instance().get("bed_temperature");
     spin_bed->SetRange(def_bed.min, def_bed.max);
     auto *default_bed = def_bed.get_default_value<ConfigOptionInts>();
     spin_bed->SetValue(default_bed != nullptr && default_bed->size() > 0 ? default_bed->get_at(0) : 0);
@@ -2098,7 +2144,7 @@ void PageTemperatures::apply_custom_config(DynamicPrintConfig &config)
 
 ConfigWizardIndex::ConfigWizardIndex(wxWindow *parent)
     : wxScrolledWindow(parent)
-    , bg(ScalableBitmap(parent, SLIC3R_APP_KEY "_192px_transparent.png", 192))
+    , bg(ScalableBitmap(parent, get_bmp_bundle(wxGetApp().dark_icon_name(), 192)->GetBitmap(wxSize(192, 192)), 192))
     , bullet_black(ScalableBitmap(parent, "bullet_black.png"))
     , bullet_blue(ScalableBitmap(parent, "bullet_blue.png"))
     , bullet_white(ScalableBitmap(parent, "bullet_white.png"))
@@ -2441,7 +2487,8 @@ void ConfigWizard::priv::load_pages()
 
         index->add_page(page_custom);
         if (page_custom->custom_wanted()) {
-            index->add_page(page_firmware);
+            if (page_firmware != nullptr)
+                index->add_page(page_firmware);
             index->add_page(page_bed);
             index->add_page(page_bvolume);
             index->add_page(page_diams);
@@ -3058,8 +3105,16 @@ static std::string get_first_added_preset(const std::map<std::string, std::strin
 bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes)
 {
     wxString header, caption = _L("Configuration is edited in ConfigWizard");
-    const auto enabled_vendors = appconfig_new.vendors();
-    const auto enabled_vendors_old = app_config->vendors();
+    /*const*/ AppConfig::VendorMap enabled_vendors;
+    /*const*/ AppConfig::VendorMap enabled_vendors_old;
+    {
+        std::lock_guard<std::recursive_mutex> lk(appconfig_new.config_lock);
+        enabled_vendors = appconfig_new.vendors();
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lk(app_config->config_lock);
+        enabled_vendors_old = app_config->vendors();
+    }
 
     bool suppress_sla_printer = model_has_multi_part_objects(wxGetApp().model());
     PrinterTechnology preferred_pt = ptAny;
@@ -3122,6 +3177,9 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
     if (!check_unsaved_preset_changes)
         act_btns |= ActionButtons::SAVE;
 
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
     // Install bundles from resources or cache / vendor if needed:
     std::vector<std::string> install_bundles;
     for (const auto &pair : bundles) {
@@ -3155,7 +3213,7 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
     if (!check_unsaved_preset_changes)
         if ((check_unsaved_preset_changes = install_bundles.size() > 0))
             header = _L_PLURAL("A new vendor was installed and one of its printers will be activated", "New vendors were installed and one of theirs printers will be activated", install_bundles.size());
-
+#endif
 #ifdef __linux__
     // Desktop integration on Linux
     BOOST_LOG_TRIVIAL(debug) << "ConfigWizard::priv::apply_config integrate_desktop" << page_welcome->integrate_desktop()  << " perform_registration_linux " << page_downloader->m_downloader->get_perform_registration_linux();
@@ -3192,17 +3250,21 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
     if (check_unsaved_preset_changes &&
         !wxGetApp().check_and_keep_current_preset_changes(caption, header, act_btns, &apply_keeped_changes))
         return false;
-
+    
+#ifndef USE_GTHUB_PRESET_UPDATE
+    ///////////////////////// -supermerill: old prusa code for the old way to update profiles /////////////////////////
+    ///////////////////////// not used anymore 
     if (install_bundles.size() > 0) {
         // Install bundles from resources or cache / vendor.
         // Don't create snapshot - we've already done that above if applicable.
         
-        bool install_result = updater->install_bundles_rsrc_or_cache_vendor(std::move(install_bundles), false);
+        bool install_result = install_bundles_rsrc_or_cache_vendor(std::move(install_bundles), false);
         if (!install_result)
             return false;
     } else {
         BOOST_LOG_TRIVIAL(info) << "No bundles need to be installed from resources or cache / vendor";
     }
+#endif
 
     if (page_welcome->reset_user_profile()) {
         BOOST_LOG_TRIVIAL(info) << "Resetting user profiles...";
@@ -3312,7 +3374,10 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
 
     app_config->set_vendors(appconfig_new);
 
-    app_config->set("notify_release", page_update->version_check ? "all" : "none");
+    if (app_config->get("notify_release") != std::string(page_update->version_check ? "release" : "none")) {
+        app_config->set("notify_release", page_update->version_check ? "release" : "none");
+        app_config->set("version_online_seen", "");
+    }
     app_config->set("preset_update", page_update->preset_update ? "1" : "0");
     app_config->set("export_sources_full_pathnames", page_reload_from_disk->full_pathnames ? "1" : "0");
 
@@ -3349,7 +3414,8 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
             !wxGetApp().check_and_keep_current_preset_changes(caption, _L("Custom printer was installed and it will be activated."), act_btns, &apply_keeped_changes))
             return false;
 
-        page_firmware->apply_custom_config(*custom_config);
+        if (page_firmware != nullptr)
+            page_firmware->apply_custom_config(*custom_config);
         page_bed->apply_custom_config(*custom_config);
         page_bvolume->apply_custom_config(*custom_config);
         page_diams->apply_custom_config(*custom_config);
@@ -3438,9 +3504,9 @@ ConfigWizard::ConfigWizard(wxWindow *parent)
     this->SetFont(wxGetApp().normal_font());
 
     p->load_vendors();
-    p->custom_config.reset(DynamicPrintConfig::new_from_defaults_keys({
-        "gcode_flavor", "bed_shape", "bed_custom_texture", "bed_custom_model", "nozzle_diameter", "filament_diameter", "temperature", "bed_temperature",
-    }));
+    // If the gcode_flavor setting is absent, the custom printer defaults omit that key and no firmware page is built.
+    const ConfigOptionDef *firmware_selector = PrintConfigDef::instance().get("gcode_flavor");
+    p->custom_config.reset(DynamicPrintConfig::new_from_defaults_keys(PresetBundle::wizard_preset_keys(firmware_selector)));
 
     p->index = new ConfigWizardIndex(this);
 
@@ -3565,7 +3631,8 @@ ConfigWizard::ConfigWizard(wxWindow *parent)
     p->add_page(p->page_files_association = new PageFilesAssociation(this));
 #endif // _WIN32
     p->add_page(p->page_mode     = new PageMode(this));
-    p->add_page(p->page_firmware = new PageFirmware(this));
+    if (firmware_selector != nullptr)
+        p->add_page(p->page_firmware = new PageFirmware(this, *firmware_selector));
     p->add_page(p->page_bed      = new PageBedShape(this));
     p->add_page(p->page_bvolume  = new PageBuildVolume(this));
     p->add_page(p->page_diams    = new PageDiameters(this));

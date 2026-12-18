@@ -1,38 +1,59 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, David Kocík @kocikdav, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) BambuStudio 2023 manch1n @manch1n
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/*
+GLCanvas3D displays and interacts with the platter and the G-code preview.
+Scene rebuilding creates renderable volumes from model or print results;
+rendering draws those volumes, while mouse and keyboard handlers update the
+selection or send editing requests to Plater. The canvas does not own the core
+model and slicing results merely because it displays them.
+
+Generated features need their own display identities so interaction can find
+their owner without treating them as ordinary model volumes. The tower rules
+below describe that mapping, not an extra source of printable geometry.
+
+The canvas owns scene volumes and translates interactions into plater events.
+Tower proxies have object_id INT_MAX: volume_id zero is global, owner-index+1
+is an instance tower. Move-event Z uses that owner identity and XY carries
+global position or an offset from ModelInstance translation, respectively.
+*/
 #ifndef slic3r_GLCanvas3D_hpp_
 #define slic3r_GLCanvas3D_hpp_
 
+#include <array>
 #include <cfloat>
-#include <cstddef>
-#include <memory>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-
-#include "GLToolbar.hpp"
-#include "Event.hpp"
-#include "Selection.hpp"
-#include "Gizmos/GLGizmosManager.hpp"
-#include "GUI_ObjectLayers.hpp"
-#include "GLSelectionRectangle.hpp"
-#include "MeshUtils.hpp"
-#include "libslic3r/GCode/GCodeProcessor.hpp"
-#include "libslic3r/Slicing.hpp"
-#include "GCodeViewer.hpp"
-#include "Camera.hpp"
-#include "SceneRaycaster.hpp"
-#include "GUI_Utils.hpp"
-
-#include "libslic3r/Arrange/ArrangeSettingsDb_AppCfg.hpp"
-#include "ArrangeSettingsDialogImgui.hpp"
-
-
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <wx/timer.h>
 
+#include "libslic3r/Arrange/ArrangeSettingsDb_AppCfg.hpp"
+#include "libslic3r/Slicing.hpp"
+
+#include "ArrangeSettingsDialogImgui.hpp"
+#include "Camera.hpp"
+#include "Event.hpp"
+#include "GCodeViewer.hpp"
+#include "Gizmos/GLGizmosManager.hpp"
+#include "GLSelectionRectangle.hpp"
+#include "GLToolbar.hpp"
+#include "GUI_ObjectLayers.hpp"
+#include "GUI_Utils.hpp"
+#include "MeshUtils.hpp"
+#include "SceneRaycaster.hpp"
+#include "Selection.hpp"
 class wxSizeEvent;
 class wxIdleEvent;
 class wxKeyEvent;
@@ -57,6 +78,7 @@ class ModelInstance;
 class PrintObject;
 class Print;
 class SLAPrint;
+struct GCodeProcessorResult;
 namespace CustomGCode { struct Item; }
 
 namespace GUI {
@@ -469,6 +491,14 @@ class GLCanvas3D
     };
 
 public:
+
+    struct OrientSettings
+    {
+        float overhang_angle = 60.f;
+        bool  enable_rotation = false;
+        bool  min_area = true;
+    };
+
     enum ECursorType : unsigned char
     {
         Standard,
@@ -490,6 +520,8 @@ public:
         int   strategy = 0;
     };
 */
+
+
 
     enum class ESLAViewType
     {
@@ -530,6 +562,7 @@ private:
 #endif // ENABLE_OPENGL_ES
     GCodeViewer m_gcode_viewer;
 
+    bool still_mouse_down = false;
     RenderTimer m_render_timer;
 
     Selection m_selection;
@@ -549,6 +582,9 @@ private:
     bool m_picking_enabled;
     bool m_moving_enabled;
     bool m_dynamic_background_enabled;
+    bool m_show_position_axle = false;
+    bool m_show_z_axle = false;
+    bool m_show_xy_plane = false;
     bool m_multisample_allowed;
     bool m_moving;
     bool m_tab_down;
@@ -579,6 +615,8 @@ private:
     Tooltip m_tooltip;
     bool m_tooltip_enabled{ true };
     Slope m_slope;
+
+    OrientSettings m_orient_settings_fff;
 
     class SLAView
     {
@@ -697,6 +735,9 @@ private:
     CameraTarget m_camera_target;
 #endif // ENABLE_SHOW_CAMERA_TARGET
     GLModel m_background;
+    GLModel m_z_axle;
+    double m_z_axle_length;
+    GLModel m_xy_plane;
 
 public:
     GLCanvas3D(wxGLCanvas* canvas, Bed3D& bed);
@@ -761,6 +802,7 @@ public:
     void update_instance_printable_state_for_object(size_t obj_idx);
     void update_instance_printable_state_for_objects(const std::vector<size_t>& object_idxs);
 
+    // Borrow configuration and refresh preferred arrange spacing without imposing a minimum FFF gap.
     void set_config(const DynamicPrintConfig* config);
     const DynamicPrintConfig *config() const { return m_config; }
     void set_process(BackgroundSlicingProcess* process);
@@ -777,6 +819,15 @@ public:
     GLGizmosManager& get_gizmos_manager() { return m_gizmos; }
 
     void bed_shape_changed();
+
+    OrientSettings& get_orient_settings()
+    {
+        PrinterTechnology ptech = this->current_printer_technology();
+
+        auto* ptr = &this->m_orient_settings_fff;
+
+        return *ptr;
+    }
 
     void set_clipping_plane(unsigned int id, const ClippingPlane& plane) {
         if (id < 2) {
@@ -848,6 +899,8 @@ public:
     bool is_gcode_legend_enabled() const { return m_gcode_viewer.is_legend_enabled(); }
     GCodeViewer::EViewType get_gcode_view_type() const { return m_gcode_viewer.get_view_type(); }
     const std::vector<double>& get_gcode_layers_zs() const;
+    // Return a copy of the displayed G-code layer heights, including Z-gap fallbacks.
+    std::vector<double> get_gcode_layers_max_heights() const;
     std::vector<double> get_volumes_print_zs(bool active_only) const;
     unsigned int get_gcode_options_visibility_flags() const { return m_gcode_viewer.get_options_visibility_flags(); }
     void set_gcode_options_visibility_from_flags(unsigned int flags);
@@ -864,6 +917,7 @@ public:
 
     void mirror_selection(Axis axis);
 
+    // Rebuild model and generic tower volumes while preserving selection identity.
     void reload_scene(bool refresh_immediately, bool force_full_scene_refresh = false);
 
     void load_gcode_shells();
@@ -872,6 +926,7 @@ public:
     void set_gcode_view_preview_type(GCodeViewer::EViewType type) { return m_gcode_viewer.set_view_type(type); }
     GCodeViewer::EViewType get_gcode_view_preview_type() const { return m_gcode_viewer.get_view_type(); }
     void load_sla_preview();
+    // Load skirt/object preview toolpaths, leaving tower toolpaths to G-code preview.
     void load_preview(const std::vector<std::string>& str_tool_colors, const std::vector<CustomGCode::Item>& color_print_values);
     void bind_event_handlers();
     void unbind_event_handlers();
@@ -899,8 +954,13 @@ public:
     void set_tooltip(const std::string& tooltip);
 
     // the following methods add a snapshot to the undo/redo stack, unless the given string is empty
+    // Persist selected model/tower translations with an optional undo snapshot.
+    // Commit moved instances and refresh clearance contours in every By object mode.
     void do_move(const std::string& snapshot_type);
+    // Persist selected model or global-tower rotation with an optional snapshot.
+    // Commit rotated instances and refresh their By object clearance contours.
     void do_rotate(const std::string& snapshot_type);
+    // Commit scaled instances and refresh their By object clearance contours.
     void do_scale(const std::string& snapshot_type);
     void do_mirror(const std::string& snapshot_type);
     void do_reset_skew(const std::string& snapshot_type);
@@ -939,6 +999,7 @@ public:
         static void apply_wipe_tower(Vec2d pos, double rot);
     };
     
+    // Return arrangement information for the global tower only.
     WipeTowerInfo get_wipe_tower_info() const;
 
     // Returns the view ray line, in world coordinate, at the given mouse position.
@@ -1022,6 +1083,8 @@ public:
         return m_sequential_print_clearance.m_evaluating;
     }
 
+    // Update FFF clearance geometry only for the effective object mode; optionally rebuild contours.
+    // Refresh drag contours using the full print configuration and its capped height step.
     void update_sequential_clearance(bool force_contours_generation);
     void set_sequential_clearance_as_evaluating() {
         m_sequential_print_clearance.m_evaluating = true;
@@ -1074,6 +1137,7 @@ private:
     void _render_gcode();
     void _render_gcode_cog();
     void _render_selection();
+    // Render the non-blocking clearance overlay for all By object modes when editing permits it.
     void _render_sequential_clearance();
 #if ENABLE_RENDER_SELECTION_CENTER
     void _render_selection_center();
@@ -1095,6 +1159,7 @@ private:
     bool _render_undo_redo_stack(const bool is_undo, float pos_x);
     bool _render_search_list(float pos_x);
     bool _render_arrange_menu(float pos_x);
+    bool _render_orient_menu(float left, float right, float bottom, float top, bool current_bed);
     void _render_thumbnail_internal(ThumbnailData& thumbnail_data, const ThumbnailsParams& thumbnail_params, const GLVolumeCollection& volumes, Camera::EType camera_type);
     // render thumbnail using an off-screen framebuffer
     void _render_thumbnail_framebuffer(ThumbnailData& thumbnail_data, unsigned int w, unsigned int h, const ThumbnailsParams& thumbnail_params, const GLVolumeCollection& volumes, Camera::EType camera_type);
@@ -1119,6 +1184,8 @@ private:
 
     // Create 3D thick extrusion lines for a skirt and brim.
     // Adds a new Slic3r::GUI::3DScene::Volume to volumes, updates collision with the build_volume.
+    // Borrow print adhesion and draw each object's already-projected brim once without extra shifts. Empty geometry is skipped; mesh and allocation failures propagate.
+    // Load adhesion preview geometry, using per-object skirts only in zero-step By object mode.
     void _load_skirt_brim_preview_toolpaths(const BuildVolume &build_volume);
     // Create 3D thick extrusion lines for object forming extrusions.
     // Adds a new Slic3r::GUI::3DScene::Volume to $self->volumes,
@@ -1126,7 +1193,6 @@ private:
     void _load_print_object_toolpaths(const PrintObject& print_object, const BuildVolume &build_volume,
         const std::vector<std::string>& str_tool_colors, const std::vector<CustomGCode::Item>& color_print_values);
     // Create 3D thick extrusion lines for wipe tower extrusions, updates collision with the build_volume.
-    void _load_wipe_tower_toolpaths(const BuildVolume &build_volume, const std::vector<std::string>& str_tool_colors);
 
     // Load SLA objects and support structures for objects, for which the slaposSliceSupports step has been finished.
 	void _load_sla_shells();

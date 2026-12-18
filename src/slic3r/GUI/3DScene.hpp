@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv, David Kocík @kocikdav, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2017 Eyal Soha @eyal0
 ///|/ Copyright (c) Slic3r 2015 Alessandro Ranellucci @alranel
@@ -8,25 +9,29 @@
 ///|/ Copyright (c) 2013 Guillaume Seguin @iXce
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Scene volumes own meshes, transforms and raycasters for display/selection.
+   Tower proxies are display estimates with a rectangular body, +Y open-side
+   teeth and a brim slab; their arrangement envelope includes a safety expansion. */
 #ifndef slic3r_3DScene_hpp_
 #define slic3r_3DScene_hpp_
-
-#include "libslic3r/libslic3r.h"
-#include "libslic3r/Point.hpp"
-#include "libslic3r/Line.hpp"
-#include "libslic3r/ExtrusionEntity.hpp"
-#include "libslic3r/TriangleMesh.hpp"
-#include "libslic3r/Utils.hpp"
-#include "libslic3r/Geometry.hpp"
-#include "libslic3r/Color.hpp"
-
-#include "GLModel.hpp"
-#include "MeshUtils.hpp"
 
 #include <functional>
 #include <optional>
 
+#include "libslic3r/Color.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Line.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "GLModel.hpp"
+#include "MeshUtils.hpp"
 #ifndef NDEBUG
 #define HAS_GLSAFE
 #endif // NDEBUG
@@ -47,15 +52,16 @@ class SLAPrintObject;
 enum  SLAPrintObjectStep : uint8_t;
 class BuildVolume;
 class DynamicPrintConfig;
-class ExtrusionPath;
-class ExtrusionMultiPath;
-class ExtrusionMultiPath3D;
-class ExtrusionLoop;
 class ExtrusionEntity;
-class ExtrusionEntityCollection;
 class ModelObject;
 class ModelVolume;
 enum ModelInstanceEPrintVolumeState : uint8_t;
+
+// Sum the independent nozzles' minimum prime volumes or, for a shared nozzle (SEMM), each tool's
+// largest purge to any destination. Divide by the smaller of layer_height and the first layer
+// height (ignore a non-positive first layer height), then by the tower width. Return at least
+// 10 mm, including for a non-positive divisor. All options read must exist in the configuration.
+double wipe_tower_preview_depth(const DynamicPrintConfig& config, double width);
 
 // Return appropriate color based on the ModelVolume.
 extern ColorRGBA color_from_model_volume(const ModelVolume& model_volume);
@@ -76,9 +82,14 @@ public:
     static const ColorRGBA PARAMETER_MODIFIER_COLOR;
     static const ColorRGBA SUPPORT_BLOCKER_COLOR;
     static const ColorRGBA SUPPORT_ENFORCER_COLOR;
+    static const ColorRGBA SUPPORT_COLUMN_COLOR;
+    static const ColorRGBA NO_SUPPORT_ZONE_COLOR;
+    static const ColorRGBA SUPPORT_INTERFACE_COLUMN_COLOR;
     static const ColorRGBA SEAM_POSITION_COLOR;
     static const ColorRGBA BRIM_PATCH_COLOR;
     static const ColorRGBA BRIM_NEGATIVE_COLOR;
+    // Keep travel-avoidance volumes distinct from material and support modifiers.
+    static const ColorRGBA NO_TRAVEL_COLOR;
 
     enum EHoverState : unsigned char
     {
@@ -150,7 +161,7 @@ public:
     struct CompositeID {
         CompositeID(int object_id, int volume_id, int instance_id) : object_id(object_id), volume_id(volume_id), instance_id(instance_id) {}
         CompositeID() : object_id(-1), volume_id(-1), instance_id(-1) {}
-        // Object ID, which is equal to the index of the respective ModelObject in Model.objects array.
+        // Object ID, which is equal to the index of the respective ModelObject in Model.object_ptrs() array.
         int             object_id;
         // Volume ID, which is equal to the index of the respective ModelVolume in ModelObject.volumes array.
         // If negative, it is an index of a geometry produced by the PrintObject for the respective ModelObject,
@@ -214,7 +225,7 @@ public:
 
     // If the qverts or tverts contain thick extrusions, then offsets keeps pointers of the starts
     // of the extrusions per layer.
-    std::vector<coordf_t>       print_zs;
+    std::vector<coord_t>        _print_zs;
     // Offset into qverts & tverts, or offsets into indices stored into an OpenGL name_index_buffer.
     std::vector<size_t>         offsets;
 
@@ -334,7 +345,7 @@ public:
 
     // Return an estimate of the memory consumed by this class.
     size_t 				cpu_memory_used() const {
-          return sizeof(*this) + this->model.cpu_memory_used() + this->print_zs.capacity() * sizeof(coordf_t) +
+          return sizeof(*this) + this->model.cpu_memory_used() + this->_print_zs.capacity() * sizeof(coordf_t) +
                this->offsets.capacity() * sizeof(size_t);
     }
     // Return an estimate of the memory held by GPU vertex buffers.
@@ -416,11 +427,13 @@ public:
         int                instance_idx);
 
 #if ENABLE_OPENGL_ES
+    // Add an orange estimated tower with an open-side zig-zag and rectangular brim, optionally copying its mesh.
     int load_wipe_tower_preview(
-        float pos_x, float pos_y, float width, float depth, const std::vector<std::pair<float, float>>& z_and_depth_pairs, float height, float cone_angle, float rotation_angle, bool size_unknown, float brim_width, TriangleMesh* out_mesh = nullptr);
+        float pos_x, float pos_y, float width, float depth, float height, float rotation_angle, float brim_width, TriangleMesh* out_mesh = nullptr);
 #else
+    // Add an orange estimated tower with an open-side zig-zag and rectangular brim to the scene.
     int load_wipe_tower_preview(
-        float pos_x, float pos_y, float width, float depth, const std::vector<std::pair<float, float>>& z_and_depth_pairs, float height, float cone_angle, float rotation_angle, bool size_unknown, float brim_width);
+        float pos_x, float pos_y, float width, float depth, float height, float rotation_angle, float brim_width);
 #endif // ENABLE_OPENGL_ES
 
     // Load SLA auxiliary GLVolumes (for support trees or pad).
@@ -477,7 +490,7 @@ public:
     void update_colors_by_extruder(const DynamicPrintConfig* config);
 
     // Returns a vector containing the sorted list of all the print_zs of the volumes contained in this collection
-    std::vector<double> get_current_print_zs(bool active_only) const;
+    std::vector<coord_t> get_current_print_zs(bool active_only) const;
 
     // Return an estimate of the memory consumed by this class.
     size_t 				cpu_memory_used() const;
@@ -498,44 +511,9 @@ struct _3DScene
 {
     static void thick_lines_to_verts(const Lines& lines, const std::vector<double>& widths, const std::vector<double>& heights, bool closed, double top_z, GUI::GLModel::Geometry& geometry);
     static void thick_lines_to_verts(const Lines3& lines, const std::vector<double>& widths, const std::vector<double>& heights, bool closed, GUI::GLModel::Geometry& geometry);
-    static void extrusionentity_to_verts(const ExtrusionPath& extrusion_path, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry);
-    static void extrusionentity_to_verts(const ExtrusionLoop& extrusion_loop, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry);
-    static void extrusionentity_to_verts(const ExtrusionMultiPath& extrusion_multi_path, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry);
-    static void extrusionentity_to_verts(const ExtrusionMultiPath3D &extrusion_multi_path, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry);
+    // Mesh compatible continuous paths together, resolving widths and roles from
+    // inherited attributes. Different role destinations and unsupported paths split runs.
     static void extrusionentity_to_verts(const ExtrusionEntity &extrusion_entity, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry, std::optional<std::map<GCodeExtrusionRole, GUI::GLModel::Geometry*>> gl_map = std::nullopt);
-};
-
-class ExtrusionToVert : public ExtrusionVisitorConst {
-    float print_z;
-    const Point &copy;
-    GUI::GLModel::Geometry &geometry;
-public:
-    ExtrusionToVert(float print_z, const Point& copy, GUI::GLModel::Geometry& geometry) : print_z(print_z), copy(copy), geometry(geometry) {}
-    virtual void use(const ExtrusionPath &path) override;
-    virtual void use(const ExtrusionPath3D &path3D) override;
-    virtual void use(const ExtrusionMultiPath &multipath) override;
-    virtual void use(const ExtrusionMultiPath3D &multipath) override;
-    virtual void use(const ExtrusionLoop &loop) override;
-    virtual void use(const ExtrusionEntityCollection &collection) override;
-};
-
-class ExtrusionToVertMap : public ExtrusionVisitorConst {
-    float print_z;
-    const Point &copy;
-    std::map<GCodeExtrusionRole, GUI::GLModel::Geometry *> &geometries;
-    GUI::GLModel::Geometry &default_geometry;
-public:
-    ExtrusionToVertMap(float print_z, const Point &copy, GUI::GLModel::Geometry &default_geometry, std::map<GCodeExtrusionRole, GUI::GLModel::Geometry*> &geometries)
-        : print_z(print_z), copy(copy), geometries(geometries), default_geometry(default_geometry) {
-        assert(!geometries.empty());
-    }
-    virtual void            use(const ExtrusionPath &path) override;
-    virtual void            use(const ExtrusionPath3D &path3D) override;
-    virtual void            use(const ExtrusionMultiPath &multipath) override;
-    virtual void            use(const ExtrusionMultiPath3D &multipath) override;
-    virtual void            use(const ExtrusionLoop &loop) override;
-    virtual void            use(const ExtrusionEntityCollection &collection) override;
-    GUI::GLModel::Geometry &get_geometry(const ExtrusionEntity &e);
 };
 
 }

@@ -5,14 +5,17 @@
 #ifndef BEDS_HPP
 #define BEDS_HPP
 
+#include <cmath>
+#include <limits>
 #include <numeric>
+#include <type_traits>
+
+#include <boost/variant.hpp>
 
 #include <libslic3r/Point.hpp>
 #include <libslic3r/ExPolygon.hpp>
 #include <libslic3r/BoundingBox.hpp>
 #include <libslic3r/ClipperUtils.hpp>
-
-#include <boost/variant.hpp>
 
 namespace Slic3r { namespace arr2 {
 
@@ -158,7 +161,7 @@ inline double area(const ArrangeBed &bed)
 
 inline ExPolygons to_expolygons(const InfiniteBed &bed)
 {
-    return {ExPolygon{to_rectangle(RectangleBed{scaled(1000.), scaled(1000.)})}};
+    return {ExPolygon{to_rectangle(RectangleBed{scale_i(1000.), scale_i(1000.)})}};
 }
 
 inline ExPolygons to_expolygons(const RectangleBed &bed)

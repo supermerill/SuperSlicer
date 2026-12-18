@@ -1,4 +1,8 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) superslicer 2021 - 2023 Durand Rémi @supermerill
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 ///// Copyright (c) Prusa Research 2021 - 2022 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
@@ -8,10 +12,30 @@
 #include "MedialAxis.hpp"
 
 #include "clipper.hpp"
-#include "../ClipperUtils.hpp"
-#include "ClipperUtils.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 
-#include <boost/log/trivial.hpp>
+/* Supply width-bearing centerlines and constant-flow extrusion geometry to thin
+   wall and gap-fill producers. MedialAxis::build() derives and cleans centerlines
+   from the borrowed polygon. unsafe_variable_width() splits their width changes
+   into constructive path values; variable_width() transfers these values into
+   generic owned leaves under one continuous, unsortable, fixed-start sequence.
+   Sequence reversal is independent of each leaf's permissions.
+
+   thin_variable_width() selects envelopes using epsilon-close endpoints without
+   rewriting them. Real contours retain the whole sequence; degenerate returns
+   keep only their surviving path. Thin walls keep a fixed sequence, while gap
+   fill may publish one leaf directly. Generic loop queries still require exact
+   stored XY closure. No legacy loop override supplies an invented endpoint.
+   All partially built outputs stay owned until the final raw-pointer return;
+   allocation failure releases them. Callers own every returned raw pointer.
+
+       MedialAxis::build() -> Voronoi centerlines -> width/length cleanup
+       thin_variable_width() [default tolerance or explicit width tolerance]
+           |-- variable_width() [generic envelope, explicit permissions]
+           |   `-- unsafe_variable_width() [constant-flow path values]
+           `-- classify contour, degenerate return, thin wall or gap fill
+*/
+
 
 namespace Slic3r { namespace Geometry {
 
@@ -502,7 +526,7 @@ get_coeff_from_angle_countour(Point& point, const ExPolygon& contour, coord_t mi
     angle = angle_ccw(point_before - point_nearest, \
                    point_after - point_nearest); // point_nearest.ccw_angle(point_before, point_after);if (angle >=
                                                  // PI) angle = 2 * PI - angle;
-    assert(angle < PI);
+    assert(angle <= PI);
     //compute the diff from 90°
     angle = abs(angle - PI / 2);
     if (point_near.coincides_with_epsilon(point_nearest) && std::max(nearest_dist, near_dist) + SCALED_EPSILON < point_nearest.distance_to(point_near)) {
@@ -1951,7 +1975,7 @@ MedialAxis::simplify_polygon_frontier()
     }
 
     if (!this->m_expolygon.contour.points.empty())
-        this->m_expolygon.remove_point_too_near(this->m_resolution);
+        this->m_expolygon.remove_point_too_close(this->m_resolution);
 }
 
 /// Grow the extrusion to at least nozzle_diameter*1.05 (lowest safe extrusion width)
@@ -2487,12 +2511,6 @@ MedialAxis::build(ThickPolylines& polylines_out)
 
 }
 
-ExtrusionMultiPath variable_width(const ThickPolyline& polyline, const ExtrusionRole role, const Flow& flow, const coord_t resolution_internal, const coord_t tolerance, bool can_reverse) {
-    ExtrusionMultiPath temp(unsafe_variable_width(polyline, role, flow, resolution_internal, tolerance));
-    //can reverse the whole multipath, but not each individual path inside.
-    temp.set_can_reverse(can_reverse);
-    return temp;
-}
 ExtrusionPaths
 unsafe_variable_width(const ThickPolyline& polyline, const ExtrusionRole role, const Flow& flow, const coord_t resolution_internal, const coord_t tolerance)
 {
@@ -2502,7 +2520,7 @@ unsafe_variable_width(const ThickPolyline& polyline, const ExtrusionRole role, c
 #endif
 
     ExtrusionPaths paths;
-    ExtrusionPath path(role, false);
+    ExtrusionPath path(role, nullptr, false);
     ThickLines lines = polyline.thicklines();
     Flow current_flow = flow;
 
@@ -2531,7 +2549,11 @@ unsafe_variable_width(const ThickPolyline& polyline, const ExtrusionRole role, c
         // split lines ?
         if (resolution_internal < line_len) {
             if (thickness_delta > tolerance && ceil(float(thickness_delta) / float(tolerance)) > 2) {
-                const uint16_t segments = 1 + (uint16_t)std::min((uint32_t)16000, (uint32_t)ceil(float(thickness_delta) / float(tolerance)));
+                const uint32_t max_segments = std::min(1 + int(line_len / resolution_internal),
+                                                       int(line_len / (SCALED_EPSILON * 2)));
+                const uint16_t segments = 1 +
+                    (uint16_t) std::min(std::min(max_segments, (uint32_t) 16000),
+                                        (uint32_t) ceil(float(thickness_delta) / float(tolerance)));
                 Points pp;
                 std::vector<coordf_t> width;
                 {
@@ -2718,7 +2740,7 @@ unsafe_variable_width(const ThickPolyline& polyline, const ExtrusionRole role, c
             wanted_width = wanted_width * 0.35 + 1.3 * Flow::rounded_rectangle_extrusion_width_from_spacing(0.f, flow.height(), 1.f);
         }
 
-        if (path.polyline.empty()) {
+        if (path.polyline().empty()) {
             if (wanted_width != current_flow.width()) {
                 if (current_flow.bridge()) {
                     current_flow = Flow::bridging_flow(current_flow.height(), (float) wanted_width);
@@ -2729,18 +2751,18 @@ unsafe_variable_width(const ThickPolyline& polyline, const ExtrusionRole role, c
             assert(!std::isnan(current_flow.mm3_per_mm()));
             assert(!std::isnan(current_flow.width()));
             assert(!std::isnan(current_flow.height()));
-			path = { ExtrusionAttributes{ role, current_flow }, false };
-            path.polyline.append(line.a);
-            path.polyline.append(line.b);
-            assert(path.polyline.is_valid());
+            path = ExtrusionPath( ExtrusionAttributes{ role, current_flow }, nullptr, false );
+            path.polyline().append(line.a);
+            path.polyline().append(line.b);
+            assert(path.polyline().is_valid());
         } else {
-            assert(path.polyline.is_valid());
-            coord_t thickness_delta = scale_t(fabs(current_flow.width() - wanted_width));
+            assert(path.polyline().is_valid());
+            coord_t thickness_delta = scale_i(fabs(current_flow.width() - wanted_width));
             if (thickness_delta <= tolerance / 2) {
                 // the width difference between this line and the current flow width is 
                 // within the accepted tolerance
-                path.polyline.append(line.b);
-                assert(path.polyline.is_valid());
+                path.polyline().append(line.b);
+                assert(path.polyline().is_valid());
             } else {
                 // we need to initialize a new line
                 paths.push_back(path);
@@ -2754,17 +2776,17 @@ unsafe_variable_width(const ThickPolyline& polyline, const ExtrusionRole role, c
                 assert(!std::isnan(current_flow.mm3_per_mm()));
                 assert(!std::isnan(current_flow.width()));
                 assert(!std::isnan(current_flow.height()));
-				path = { ExtrusionAttributes{ role, current_flow }, false };
-                path.polyline.append(line.a);
-                path.polyline.append(line.b);
-                assert(path.polyline.is_valid());
+                path = ExtrusionPath( ExtrusionAttributes{ role, current_flow }, nullptr, false );
+                path.polyline().append(line.a);
+                path.polyline().append(line.b);
+                assert(path.polyline().is_valid());
             }
         }
-        assert(path.polyline.size() > 2 || path.first_point() != path.last_point());
+        assert(path.polyline().size() > 2 || path.first_point() != path.last_point());
     }
-    if (path.polyline.is_valid()) {
+    if (path.polyline().is_valid()) {
         for (size_t idx = 1; idx < path.size(); ++idx)
-            assert(!path.polyline.get_point(idx - 1).coincides_with_epsilon(path.polyline.get_point(idx)));
+            assert(!path.polyline().get_point(idx - 1).coincides_with_epsilon(path.polyline().get_point(idx)));
         paths.push_back(path);
     }
 
@@ -2781,48 +2803,94 @@ ExtrusionEntitiesPtr
     // variable extrusion within a single move; this value shall only affect the amount
     // of segments, and any pruning shall be performed before we apply this tolerance
     const coord_t tolerance = flow.scaled_width() / 20;//scale_(0.05);
-    ExtrusionEntitiesPtr coll;
+    return thin_variable_width(polylines, role, flow, resolution_internal, tolerance, can_reverse);
+}
+
+ExtrusionEntitiesPtr
+    thin_variable_width(const ThickPolylines& polylines, const ExtrusionRole role, const Flow& flow,
+    const coord_t resolution_internal, coord_t tolerance, bool can_reverse)
+{
+    assert(resolution_internal > SCALED_EPSILON);
+
+    if (tolerance <= 0)
+        tolerance = flow.scaled_width() / 20;
+
+    ExtrusionEntityUPtrs owned;
+    owned.reserve(polylines.size());
     for (const ThickPolyline& p : polylines) {
 #if _DEBUG
-        for (size_t idx_pt = 1; idx_pt < p.size(); ++idx_pt)
+        for (size_t idx_pt = 1; idx_pt < p.size(); ++idx_pt) {
             assert(!p.points[idx_pt - 1].coincides_with_epsilon(p.points[idx_pt]));
+            assert(p.points[idx_pt - 1].distance_to(p.points[idx_pt]) >= SCALED_EPSILON);
+        }
 #endif
-        ExtrusionMultiPath multi_paths = variable_width(p, role, flow, resolution_internal, tolerance, can_reverse);
-        // Append paths to collection.
+        ExtrusionEntity multi_paths = variable_width(p, role, flow, resolution_internal, tolerance, can_reverse);
+        ExtrusionEntity::Children &paths = multi_paths.children();
         if (!multi_paths.empty()) {
 #if _DEBUG
-            for (auto it = std::next(multi_paths.paths.begin()); it != multi_paths.paths.end(); ++it) {
-                assert(it->polyline.size() >= 2);
-                assert(std::prev(it)->polyline.back() == it->polyline.front());
+            for (ExtrusionEntity::Children::const_iterator it = std::next(paths.begin()); it != paths.end(); ++it) {
+                assert((*it)->polyline_ref().size() >= 2);
+                assert((*std::prev(it))->polyline_ref().back() == (*it)->polyline_ref().front());
             }
-            for (auto it = multi_paths.paths.begin(); it != multi_paths.paths.end(); ++it) 
-                for (size_t idx_pt = 1; idx_pt < it->size(); ++idx_pt)
-                    assert(!it->polyline.get_point(idx_pt - 1).coincides_with_epsilon(it->polyline.get_point(idx_pt)));
+            for (const ExtrusionEntityUPtr &path : paths)
+                for (size_t idx_pt = 1; idx_pt < path->polyline_ref().size(); ++idx_pt)
+                    assert(!path->polyline_ref().get_point(idx_pt - 1).coincides_with_epsilon(path->polyline_ref().get_point(idx_pt)));
 #endif
-            if (multi_paths.paths.front().first_point().coincides_with_epsilon(multi_paths.paths.back().last_point())) {
-                coll.push_back(new ExtrusionLoop(std::move(multi_paths.paths)));
+            if (multi_paths.first_point().coincides_with_epsilon(multi_paths.last_point())) {
+                // check if real loop or fluke
+                int nb_points = 0;
+                for (const ExtrusionEntityUPtr &path : paths) {
+                    nb_points += path->polyline_ref().size() - 1;
+                }
+                if (nb_points > 2) {
+                    multi_paths.set_can_sort_reverse(false, false);
+                    multi_paths.set_can_rotate(true);
+                    owned.emplace_back(std::make_unique<ExtrusionEntity>(std::move(multi_paths)));
+                } else {
+                    // fluke, not big enough
+                    assert(paths.size() <= 2);
+                    assert(paths.front()->polyline_ref().size() > 1);
+                    if (paths.front()->polyline_ref().size() > 2) {
+                        paths.front()->polyline_ref().pop_back();
+                    }
+                    owned.emplace_back(std::move(paths.front()));
+                }
             } else {
                 if (role == ExtrusionRole::ThinWall) {
                     //thin walls : avoid to cut them, please.
                     //also, keep the start, as the start should be already in a frontier where possible.
-                    ExtrusionEntityCollection* unsortable_coll = new ExtrusionEntityCollection(std::move(multi_paths.paths));
-                    unsortable_coll->set_can_sort_reverse(false, false);
-                    //TODO un-reversable multipath ?
-                    coll.push_back(unsortable_coll);
+                    multi_paths.set_can_sort_reverse(false, false);
+                    multi_paths.set_can_rotate(true);
+                    owned.emplace_back(std::make_unique<ExtrusionEntity>(std::move(multi_paths)));
                 } else if (role == ExtrusionRole::GapFill) {
-                    if (multi_paths.size() == 1) {
-                        coll.push_back(multi_paths.paths.front().clone_move());
+                    if (paths.size() == 1) {
+                        owned.emplace_back(std::move(paths.front()));
                     } else {
                         //can reverse but not sort/cut: it's a multipath!
-                        coll.push_back(multi_paths.clone_move());
+                        owned.emplace_back(std::make_unique<ExtrusionEntity>(std::move(multi_paths)));
                     }
                 } else {
-                    coll.push_back(multi_paths.clone_move());
+                    owned.emplace_back(std::make_unique<ExtrusionEntity>(std::move(multi_paths)));
                 }
             }
         }
     }
+    ExtrusionEntitiesPtr coll;
+    coll.reserve(owned.size());
+    for (ExtrusionEntityUPtr &entity : owned)
+        coll.push_back(entity.release());
     return coll;
+}
+
+ExtrusionEntity variable_width(const ThickPolyline& polyline, const ExtrusionRole role, const Flow& flow, const coord_t resolution_internal, const coord_t tolerance, bool can_reverse) {
+    ExtrusionPaths paths = unsafe_variable_width(polyline, role, flow, resolution_internal, tolerance);
+    ExtrusionEntity::Children children;
+    children.reserve(paths.size());
+    for (ExtrusionPath &path : paths)
+        children.emplace_back(std::make_unique<ExtrusionEntity>(std::move(static_cast<ExtrusionEntity &>(path))));
+    ExtrusionEntity temp(std::move(children), false, can_reverse, true);
+    temp.set_can_rotate(false);
+    return temp;
 }
 
 } } // namespace Slicer::Geometry

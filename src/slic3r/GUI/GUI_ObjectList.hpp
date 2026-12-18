@@ -1,24 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2022 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* The object list maps model objects, volumes and instances to sidebar rows.
+   Settings rows summarize per-object option categories; refreshing their digest
+   and any selected settings panel leaves the canvas selection unchanged. */
 #ifndef slic3r_GUI_ObjectList_hpp_
 #define slic3r_GUI_ObjectList_hpp_
 
 #include <map>
-#include <vector>
 #include <set>
+#include <vector>
 
 #include <wx/bitmap.h>
 #include <wx/dataview.h>
 #include <wx/menu.h>
 
+#include "libslic3r/Config/PrintConfig.hpp"
+
 #include "Event.hpp"
-#include "wxExtensions.hpp"
 #include "ObjectDataViewModel.hpp"
-
-#include "libslic3r/PrintConfig.hpp"
-
+#include "wxExtensions.hpp"
 class wxBoxSizer;
 class wxBitmapComboBox;
 class wxMenuItem;
@@ -27,6 +32,7 @@ class MenuWithSeparators;
 namespace Slic3r {
 class ConfigOptionsGroup;
 class DynamicPrintConfig;
+class Model;
 class ModelConfig;
 class ModelObject;
 class ModelVolume;
@@ -156,7 +162,8 @@ private:
 
     ObjectDataViewModel         *m_objects_model{ nullptr };
     ModelConfig                 *m_config {nullptr};
-    std::vector<ModelObject*>   *m_objects{ nullptr };
+    Model                       *m_model { nullptr };
+    mutable std::vector<ModelObject*> m_objects_cache;
 
     BitmapComboBox              *m_extruder_editor { nullptr };
 
@@ -203,7 +210,7 @@ public:
 
     ObjectDataViewModel*        GetModel() const    { return m_objects_model; }
     ModelConfig*                config() const      { return m_config; }
-    std::vector<ModelObject*>*  objects() const     { return m_objects; }
+    std::vector<ModelObject*>*  objects() const;
 
     ModelObject*                object(const int obj_idx) const ;
 
@@ -378,6 +385,8 @@ public:
 
     void last_volume_is_deleted(const int obj_idx);
     void update_and_show_object_settings_item();
+    // Refresh one object's settings digest and any selected settings panel without changing canvas selection.
+    void refresh_object_settings_item(int obj_idx);
     void update_settings_item_and_selection(wxDataViewItem item, wxDataViewItemArray& selections);
     void update_object_list_by_printer_technology();
     void update_info_items(size_t obj_idx, wxDataViewItemArray* selections = nullptr, bool added_object = false);

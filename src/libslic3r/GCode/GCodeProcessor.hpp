@@ -3,26 +3,38 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Machine moves are interpreted into preview paths, per-tool filament volumes
+   and time estimates. Text/binary output metadata is rewritten from measured
+   values, including the filament weight of the wipe tower role. Reader-built
+   results also aggregate consumed volume by extrusion role and logical tool,
+   without requiring object labels; the legacy processor leaves that map empty. */
 #ifndef slic3r_GCodeProcessor_hpp_
 #define slic3r_GCodeProcessor_hpp_
 
-#include "libslic3r/Print.hpp"
-#include "libslic3r/GCodeReader.hpp"
-#include "libslic3r/Point.hpp"
-#include "libslic3r/ExtrusionRole.hpp"
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/CustomGCode.hpp"
-
-#include <LibBGCode/binarize/binarize.hpp>
-
+#include <array>
+#include <cassert>
+#include <cfloat>
 #include <cstdint>
 #include <ctime>
-#include <array>
-#include <vector>
+#include <limits>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
+#include <vector>
+
+#include "libslic3r/CustomGCode.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_gcode_reader.h"
+#include "libslic3r/ExtrusionRole.hpp"
+#include "libslic3r/GCodeReader.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+
+#include "LibBGCode/binarize/binarize.hpp"
 
 namespace Slic3r {
     //class StatusMonitor;
@@ -76,15 +88,18 @@ namespace Slic3r {
         };
 
         std::vector<double>                                     volumes_per_color_change;
-        std::map<size_t, double>                                volumes_per_extruder;
-        std::map<size_t, std::map<size_t, std::map<GCodeExtrusionRole, double>>> volumes_per_role_per_extruder_per_object;
+        std::map<extruder_index_t, double>                      volumes_per_extruder;
+        // Consumed filament volume in mm3, grouped by role then logical tool.
+        std::map<GCodeExtrusionRole, std::map<extruder_index_t, double>> volumes_per_role_per_extruder;
+        std::map<size_t, std::map<extruder_index_t, std::map<GCodeExtrusionRole, double>>> volumes_per_role_per_extruder_per_object;
         std::map<GCodeExtrusionRole, std::pair<double, double>> used_filaments_per_role;
-        std::map<size_t, double>                                cost_per_extruder;
+        std::map<extruder_index_t, double>                      cost_per_extruder;
 
         std::array<Mode, static_cast<size_t>(ETimeMode::Count)> modes;
 
         PrintEstimatedStatistics() { reset(); }
 
+        // Clear all estimated times and accumulated filament volumes, masses and costs.
         void reset() {
             for (Mode &m : modes) {
                 m.reset();
@@ -92,6 +107,7 @@ namespace Slic3r {
             volumes_per_color_change.clear();
             volumes_per_color_change.shrink_to_fit();
             volumes_per_extruder.clear();
+            volumes_per_role_per_extruder.clear();
             volumes_per_role_per_extruder_per_object.clear();
             used_filaments_per_role.clear();
             cost_per_extruder.clear();
@@ -100,6 +116,12 @@ namespace Slic3r {
 
     struct GCodeProcessorResult
     {
+        // All viewer results use zero-based object IDs. This value identifies
+        // moves outside every physical object; no artificial outside entry is
+        // stored in object_names.
+        static constexpr uint16_t OBJECT_INSTANCE_ID_NONE =
+            (std::numeric_limits<uint16_t>::max)();
+
         struct SettingsIds
         {
             std::string print;
@@ -113,10 +135,23 @@ namespace Slic3r {
             }
         };
 
+        // Owned presentation of one non-fatal condition reported by the
+        // selected Reader. The plugin transports only type and line; the host
+        // supplies stable wording and severity for every consumer.
+        struct ReaderDiagnostic
+        {
+            raw_gcode_reader_diagnostic_type type =
+                RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND;
+            uint32_t line = 0;
+            PrintStateBase::WarningLevel level =
+                PrintStateBase::WarningLevel::NON_CRITICAL;
+            std::string message;
+        };
+
         struct MoveVertex
         {
             MoveVertex() {}
-            MoveVertex(uint32_t gcode_id, EMoveType type, GCodeExtrusionRole extrusion_role, uint8_t extruder_id,
+            MoveVertex(uint32_t gcode_id, EMoveType type, GCodeExtrusionRole extrusion_role, extruder_index_t extruder_id,
                 uint8_t cp_color_id, uint16_t object_id, Vec3f position, float delta_extruder, float feedrate, float width, float height,
                 float mm3_per_mm, float fan_speed, float temperature, float time, uint16_t layer_id,
                 bool internal_only) :
@@ -125,14 +160,18 @@ namespace Slic3r {
                 width(width), height(height), mm3_per_mm(mm3_per_mm), fan_speed(fan_speed), 
                 temperature(temperature), move_time(time), layer_id(layer_id),
                 internal_only(internal_only) {
+                // Extrusion vertices represent deposited material. A zero
+                // volume per path length would make their geometry and
+                // volumetric-rate data internally inconsistent.
+                assert(type != EMoveType::Extrude || mm3_per_mm != 0.0f);
             }
 
             uint32_t gcode_id{ 0 };
             EMoveType type{ EMoveType::Noop };
             GCodeExtrusionRole extrusion_role{ GCodeExtrusionRole::None };
-            uint8_t extruder_id{ 0 };
+            extruder_index_t extruder_id{ 0 };
             uint8_t cp_color_id{ 0 };
-            uint16_t object_id{ 0 };
+            uint16_t object_id{ OBJECT_INSTANCE_ID_NONE };
             Vec3f position{ Vec3f::Zero() }; // mm
             float delta_extruder{ 0.0f }; // mm
             float feedrate{ 0.0f }; // mm/s
@@ -149,6 +188,10 @@ namespace Slic3r {
         };
 
         std::string filename;
+        // Reader selected by the firmware which produced this file. Empty for
+        // externally loaded files until the Reader probe phase chooses one.
+        std::string reader_plugin_id;
+        std::vector<ReaderDiagnostic> reader_diagnostics;
         bool is_binary_file;
         unsigned int id;
         std::vector<MoveVertex> moves;
@@ -172,6 +215,11 @@ namespace Slic3r {
         PrintEstimatedStatistics print_statistics;
         std::vector<CustomGCode::Item> custom_gcode_per_print_z;
         std::vector<std::pair<float, std::pair<size_t, size_t>>> spiral_vase_layers;
+        // Greatest layer height in mm of each layer, indexed by MoveVertex::layer_id.
+        // It is the layer's MAX_LAYER_HEIGHT tag, else the greatest explicit HEIGHT
+        // among its extrusions. A layer may remain 0 when it has extrusions without
+        // an explicit HEIGHT, no tag, or an index that was never filled.
+        std::vector<float> layers_max_height;
         // timestamp of creation, to check if it's an old or new one
         std::time_t computed_timestamp = std::time(0);
 
@@ -180,8 +228,13 @@ namespace Slic3r {
 #if ENABLE_GCODE_VIEWER_STATISTICS
         int64_t time{ 0 };
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
+        // Reset branch-specific result metadata, moves and per-layer data for reuse.
         void reset();
     };
+
+    // Return heights for viewer layers (Z entries opened by a move's layer_id), falling back to the slider's Z-gap rule.
+    std::vector<double> calculate_gcode_layer_heights(const std::vector<double>& layer_zs,
+        const std::vector<uint16_t>& opening_layer_ids, const std::vector<float>& layers_max_height);
 
 
     class GCodeProcessor
@@ -209,6 +262,7 @@ namespace Slic3r {
             Estimated_Printing_Time_Placeholder,
             Object_Start_Octoprint,
             Object_End_Octoprint,
+            Max_Layer_Height,
         };
 
         static const std::string& reserved_tag(ETags tag) { return Reserved_Tags[static_cast<unsigned char>(tag)]; }
@@ -420,20 +474,20 @@ namespace Slic3r {
             std::vector<double> volumes_per_color_change;
             
             double tool_change_cache;
-            std::map<size_t, double> volumes_per_extruder;
+            std::map<extruder_index_t, double> volumes_per_extruder;
             double object_change_cache;
-            std::map<size_t, std::map<size_t, std::map<GCodeExtrusionRole, double>>> volumes_per_role_per_extruder_per_object;
+            std::map<size_t, std::map<extruder_index_t, std::map<GCodeExtrusionRole, double>>> volumes_per_role_per_extruder_per_object;
 
             double role_cache;
             std::map<GCodeExtrusionRole, std::pair<double, double>> filaments_per_role; // ExtrusionRole -> (m, g)
 
             void reset();
 
-            void increase_caches(double extruded_volume, uint16_t extruder_id, double parking_volume, double extra_loading_volume);
+            void increase_caches(double extruded_volume, extruder_index_t extruder_id, double parking_volume, double extra_loading_volume);
 
             void process_color_change_cache();
-            void process_extruder_cache(uint16_t extruder_id, size_t object_id, GCodeExtrusionRole role);
-            void process_object_cache(uint16_t extruder_id, size_t object_id, GCodeExtrusionRole role);
+            void process_extruder_cache(extruder_index_t extruder_id, size_t object_id, GCodeExtrusionRole role);
+            void process_object_cache(extruder_index_t extruder_id, size_t object_id, GCodeExtrusionRole role);
             void process_role_cache(const GCodeProcessor* processor);
             void process_caches(const GCodeProcessor* processor);
        private:
@@ -480,17 +534,23 @@ namespace Slic3r {
                 m_custom_gcode_per_print_z_id = m_result.custom_gcode_per_print_z.size() - 1;
             }
 
-            void update(float height) {
+            // Correct a pending marker with its capped MoveVertex layer tag or the extrusion-height fallback.
+            void update(float height,
+                        const std::vector<float> &layers_max_height,
+                        const std::vector<bool> &layer_max_height_tagged) {
                 if (!m_move_id.has_value() || !m_custom_gcode_per_print_z_id.has_value())
                     return;
 
                 const Vec3f position = m_result.moves.back().position;
+                const uint16_t layer_id = m_result.moves[*m_move_id].layer_id;
+                if (layer_id < layer_max_height_tagged.size() && layer_max_height_tagged[layer_id])
+                    height = layers_max_height[layer_id];
 
                 GCodeProcessorResult::MoveVertex& move = m_result.moves.emplace_back(m_result.moves[*m_move_id]);
                 move.position = position;
                 move.height = height;
                 m_result.moves.erase(m_result.moves.begin() + *m_move_id);
-                m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z = position.z();
+                m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z_ = scale_to_layer_coord(position.z());
                 reset();
             }
 
@@ -614,7 +674,7 @@ namespace Slic3r {
         float m_fan_speed; // percentage
         float m_z_offset; // mm
         GCodeExtrusionRole m_extrusion_role;
-        uint16_t m_extruder_id;
+        extruder_index_t m_extruder_id;
         size_t m_current_object_id;
         std::map<std::string, size_t> m_all_objects;
         ExtruderColors m_extruder_colors;
@@ -635,6 +695,9 @@ namespace Slic3r {
         SeamsDetector m_seams_detector;
         std::optional<AxisCoords> m_seam;
         OptionsZCorrector m_options_z_corrector;
+        // Per layer (indexed like GCodeProcessorResult::layers_max_height): true when
+        // the value comes from a MAX_LAYER_HEIGHT tag and must not be raised by extrusions.
+        std::vector<bool> m_layer_max_height_tagged;
         size_t m_last_default_color_id;
         bool m_spiral_vase_active;
         float m_kissslicer_toolchange_time_correction;
@@ -683,7 +746,8 @@ namespace Slic3r {
     public:
         GCodeProcessor();
 
-        void apply_config(const PrintConfig& config);
+        // Set parser and estimation settings from the print configuration and selected flavor.
+        void apply_config(const PrintConfig& config, GCodeFlavor flavor);
         void set_status_monitor(Print::StatusMonitor* print) { m_status_monitor = print; }
         bgcode::binarize::BinaryData& get_binary_data() { return m_binarizer.get_binary_data(); }
         const bgcode::binarize::BinaryData& get_binary_data() const { return m_binarizer.get_binary_data(); }
@@ -693,6 +757,7 @@ namespace Slic3r {
             return m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Stealth)].enabled;
         }
         void enable_machine_envelope_processing(bool enabled) { m_time_processor.machine_envelope_processing_enabled = enabled; }
+        // Reset processor and result state before reading a new G-code stream.
         void reset();
 
         const GCodeProcessorResult& get_result() const { return m_result; }
@@ -738,7 +803,7 @@ namespace Slic3r {
         void process_ascii_file(const std::string& filename, std::function<void()> cancel_callback = nullptr);
         void process_binary_file(const std::string& filename, std::function<void()> cancel_callback = nullptr);
 
-        // Process tags embedded into comments
+        // Interpret one embedded comment tag and update processor state.
         void process_tags(const std::string_view comment, bool producers_enabled);
         bool process_producers_tags(const std::string_view comment);
         bool process_prusaslicer_tags(const std::string_view comment);
@@ -758,6 +823,7 @@ namespace Slic3r {
             G1,
             G2G3,
         };
+        // Process borrowed axis/feed values and append any resulting movement vertex.
         void process_G1(const std::array<std::optional<double>, 4>& axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt },
             const std::optional<double>& feedrate = std::nullopt, G1DiscretizationOrigin origin = G1DiscretizationOrigin::G1,
             const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt);
@@ -867,15 +933,26 @@ namespace Slic3r {
         // Processes T line (Select Tool)
         void process_T(const GCodeReader::GCodeLine& line);
         void process_T(const std::string_view command);
-        void process_toolchange(uint16_t command_id);
+        void process_toolchange(extruder_index_t command_id);
         void process_klipper_ACTIVATE_EXTRUDER(const GCodeReader::GCodeLine& line);
 
         // post process the file with the given filename to:
         // 1) add remaining time lines M73 and update moves' gcode ids accordingly
         // 2) update used filament data
+        // Rewrite output metadata using measured timing and filament totals.
         void post_process();
 
+        // Store one movement vertex from the current machine state.
         void store_move_vertex(EMoveType type, bool internal_only = false);
+
+        // Return the current layer id capped to MoveVertex's uint16 range.
+        uint16_t current_viewer_layer_id() const;
+        // Record the current layer's MAX_LAYER_HEIGHT tag as its authoritative height.
+        void set_layer_max_height_tag(float height);
+        // Raise an untagged current layer to the known height of an extrusion.
+        void raise_layer_max_height(float extrusion_height);
+        // Return a marker layer's tag height, or its supplied fallback when untagged.
+        float marker_height(uint16_t layer_id, float fallback) const;
 
         void set_extrusion_role(GCodeExtrusionRole role);
 
@@ -890,9 +967,9 @@ namespace Slic3r {
         void  set_acceleration(PrintEstimatedStatistics::ETimeMode mode, float value);
         float get_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode) const;
         void  set_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode, float value);
-        float get_filament_load_time(size_t extruder_id);
-        float get_filament_unload_time(size_t extruder_id);
-        void  set_extruder_temp(float new_temp, size_t extruder_id);
+        float get_filament_load_time(extruder_index_t extruder_id);
+        float get_filament_unload_time(extruder_index_t extruder_id);
+        void  set_extruder_temp(float new_temp, extruder_index_t extruder_id);
         void  move_next_layer_id();
 
         void process_custom_gcode_time(CustomGCode::Type code);

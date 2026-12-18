@@ -7,10 +7,10 @@ on:
 
 jobs:
   build_dep:
-    runs-on: macos-13
+    runs-on: macos-15-intel
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: New cmake
       run: cmake --version
     - name: Setup cmake
@@ -34,24 +34,26 @@ jobs:
         make
         sudo make install
         automake --version
+    - name: Install makeinfo
+      run: brew install texinfo
     - name: mkdir in deps
       run: mkdir deps/build
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
-        key: macos_intel_debug_2.7
+        key: macos-15.0-x86_64-Debug-3.0.0
         path: deps/build/destdir
     - if: steps.cache-action.outputs.cache-hit != 'true'
       name: build deps if new cache
-      run: ./BuildMacOS.sh -bd
+      run: ./BuildMacOS.sh -bxd
 
   build:
-    runs-on: macos-13
+    runs-on: macos-15-intel
     needs: build_dep
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: New cmake
       run: cmake --version
     - name: Setup cmake
@@ -60,6 +62,10 @@ jobs:
         cmake-version: "3.31.x"
     - name: Use cmake
       run: cmake --version
+    - name: Install Autoconf
+      run: |
+        brew update
+        brew install autoconf
     - name: check autoconf version
       run: autoconf --version
     - name: update automake for mpfr
@@ -71,21 +77,23 @@ jobs:
         make
         sudo make install
         automake --version
+    - name: Install makeinfo
+      run: brew install texinfo
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
-        key: macos_intel_debug_2.7
+        key: macos-15.0-x86_64-Debug-3.0.0
         path: deps/build/destdir
     - name: build slicer
-      run: ./BuildMacOS.sh -bsiv
+      run: ./BuildMacOS.sh -bxsiv
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: debug_${{ github.event.repository.name }}-macOS-intel.tgz
-        path: build/${{ github.event.repository.name }}-macOS-intel.tgz
+        path: build/Slic3r-macOS-intel.tgz
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: debug_${{ github.event.repository.name }}-macOS-intel.dmg
-        path: build/${{ github.event.repository.name }}-macOS-intel.dmg
+        path: build/Slic3r-macOS-intel.dmg

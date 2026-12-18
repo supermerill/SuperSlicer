@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Tomáš Mészáros @tamasmeszaros
 ///|/ Copyright (c) 2019 Jason Tibbitts @jasontibbitts
 ///|/
@@ -6,37 +7,40 @@
 ///|/ Copyright (c) Slic3r 2012 - 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include <limits>
-#include <cstring>
-#include <map>
-#include <string>
-#include <expat.h>
-
-#include <boost/nowide/cstdio.hpp>
-
-#include "../libslic3r.h"
-#include "../Exception.hpp"
-#include "../Model.hpp"
-#include "../GCode.hpp"
-#include "../PrintConfig.hpp"
-#include "../Utils.hpp"
-#include "../I18N.hpp"
-#include "../Geometry.hpp"
-#include "../CustomGCode.hpp"
-#include "../LocalesUtils.hpp"
 
 #include "AMF.hpp"
 
+#include <cassert>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <string>
+
+#include <boost/algorithm/string.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/log/trivial.hpp>
+#include <boost/nowide/cstdio.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
-namespace pt = boost::property_tree;
 
-#include <boost/filesystem/operations.hpp>
-#include <boost/algorithm/string.hpp>
-#include <boost/log/trivial.hpp>
-#include <boost/nowide/fstream.hpp>
-#include "miniz_extension.hpp"
+#include <expat.h>
+
+#include "libslic3r/CustomGCode.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/I18N.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
+
+namespace pt = boost::property_tree;
 
 #if 0
 // Enable debugging and assert in this file.
@@ -44,8 +48,6 @@ namespace pt = boost::property_tree;
 #define _DEBUG
 #undef NDEBUG
 #endif
-
-#include <cassert>
 
 // VERSION NUMBERS
 // 0 : .amf, .amf.xml and .zip.amf files saved by older slic3r. No version definition in them.
@@ -62,6 +64,8 @@ const unsigned int VERSION_AMF_COMPATIBLE = 3;
 const char* SLIC3RPE_AMF_VERSION = "slic3rpe_amf_version";
 
 const char* SLIC3R_CONFIG_TYPE = "slic3rpe_config";
+// Metadata type of the profile sections. It is compared exactly: it must not start with SLIC3R_CONFIG_TYPE, which is compared as a prefix.
+const char* SLIC3R_PROFILES_TYPE = "slic3r_profiles";
 
 namespace Slic3r
 {
@@ -69,11 +73,12 @@ namespace Slic3r
 
 struct AMFParserContext
 {
-    AMFParserContext(XML_Parser parser, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model) :
+    AMFParserContext(XML_Parser parser, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, std::string* profile_sections = nullptr) :
         m_parser(parser),
         m_model(*model), 
         m_config(config),
-        m_config_substitutions(config_substitutions)
+        m_config_substitutions(config_substitutions),
+        m_profile_sections(profile_sections)
     {
         m_path.reserve(12);
     }
@@ -134,9 +139,7 @@ struct AMFParserContext
     static const char* get_not_null_attribute(const char** atts, const char* id) {
         const char* str = get_attribute(atts, id);
         if (str == nullptr) {
-            char error_buf[1024];
-            ::sprintf(error_buf, "Error, missing tag %s", id);
-            throw Slic3r::FileIOError(error_buf);
+            throw Slic3r::FileIOError("Error, missing tag " + std::string(id));
         }
         return str;
     }
@@ -276,6 +279,8 @@ struct AMFParserContext
     DynamicPrintConfig      *m_config { nullptr };
     // Config substitution rules and collected config substitution log.
     ConfigSubstitutionContext *m_config_substitutions { nullptr };
+    // Receives the text of the profile sections metadata, if the file has it.
+    std::string             *m_profile_sections { nullptr };
 
 private:
     AMFParserContext& operator=(AMFParserContext&);
@@ -312,7 +317,7 @@ void AMFParserContext::startElement(const char *name, const char **atts)
 				assert(m_object_vertices.empty());
                 m_object = m_model.add_object();
                 m_object->name = std::string(object_id);
-                m_object_instances_map[object_id].idx = int(m_model.objects.size())-1;
+                m_object_instances_map[object_id].idx = int(m_model.objects().size()) - 1;
                 node_type_new = NODE_TYPE_OBJECT;
             }
         }
@@ -678,8 +683,8 @@ void AMFParserContext::endElement(const char * /* name */)
             m_volume->source.transform = Slic3r::Geometry::Transformation(m_volume_transform);
 
         if (m_volume->source.input_file.empty()) {
-            m_volume->source.object_idx = (int)m_model.objects.size() - 1;
-            m_volume->source.volume_idx = (int)m_model.objects.back()->volumes.size() - 1;
+            m_volume->source.object_idx = (int)m_model.objects().size() - 1;
+            m_volume->source.volume_idx = (int)m_model.objects().back().volumes.size() - 1;
             m_volume->center_geometry_after_creation();
         }
         else
@@ -715,7 +720,7 @@ void AMFParserContext::endElement(const char * /* name */)
         CustomGCode::Type type  = static_cast<CustomGCode::Type>(atoi(m_value[3].c_str()));
         const std::string& extra= m_value[4];
 
-        m_model.custom_gcode_per_print_z.gcodes.push_back(CustomGCode::Item{print_z, type, extruder, color, extra});
+        m_model.custom_gcode_per_print_z.gcodes.push_back(CustomGCode::Item{scale_to_layer_coord(print_z), type, extruder, color, extra});
 
         for (std::string& val: m_value)
             val.clear();
@@ -745,9 +750,12 @@ void AMFParserContext::endElement(const char * /* name */)
             ConfigBase::load_from_gcode_string_legacy(*m_config, std::move(m_value[1].c_str()), *m_config_substitutions);
             //deserialize_maybe_from_prusa(ConfigBase::load_gcode_string_legacy(m_value[1].c_str()), *m_config, *config_substitutions, true, true);
         }
+        else if (m_profile_sections != nullptr && m_value[0] == SLIC3R_PROFILES_TYPE) {
+            *m_profile_sections = m_value[1];
+        }
         else if (strncmp(m_value[0].c_str(), "slic3r.", 7) == 0) {
             const char *key = m_value[0].c_str() + 7;
-            if (print_config_def.options.find(key) != print_config_def.options.end()) {
+            if (PrintConfigDef::instance().options.find(key) != PrintConfigDef::instance().options.end()) {
                 ModelConfig *config = nullptr;
                 if (m_path.size() == 3) {
                     if (m_path[1] == NODE_TYPE_MATERIAL && m_material)
@@ -896,7 +904,7 @@ void AMFParserContext::endDocument()
         }
         for (const Instance &instance : object.second.instances)
             if (instance.anything_set()) {
-                ModelInstance *mi = m_model.objects[object.second.idx]->add_instance();
+                ModelInstance *mi = m_model.objects()[object.second.idx].add_instance();
                 mi->set_offset(Vec3d(instance.deltax_set ? (double)instance.deltax : 0.0, instance.deltay_set ? (double)instance.deltay : 0.0, instance.deltaz_set ? (double)instance.deltaz : 0.0));
                 mi->set_rotation(Vec3d(instance.rx_set ? (double)instance.rx : 0.0, instance.ry_set ? (double)instance.ry : 0.0, instance.rz_set ? (double)instance.rz : 0.0));
                 mi->set_scaling_factor(Vec3d(instance.scalex_set ? (double)instance.scalex : 1.0, instance.scaley_set ? (double)instance.scaley : 1.0, instance.scalez_set ? (double)instance.scalez : 1.0));
@@ -907,7 +915,7 @@ void AMFParserContext::endDocument()
 }
 
 // Load an AMF file into a provided model.
-bool load_amf_file(const char *path, DynamicPrintConfig *config, ConfigSubstitutionContext *config_substitutions, Model *model)
+bool load_amf_file(const char *path, DynamicPrintConfig *config, ConfigSubstitutionContext *config_substitutions, Model *model, std::string *profile_sections)
 {
     if ((path == nullptr) || (model == nullptr))
         return false;
@@ -924,7 +932,7 @@ bool load_amf_file(const char *path, DynamicPrintConfig *config, ConfigSubstitut
         return false;
     }
 
-    AMFParserContext ctx(parser, config, config_substitutions, model);
+    AMFParserContext ctx(parser, config, config_substitutions, model, profile_sections);
     XML_SetUserData(parser, (void*)&ctx);
     XML_SetElementHandler(parser, AMFParserContext::startElement, AMFParserContext::endElement);
     XML_SetCharacterDataHandler(parser, AMFParserContext::characters);
@@ -954,7 +962,8 @@ bool load_amf_file(const char *path, DynamicPrintConfig *config, ConfigSubstitut
     if (result)
         ctx.endDocument();
 
-    for (ModelObject* o : model->objects) {
+    for (ModelObject &object : model->objects()) {
+        ModelObject *o = &object;
         unsigned int counter = 0;
         for (ModelVolume* v : o->volumes) {
             ++counter;
@@ -971,7 +980,7 @@ bool load_amf_file(const char *path, DynamicPrintConfig *config, ConfigSubstitut
     return result;
 }
 
-bool extract_model_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, bool check_version)
+bool extract_model_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, bool check_version, std::string* profile_sections)
 {
     if (stat.m_uncomp_size == 0)
     {
@@ -987,7 +996,7 @@ bool extract_model_from_archive(mz_zip_archive& archive, const mz_zip_archive_fi
         return false;
     }
 
-    AMFParserContext ctx(parser, config, config_substitutions, model);
+    AMFParserContext ctx(parser, config, config_substitutions, model, profile_sections);
     XML_SetUserData(parser, (void*)&ctx);
     XML_SetElementHandler(parser, AMFParserContext::startElement, AMFParserContext::endElement);
     XML_SetCharacterDataHandler(parser, AMFParserContext::characters);
@@ -1011,9 +1020,10 @@ bool extract_model_from_archive(mz_zip_archive& archive, const mz_zip_archive_fi
             CallbackData* data = (CallbackData*)pOpaque;
             if (!XML_Parse(data->parser, (const char*)pBuf, (int)n, (file_ofs + n == data->stat.m_uncomp_size) ? 1 : 0) || data->ctx.error())
             {
-                char error_buf[1024];
-                ::sprintf(error_buf, "Error (%s) while parsing '%s' at line %d", data->ctx.error_message(), data->stat.m_filename, (int)XML_GetCurrentLineNumber(data->parser));
-                throw Slic3r::FileIOError(error_buf);
+                std::string error_msg = "Error (" + std::string(data->ctx.error_message()) + 
+                                       ") while parsing '" + std::string(data->stat.m_filename) + 
+                                       "' at line " + std::to_string((int)XML_GetCurrentLineNumber(data->parser));
+                throw Slic3r::FileIOError(error_msg);
             }
 
             return n;
@@ -1047,7 +1057,7 @@ bool extract_model_from_archive(mz_zip_archive& archive, const mz_zip_archive_fi
 }
 
 // Load an AMF archive into a provided model.
-bool load_amf_archive(const char* path, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, bool check_version)
+bool load_amf_archive(const char* path, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, bool check_version, std::string* profile_sections)
 {
     if ((path == nullptr) || (model == nullptr))
         return false;
@@ -1073,7 +1083,7 @@ bool load_amf_archive(const char* path, DynamicPrintConfig* config, ConfigSubsti
             {
                 try
                 {
-                    if (!extract_model_from_archive(archive, stat, config, config_substitutions, model, check_version))
+                    if (!extract_model_from_archive(archive, stat, config, config_substitutions, model, check_version, profile_sections))
                     {
                         close_zip_reader(&archive);
                         BOOST_LOG_TRIVIAL(error) << "Archive does not contain a valid model";
@@ -1105,23 +1115,28 @@ bool load_amf_archive(const char* path, DynamicPrintConfig* config, ConfigSubsti
 
     close_zip_reader(&archive);
 
-    for (ModelObject *o : model->objects)
+    for (ModelObject &object : model->objects()) {
+        ModelObject *o = &object;
         for (ModelVolume *v : o->volumes)
             if (v->source.input_file.empty())
                 v->source.input_file = path;
+    }
 
     return true;
 }
 
 // Load an AMF file into a provided model.
 // If config is not a null pointer, updates it if the amf file/archive contains config data
-bool load_amf(const char* path, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, bool check_version)
+// If profile_sections is not a null pointer, receives the profile sections text if the file contains it.
+bool load_amf(const char* path, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, bool check_version, std::string* profile_sections)
 {
     CNumericLocalesSetter locales_setter; // use "C" locales and point as a decimal separator
 
+    const size_t first_object = model->objects().size();
+    bool loaded = false;
     if (boost::iends_with(path, ".amf.xml"))
         // backward compatibility with older slic3r output
-        return load_amf_file(path, config, config_substitutions, model);
+        loaded = load_amf_file(path, config, config_substitutions, model, profile_sections);
     else if (boost::iends_with(path, ".amf"))
     {
         boost::nowide::ifstream file(path, boost::nowide::ifstream::binary);
@@ -1132,10 +1147,11 @@ bool load_amf(const char* path, DynamicPrintConfig* config, ConfigSubstitutionCo
         file.read(zip_mask.data(), 2);
         file.close();
 
-        return (zip_mask == "PK") ? load_amf_archive(path, config, config_substitutions, model, check_version) : load_amf_file(path, config, config_substitutions, model);
+        loaded = (zip_mask == "PK") ? load_amf_archive(path, config, config_substitutions, model, check_version, profile_sections) : load_amf_file(path, config, config_substitutions, model, profile_sections);
     }
-    else
-        return false;
+    if (loaded)
+        model->repair_imported_meshes(first_object);
+    return loaded;
 }
 
 bool store_amf(std::string &path, Model *model, const DynamicPrintConfig *config, OptionStoreAmf options)
@@ -1166,10 +1182,13 @@ bool store_amf(std::string &path, Model *model, const DynamicPrintConfig *config
     if (config && options.export_config)
     {
         std::string str_config = "\n";
+        // The flat configuration carries the keys of the G-code; the preset metadata, refused by the G-code, is in the profile sections.
         for (const std::string &key : config->keys())
-            if (key != "compatible_printers")
+            if (config->writes_key(key, ConfigWriteTarget::GCode))
                 str_config += "; " + key + " = " + config->opt_serialize(key) + "\n";
         stream << "<metadata type=\"" << SLIC3R_CONFIG_TYPE << "\">" << xml_escape(str_config) << "</metadata>\n";
+        if (!options.profile_sections.empty())
+            stream << "<metadata type=\"" << SLIC3R_PROFILES_TYPE << "\">" << xml_escape(options.profile_sections) << "</metadata>\n";
     }
 
     for (const auto &material : model->materials) {
@@ -1184,8 +1203,8 @@ bool store_amf(std::string &path, Model *model, const DynamicPrintConfig *config
         stream << "  </material>\n";
     }
     std::string instances;
-    for (size_t object_id = 0; object_id < model->objects.size(); ++ object_id) {
-        ModelObject *object = model->objects[object_id];
+    for (size_t object_id = 0; object_id < model->objects().size(); ++ object_id) {
+        ModelObject *object = &model->objects()[object_id];
         stream << "  <object id=\"" << object_id << "\">\n";
         if (options.export_modifiers)
             for (const std::string &key : object->config.keys())
@@ -1354,7 +1373,7 @@ bool store_amf(std::string &path, Model *model, const DynamicPrintConfig *config
         {
             pt::ptree& code_tree = main_tree.add("code", "");
             // store custom_gcode_per_print_z gcodes information 
-            code_tree.put("<xmlattr>.print_z"   , code.print_z  );
+            code_tree.put("<xmlattr>.print_z"   , unscaled(code.print_z_)  );
             code_tree.put("<xmlattr>.type"      , static_cast<int>(code.type));
             code_tree.put("<xmlattr>.extruder"  , code.extruder );
             code_tree.put("<xmlattr>.info"      , code.color    );

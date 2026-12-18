@@ -8,6 +8,8 @@
 #include "NFP.hpp"
 #include "CircularEdgeIterator.hpp"
 
+#include "libslic3r/PointUtils.hpp"
+
 #include "NFPConcave_Tesselate.hpp"
 
 #if !defined(_MSC_VER) && defined(__SIZEOF_INT128__) && !defined(__APPLE__)
@@ -112,10 +114,11 @@ ExPolygons ifp_convex(const arr2::RectangleBed &obed, const Polygon &convexpoly)
     auto bedMaxx = bedbb.max.x();
     auto bedMaxy = bedbb.max.y();
 
-    Polygon innerNfp{ Point{bedMinx + leftOffset, bedMaxy + topOffset},
-                      Point{bedMaxx + rightOffset, bedMaxy + topOffset},
+    // ExPolygon requires a counterclockwise outer contour.
+    Polygon innerNfp{ Point{bedMinx + leftOffset, bedMiny + bottomOffset},
                       Point{bedMaxx + rightOffset, bedMiny + bottomOffset},
-                      Point{bedMinx + leftOffset, bedMiny + bottomOffset} };
+                      Point{bedMaxx + rightOffset, bedMaxy + topOffset},
+                      Point{bedMinx + leftOffset, bedMaxy + topOffset} };
 
     if (sheight <= boxHeight && swidth <= boxWidth)
         ret.contour = std::move(innerNfp);
@@ -164,7 +167,7 @@ ExPolygons ifp_convex(const arr2::CircleBed &bed, const Polygon &convexpoly)
 ExPolygons ifp_convex(const arr2::IrregularBed &bed, const Polygon &convexpoly)
 {
     auto bb = get_extents(bed.poly);
-    bb.offset(scaled(1.));
+    bb.offset(scale_i(1.));
 
     Polygon rect = arr2::to_rectangle(bb);
 
@@ -180,15 +183,11 @@ ExPolygons ifp_convex(const arr2::IrregularBed &bed, const Polygon &convexpoly)
 
     ifp = union_(ifp);
 
-    Polygons ret;
-
-    std::copy_if(ifp.begin(), ifp.end(), std::back_inserter(ret),
-                 [](const Polygon &p) { return p.is_clockwise(); });
-
-    for (Polygon &p : ret)
-        std::reverse(p.begin(), p.end());
-
-    return to_expolygons(ret);
+    // ifp marks forbidden positions of the part's reference vertex where the part overlaps rect minus the bed.
+    // The vertex must fit on the bed with the part, so the bed minus ifp is the inner-fit polygon.
+    // This subtraction excludes any forbidden island a bed hole creates among otherwise valid positions.
+    // diff_ex removes small areas with the same tolerance calculate_nfp() applies next, adding no new tolerance.
+    return diff_ex(bed.poly, ifp);
 }
 
 Vec2crd reference_vertex(const Polygon &poly)

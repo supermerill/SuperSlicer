@@ -1,3 +1,8 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_EditGCodeDialog_hpp_
 #define slic3r_EditGCodeDialog_hpp_
 
@@ -5,11 +10,10 @@
 
 #include <wx/gdicmn.h>
 
+#include "libslic3r/Config/PrintConfig.hpp"
+
 #include "GUI_Utils.hpp"
 #include "wxExtensions.hpp"
-#include "libslic3r/Preset.hpp"
-#include "libslic3r/PrintConfig.hpp"
-
 class wxListBox;
 class wxTextCtrl;
 class ScalableButton;
@@ -58,6 +62,8 @@ protected:
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_sys_color_changed() override;
 
+    // Display the borrowed event's selected setting description, preferring global read-only definitions over preset/script definitions.
+    // Preserve verbatim text and leave the tooltip unchanged for missing rows; no setting ownership is transferred.
     void selection_changed(wxDataViewEvent& evt);
 };
 

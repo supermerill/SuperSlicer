@@ -1,11 +1,25 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef BBS_3MF_hpp_
 #define BBS_3MF_hpp_
 
-#include "../PrintConfig.hpp"
-#include "../GCode/ThumbnailData.hpp"
+#include <functional>
+#include <iosfwd>
+#include <map>
+#include <set>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+
 //#include "libslic3r/ProjectTask.hpp"
 //#include "libslic3r/GCode/GCodeProcessor.hpp"
-#include <functional>
 
 namespace Slic3r {
 class Model;

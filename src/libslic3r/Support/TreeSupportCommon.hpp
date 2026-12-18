@@ -1,7 +1,13 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#ifndef slic3r_TreeSupportCommon_hpp
+#define slic3r_TreeSupportCommon_hpp
+
 // Tree supports by Thomas Rahm, losely based on Tree Supports by CuraEngine.
 // Original source of Thomas Rahm's tree supports:
 // https://github.com/ThomasRahm/CuraEngine
@@ -10,11 +16,9 @@
 // Copyright (c) 2021 Ultimaker B.V.
 // CuraEngine is released under the terms of the AGPLv3 or higher.
 
-#ifndef slic3r_TreeSupportCommon_hpp
-#define slic3r_TreeSupportCommon_hpp
 
-#include "../libslic3r.h"
-#include "../Polygon.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Polygon.hpp"
 #include "SupportCommon.hpp"
 
 #include <string_view>
@@ -45,16 +49,16 @@ struct TreeSupportMeshGroupSettings {
 /*********************************************************************/
 /* Print parameters, not support specific:                           */
 /*********************************************************************/
-    coord_t                         layer_height                            { scaled<coord_t>(0.15) };
+    coord_t                         layer_height                            { scale_i(0.15) };
     // Maximum Deviation (meshfix_maximum_deviation)
     // The maximum deviation allowed when reducing the resolution for the Maximum Resolution setting. If you increase this, 
     // the print will be less accurate, but the g-code will be smaller. Maximum Deviation is a limit for Maximum Resolution, 
     // so if the two conflict the Maximum Deviation will always be held true.
-    coord_t                         resolution                              { scaled<coord_t>(0.025) };
+    coord_t                         resolution                              { scale_i(0.025) };
     // Minimum Feature Size (aka minimum line width) - Arachne specific
     // Minimum thickness of thin features. Model features that are thinner than this value will not be printed, while features thicker 
     // than the Minimum Feature Size will be widened to the Minimum Wall Line Width.
-    coord_t                         min_feature_size                        { scaled<coord_t>(0.1) };
+    coord_t                         min_feature_size                        { scale_i(0.1) };
 
 /*********************************************************************/
 /* General support parameters:                                       */
@@ -65,34 +69,34 @@ struct TreeSupportMeshGroupSettings {
     double                          support_angle                           { 50. * M_PI / 180. };
     // Support Line Width
     // Width of a single support structure line.
-    coord_t                         support_line_width                      { scaled<coord_t>(0.4) };
+    coord_t                         support_line_width                      { scale_i(0.4) };
     // Support Roof Line Width: Width of a single support roof line.
-    coord_t                         support_roof_line_width                 { scaled<coord_t>(0.4) };
+    coord_t                         support_roof_line_width                 { scale_i(0.4) };
     // Enable Support Floor (aka bottom interfaces)
     // Generate a dense slab of material between the bottom of the support and the model. This will create a skin between the model and support.
     bool                            support_bottom_enable                   { false };
     // Support Floor Thickness
     // The thickness of the support floors. This controls the number of dense layers that are printed on top of places of a model on which support rests.
-    coord_t                         support_bottom_height                   { scaled<coord_t>(1.) };
+    coord_t                         support_bottom_height                   { scale_i(1.) };
     bool                            support_material_buildplate_only        { false };
     // Support X/Y Distance
     // Distance of the support structure from the print in the X/Y directions.
     // minimum: 0, maximum warning: 1.5 * machine_nozzle_tip_outer_diameter
-    coord_t                         support_xy_distance                     { scaled<coord_t>(0.7) };
+    coord_t                         support_xy_distance                     { scale_i(0.7) };
     // Minimum Support X/Y Distance
     // Distance of the support structure from the overhang in the X/Y directions.
     // minimum_value: 0,  minimum warning": support_xy_distance - support_line_width * 2, maximum warning: support_xy_distance
-    coord_t                         support_xy_distance_overhang            { scaled<coord_t>(0.2) };
+    coord_t                         support_xy_distance_overhang            { scale_i(0.2) };
     // Support Top Distance
     // Distance from the top of the support to the print.
-    coord_t                         support_top_distance                    { scaled<coord_t>(0.1) };
+    coord_t                         support_top_distance                    { scale_i(0.1) };
     // Support Bottom Distance
     // Distance from the print to the bottom of the support.
-    coord_t                         support_bottom_distance                 { scaled<coord_t>(0.1) };
+    coord_t                         support_bottom_distance                 { scale_i(0.1) };
     //FIXME likely not needed, optimization for clipping of interface layers
     // When checking where there's model above and below the support, take steps of the given height. Lower values will slice slower, while higher values 
     // may cause normal support to be printed in some places where there should have been support interface.
-    coord_t                         support_interface_skip_height           { scaled<coord_t>(0.3) };
+    coord_t                         support_interface_skip_height           { scale_i(0.3) };
     // Support Infill Line Directions
     // A list of integer line directions to use. Elements from the list are used sequentially as the layers progress and when the end 
     // of the list is reached, it starts at the beginning again. The list items are separated by commas and the whole list is contained 
@@ -108,7 +112,7 @@ struct TreeSupportMeshGroupSettings {
     coord_t                         support_floor_layers                    { 2 };
     // Minimum Support Roof Area
     // Minimum area size for the roofs of the support. Polygons which have an area smaller than this value will be printed as normal support.
-    double                          minimum_roof_area                       { scaled<double>(scaled<double>(1.)) };
+    double                          minimum_roof_area                       { scale_d(scale_d(1.)) };
     // A list of integer line directions to use. Elements from the list are used sequentially as the layers progress 
     // and when the end of the list is reached, it starts at the beginning again. The list items are separated
     // by commas and the whole list is contained in square brackets. Default is an empty list which means
@@ -122,10 +126,10 @@ struct TreeSupportMeshGroupSettings {
     SupportMaterialPattern          support_pattern                         { smpRectilinear };
     // Support Line Distance
     // Distance between the printed support structure lines. This setting is calculated by the support density.
-    coord_t                         support_line_spacing                    { scaled<coord_t>(2.66 - 0.4) };
+    coord_t                         support_line_spacing                    { scale_i(2.66 - 0.4) };
     // Support Floor Horizontal Expansion
     // Amount of offset applied to the floors of the support.
-    coord_t                         support_bottom_offset                   { scaled<coord_t>(0.) };
+    coord_t                         support_bottom_offset                   { scale_i(0.) };
     // Support Wall Line Count
     // The number of walls with which to surround support infill. Adding a wall can make support print more reliably 
     // and can support overhangs better, but increases print time and material used.
@@ -133,16 +137,16 @@ struct TreeSupportMeshGroupSettings {
     int                             support_wall_count                      { 1 };
     // Support Roof Line Distance
     // Distance between the printed support roof lines. This setting is calculated by the Support Roof Density, but can be adjusted separately.
-    coord_t                         support_roof_line_distance              { scaled<coord_t>(0.4) };
+    coord_t                         support_roof_line_distance              { scale_i(0.4) };
     // Minimum Support Area
     // Minimum area size for support polygons. Polygons which have an area smaller than this value will not be generated.
-    coord_t                         minimum_support_area                    { scaled<coord_t>(0.) };
+    coord_t                         minimum_support_area                    { scale_i(0.) };
     // Minimum Support Floor Area
     // Minimum area size for the floors of the support. Polygons which have an area smaller than this value will be printed as normal support.
-    coord_t                         minimum_bottom_area                     { scaled<coord_t>(1.0) };
+    coord_t                         minimum_bottom_area                     { scale_i(1.0) };
     // Support Horizontal Expansion
     // Amount of offset applied to all support polygons in each layer. Positive values can smooth out the support areas and result in more sturdy support.
-    coord_t                         support_offset                          { scaled<coord_t>(0.) };
+    coord_t                         support_offset                          { scale_i(0.) };
 
 /*********************************************************************/
 /* Parameters for the Cura tree supports implementation:             */
@@ -160,11 +164,11 @@ struct TreeSupportMeshGroupSettings {
     // Tree Support Branch Distance
     // How far apart the branches need to be when they touch the model. Making this distance small will cause 
     // the tree support to touch the model at more points, causing better overhang but making support harder to remove.
-    coord_t                         support_tree_branch_distance            { scaled<coord_t>(1.) };
+    coord_t                         support_tree_branch_distance            { scale_i(1.) };
     // Tree Support Branch Diameter
     // The diameter of the thinnest branches of tree support. Thicker branches are more sturdy. Branches towards the base will be thicker than this.
     // minimum: 0.001, minimum warning: support_line_width * 2
-    coord_t                         support_tree_branch_diameter            { scaled<coord_t>(2.) };
+    coord_t                         support_tree_branch_diameter            { scale_i(2.) };
 
 /*********************************************************************/
 /* Parameters new to the Thomas Rahm's tree supports implementation: */
@@ -178,15 +182,15 @@ struct TreeSupportMeshGroupSettings {
     // The most the diameter of a branch that has to connect to the model may increase by merging with branches that could reach the buildplate.
     // Increasing this reduces print time, but increases the area of support that rests on model
     // minimum: 0
-    coord_t                         support_tree_max_diameter_increase_by_merges_when_support_to_model { scaled<coord_t>(1.0) };
+    coord_t                         support_tree_max_diameter_increase_by_merges_when_support_to_model { scale_i(1.0) };
     // Tree Support Minimum Height To Model
     // How tall a branch has to be if it is placed on the model. Prevents small blobs of support. This setting is ignored when a branch is supporting a support roof.
     // minimum: 0, maximum warning: 5
-    coord_t                         support_tree_min_height_to_model        { scaled<coord_t>(1.0) };
+    coord_t                         support_tree_min_height_to_model        { scale_i(1.0) };
     // Tree Support Inital Layer Diameter
     // Diameter every branch tries to achieve when reaching the buildplate. Improves bed adhesion.
     // minimum: 0, maximum warning: 20
-    coord_t                         support_tree_bp_diameter                { scaled<coord_t>(7.5) };
+    coord_t                         support_tree_bp_diameter                { scale_i(7.5) };
     // Tree Support Branch Density
     // Adjusts the density of the support structure used to generate the tips of the branches. A higher value results in better overhangs,
     // but the supports are harder to remove. Use Support Roof for very high values or ensure support density is similarly high at the top.
@@ -199,7 +203,7 @@ struct TreeSupportMeshGroupSettings {
     // Tree Support Tip Diameter
     // The diameter of the top of the tip of the branches of tree support.
     // minimum: min_wall_line_width, minimum warning: min_wall_line_width+0.05, maximum_value: support_tree_branch_diameter, value: support_line_width
-    coord_t                         support_tree_tip_diameter               { scaled<coord_t>(0.4) };
+    coord_t                         support_tree_tip_diameter               { scale_i(0.4) };
 
     // Support Interface Priority
     // How support interface and support will interact when they overlap. Currently only implemented for support roof.
@@ -452,15 +456,17 @@ private:
 
 static constexpr const bool polygons_strictly_simple = false;
 
-static constexpr const auto tiny_area_threshold = sqr(scaled<double>(0.001));
+static constexpr const auto tiny_area_threshold = sqr(scale_d(0.001));
 
 void tree_supports_show_error(std::string_view message, bool critical);
 
-inline double layer_z(const SlicingParameters &slicing_params, const TreeSupportSettings &config, const size_t layer_idx)
+inline double layer_z_mm(const SlicingParameters &slicing_params, const TreeSupportSettings &config, const size_t layer_idx)
 {
-    return layer_idx >= config.raft_layers.size() ? 
+    double layer_z_mm = layer_idx >= config.raft_layers.size() ? 
         slicing_params.object_print_z_min + slicing_params.first_object_layer_height + (layer_idx - config.raft_layers.size()) * slicing_params.layer_height :
         config.raft_layers[layer_idx];
+
+    return layer_z_mm;
 }
 // Lowest collision layer
 inline LayerIndex layer_idx_ceil(const SlicingParameters &slicing_params, const TreeSupportSettings &config, const double z)
@@ -483,9 +489,10 @@ inline SupportGeneratorLayer& layer_initialize(
     const TreeSupportSettings &config, 
     const size_t               layer_idx)
 {
-    layer_new.print_z  = layer_z(slicing_params, config, layer_idx);
-    layer_new.bottom_z = layer_idx > 0 ? layer_z(slicing_params, config, layer_idx - 1) : 0;
-    layer_new.height   = layer_new.print_z - layer_new.bottom_z;
+    layer_new.set_scaled_print_z(scale_to_layer_coord(layer_z_mm(slicing_params, config, layer_idx)));
+    layer_new.set_scaled_bottom_z(
+        layer_idx > 0 ? scale_to_layer_coord(layer_z_mm(slicing_params, config, layer_idx - 1)) : 0);
+    layer_new.set_scaled_height(layer_new.scaled_print_z() - layer_new.scaled_bottom_z());
     return layer_new;
 }
 

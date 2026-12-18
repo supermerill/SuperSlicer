@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas
 ///|/
 ///|/ ported from lib/Slic3r/Fill/Concentric.pm:
@@ -6,19 +7,69 @@
 ///|/ Copyright (c) 2012 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../ClipperUtils.hpp"
-#include "../EdgeGrid.hpp"
-#include "../ExPolygon.hpp"
-#include "../Surface.hpp"
-#include "../ExtrusionEntity.hpp"
-#include "../ExtrusionEntityCollection.hpp"
-#include "../Geometry/MedialAxis.hpp"
-#include "Arachne/WallToolPaths.hpp"
 
 #include "FillConcentric.hpp"
 
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/EdgeGrid.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityVisitors.hpp"
+#include "libslic3r/Geometry/MedialAxis.hpp"
+#include "libslic3r/Surface.hpp"
+
+#include "Arachne/WallToolPaths.hpp"
+
+/* Supply native concentric fill as centerlines or owned extrusion trees.
+   Repeated offsets create shells; nesting associates each shell with its parent
+   before the next gap-fill pass. Generic fixed groups retain those dependencies,
+   while separate branches remain sortable. Ring leaves own their flow values.
+   MedialAxis supplies gap-fill geometry and the combined output is corrected
+   for the requested volume before ownership passes to the caller.
+
+       _fill_surface_single(): offset and connect centerlines
+       fill_surface_extrusion()
+           |-- derive shells and gaps from the input surface
+           |-- append_concentric_loop(): emit exactly closed owned rings
+           |-- Geometry::thin_variable_width(): fill narrow gaps
+           `-- correct flow on the combined tree and release owned output
+*/
+
 namespace Slic3r {
+
+namespace {
+
+// Read optional plugin-owned region settings, falling back when their provider is disabled.
+double fill_region_option_effective_value(const PrintRegionConfig *config, const char *key, double fallback);
+
+// Consume a valid polygon into an exactly closed generic ring with leaf-local flow.
+void append_concentric_loop(ExtrusionEntity &storage, ExtrusionRole role, const FillParams &params, Polygon &polygon);
+
+double fill_region_option_effective_value(const PrintRegionConfig *config, const char *key, double fallback)
+{
+    const ConfigOption *option = config != nullptr ? config->option(key) : nullptr;
+    return option != nullptr ? option->get_effective_value(fallback) : fallback;
+}
+
+void append_concentric_loop(ExtrusionEntity &storage, ExtrusionRole role, const FillParams &params, Polygon &polygon)
+{
+    if (ensure_valid(polygon, params.fill_resolution)) {
+        polygon.make_counter_clockwise();
+        ArcPolyline polyline;
+        polyline.append(std::move(polygon.points));
+        polyline.append(polyline.front());
+        ExtrusionEntityUPtr path = std::make_unique<ExtrusionEntity>(false, std::move(polyline));
+        path->add_property(ExtrusionAttributes{role, ExtrusionFlow{params.flow.mm3_per_mm(),
+            float(params.flow.width()), float(params.flow.height())}});
+        ExtrusionEntity::Children children;
+        children.emplace_back(std::move(path));
+        storage.append_child(std::make_unique<ExtrusionEntity>(std::move(children), false, false, true));
+    }
+}
+
+} // namespace
 
 void
 FillConcentric::init_spacing(coordf_t spacing, const FillParams &params)
@@ -43,15 +94,15 @@ FillConcentric::_fill_surface_single(
     coord_t distance = _line_spacing_for_density(params);
     if (params.density > 0.9999f && !params.dont_adjust) {
         //it's == Slic3r::FillConcentric::_adjust_solid_spacing(bounding_box.size()(0), _line_spacing_for_density(params.density)) because of the init_spacing()
-        distance = scale_t(this->get_spacing());
+        distance = scale_i(this->get_spacing());
     }
 
     Polygons   loops = to_polygons(expolygon);
     ExPolygons last { std::move(expolygon) };
     while (! last.empty()) {
         // offset3 to clean the polygon up to fill_resolution
-        last = offset_ex(offset2_ex(last, -double(distance + scale_(this->get_spacing()) / 2),
-                                    +double(scale_(this->get_spacing()) / 2) + params.fill_resolution / 2),
+        last = offset_ex(offset2_ex(last, -double(distance + scale_d(this->get_spacing()) / 2),
+                                    +double(scale_d(this->get_spacing()) / 2) + params.fill_resolution / 2),
                          -params.fill_resolution / 2);
         append(loops, to_polygons(last));
     }
@@ -59,7 +110,6 @@ FillConcentric::_fill_surface_single(
     // generate paths from the outermost to the innermost, to avoid
     // adhesion problems of the first central tiny loops
     loops = union_pt_chained_outside_in(loops);
-    ensure_valid(loops/*, params.fill_resolution / 10*/);
 
     // split paths using a nearest neighbor search
     size_t iPathFirst = polylines_out.size();
@@ -88,32 +138,24 @@ FillConcentric::_fill_surface_single(
     assert_valid(polylines_out);
 }
 
-void append_loop_into_collection(ExtrusionEntityCollection& storage, ExtrusionRole& good_role, const FillParams& params, Polygon& polygon) {
-    double flow = params.flow.mm3_per_mm();
-    double width = params.flow.width();
-    double height = params.flow.height();
-    if (ensure_valid(polygon, params.fill_resolution)) {
-        //default to ccw
-        polygon.make_counter_clockwise();
-        ExtrusionPath path(ExtrusionAttributes{good_role, ExtrusionFlow{flow, float(width), float(height)}}, false);
-        path.polyline.append(std::move(polygon.points));
-        path.polyline.append(path.polyline.front());
-        storage.append(ExtrusionLoop{ std::move(path) });
-    }
-}
-
 void
-FillConcentricWGapFill::fill_surface_extrusion(
+FillConcentric::fill_surface_extrusion(
     const Surface *surface, 
     const FillParams &params,
     ExtrusionEntitiesPtr &out) const {
 
+    //with or without gapfill?
+    if (!params.add_gap_fill) {
+        //without gapfill, use the normal function
+        return Fill::fill_surface_extrusion(surface, params, out);
+    }
+
     ExtrusionEntitiesPtr out_to_check;
 
     double min_gapfill_area = double(params.flow.scaled_width()) * double(params.flow.scaled_width());
-    if (params.config != nullptr) min_gapfill_area = scale_d(params.config->gap_fill_min_area.get_abs_value(params.flow.width())) * double(params.flow.scaled_width());
+    if (params.config != nullptr) min_gapfill_area = scale_d(fill_region_option_effective_value(params.config, "gap_fill_min_area", params.flow.width())) * double(params.flow.scaled_width());
     // Perform offset. //FIXME: can miss gapfill outside of this first perimeter
-    Slic3r::ExPolygons expp = offset_ex(surface->expolygon, double(scale_(0 - 0.5 * this->get_spacing())));
+    Slic3r::ExPolygons expp = offset_ex(surface->expolygon, scale_d(0 - 0.5 * this->get_spacing()));
     // Create the infills for each of the regions.
     Polylines polylines_out;
     for (size_t i = 0; i < expp.size(); ++i) {
@@ -132,7 +174,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
 
         coord_t distance = _line_spacing_for_density(params);
         if (params.density > 0.9999f && !params.dont_adjust) {
-            distance = scale_t(this->get_spacing());
+            distance = scale_i(this->get_spacing());
         }
         std::vector<std::vector<Polygons>> bunch_2_shell_2_loops;
         bunch_2_shell_2_loops.emplace_back(); // create a new bunch before a gap
@@ -204,10 +246,10 @@ FillConcentricWGapFill::fill_surface_extrusion(
         //get the role
         ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
 
-        ExtrusionEntityCollection* root_collection_nosort = new ExtrusionEntityCollection(false, false);
+        ExtrusionEntityUPtr root_collection_nosort = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, false, false, false);
 
         //pattern (don't modify/move it)
-        const ExtrusionEntityCollection eec_pattern_no_sort{ false, false };
+        const ExtrusionEntity eec_pattern_no_sort(ExtrusionEntity::Children{}, false, false, false);
 
         assert(bunch_2_shell_2_loops.size() == bunch_2_gaps.size() || bunch_2_shell_2_loops.size() == bunch_2_gaps.size() + 1);
         //for each "shell" (loop to print before a gap)
@@ -219,15 +261,15 @@ FillConcentricWGapFill::fill_surface_extrusion(
             assert(!shells.empty());
 
             // leafs where you can add a loop (only one per shell, or you need to split it)
-            std::vector<ExtrusionEntityCollection*> leafs;
+            std::vector<ExtrusionEntity*> leafs;
 
             //initialisation with first shell
-            root_collection_nosort->append(ExtrusionEntityCollection{});
-            ExtrusionEntityCollection* root_sortable = static_cast<ExtrusionEntityCollection*>(root_collection_nosort->set_entities().back());
+            ExtrusionEntity *root_sortable = &root_collection_nosort->append_child(
+                std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false));
 
             struct Leaf {
                 size_t count;
-                ExtrusionEntityCollection* sortable;
+                ExtrusionEntity* sortable;
             };
             // for each shell of this bunch
             
@@ -243,19 +285,19 @@ FillConcentricWGapFill::fill_surface_extrusion(
                         //hole -> it's the leafs that should be inside me
                         islands[idx_island].make_counter_clockwise();
                         for (size_t idx_child = 0; idx_child < nb_childs.size(); ++idx_child) {
-                            assert(!leafs[idx_child]->entities().empty());
-                            assert(leafs[idx_child]->entities().back()->is_loop());
-                            if (islands[idx_island].contains(leafs[idx_child]->entities().back()->first_point())) {
+                            assert(leafs[idx_child]->child_count() != 0);
+                            assert(leafs[idx_child]->children().back()->is_loop());
+                            if (islands[idx_island].contains(leafs[idx_child]->children().back()->first_point())) {
                                 added_idx = idx_child;
                                 break;
                             }
                         }
                     } else {
                         for (size_t idx_child = 0; idx_child < nb_childs.size(); ++idx_child) {
-                            assert(!leafs[idx_child]->entities().empty());
-                            assert(leafs[idx_child]->entities().back()->is_loop());
-                            if (leafs[idx_child]->entities().back()->is_loop() &&
-                                static_cast<ExtrusionLoop*>(leafs[idx_child]->entities().back())->polygon().contains(islands[idx_island].first_point())) {
+                            assert(leafs[idx_child]->child_count() != 0);
+                            assert(leafs[idx_child]->children().back()->is_loop());
+                            if (leafs[idx_child]->children().back()->is_loop() &&
+                                Slic3r::polygon(*leafs[idx_child]->children().back()).contains(islands[idx_island].first_point())) {
                                 added_idx = idx_child;
                                 break;
                             }
@@ -263,34 +305,33 @@ FillConcentricWGapFill::fill_surface_extrusion(
                     }
                     if (added_idx != size_t(-1)) {
                         Leaf& leaf_count = nb_childs[added_idx];
-                        ExtrusionEntityCollection* leaf_coll = leafs[added_idx];
+                        ExtrusionEntity* leaf_coll = leafs[added_idx];
                         //check if it's taken
                         if (leaf_count.count == 0) {
-                            append_loop_into_collection(*leaf_coll, good_role, params, islands[idx_island]);
+                            append_concentric_loop(*leaf_coll, good_role, params, islands[idx_island]);
                         } else if (leaf_count.count == 1) {
                             //remove last entity (from the count==0) to put it into a new collection
-                            ExtrusionEntity* elt = leaf_coll->set_entities().back();
-                            leaf_coll->set_entities().pop_back();
+                            ExtrusionEntityUPtr elt = std::move(leaf_coll->children().back());
+                            leaf_coll->children().pop_back();
                             //add sortbale collection inside
-                            leaf_coll->append(ExtrusionEntityCollection{});
-                            leaf_count.sortable = static_cast<ExtrusionEntityCollection*>(leaf_coll->set_entities().back());
-                            ExtrusionEntityCollection new_coll_nosort{ false, false };
-                            new_coll_nosort.append(ExtrusionEntitiesPtr{elt});
-                            leaf_count.sortable->append(std::move(new_coll_nosort));
+                            leaf_count.sortable = &leaf_coll->append_child(
+                                std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false));
+                            ExtrusionEntity new_coll_nosort(ExtrusionEntity::Children{}, false, false, false);
+                            new_coll_nosort.append_child(std::move(elt));
+                            leaf_count.sortable->append_child(std::move(new_coll_nosort));
                         }
                         if (leaf_count.sortable) {
                             //add new collection
-                            ExtrusionEntityCollection new_coll_nosort{ false, false };
-                            append_loop_into_collection(new_coll_nosort, good_role, params, islands[idx_island]);
-                            leaf_count.sortable->append(std::move(new_coll_nosort));
+                            ExtrusionEntity new_coll_nosort(ExtrusionEntity::Children{}, false, false, false);
+                            append_concentric_loop(new_coll_nosort, good_role, params, islands[idx_island]);
+                            leaf_count.sortable->append_child(std::move(new_coll_nosort));
                         }
                         ++leaf_count.count;
 
                     } else {
                         //create new root (should only happen on the first shell 'initialisation')
-                        root_sortable->append(eec_pattern_no_sort);
-                        leafs.push_back(static_cast<ExtrusionEntityCollection*>(root_sortable->set_entities().back()));
-                        append_loop_into_collection(*leafs.back(), good_role, params, islands[idx_island]);
+                        leafs.push_back(&root_sortable->append_child(eec_pattern_no_sort));
+                        append_concentric_loop(*leafs.back(), good_role, params, islands[idx_island]);
                     }
                 }
                 //remove old leafs
@@ -310,9 +351,9 @@ FillConcentricWGapFill::fill_surface_extrusion(
                 //be sure we don't gapfill where the perimeters are already touching each other (negative spacing).
                 min = std::max(min, double(Flow::new_from_spacing((float)EPSILON, (float)params.flow.nozzle_diameter(), (float)params.flow.height(), (float)params.flow.spacing_ratio(), false).scaled_width()));
                 coordf_t real_max = 2.5 * distance;
-                const coordf_t minwidth = scale_d(params.config->get_abs_value("gap_fill_min_width", params.flow.width()));
-                const coordf_t maxwidth = scale_d(params.config->get_abs_value("gap_fill_max_width", params.flow.width()));
-                const coord_t minlength = scale_t(params.config->get_abs_value("gap_fill_min_length", params.flow.width()));
+                const coordf_t minwidth = scale_d(params.config->option("gap_fill_min_width")->get_effective_value(params.flow.width()));
+                const coordf_t maxwidth = scale_d(params.config->option("gap_fill_max_width")->get_effective_value(params.flow.width()));
+                const coord_t minlength = scale_i(params.config->option("gap_fill_min_length")->get_effective_value(params.flow.width()));
                 if (minwidth > 0) {
                     min = std::max(min, minwidth);
                 }
@@ -320,7 +361,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
                 if (maxwidth > 0) {
                     max = std::min(max, maxwidth);
                 }
-                const coord_t gapfill_extension = scale_t(params.config->get_abs_value("gap_fill_extension", params.flow.width()));
+                const coord_t gapfill_extension = scale_i(params.config->option("gap_fill_extension")->get_effective_value(params.flow.width()));
 
                 // collapse 
                 ExPolygons gaps_ex = diff_ex(
@@ -332,7 +373,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
                     //remove too small gaps that are too hard to fill.
                     //ie one that are smaller than an extrusion with width of min and a length of max.
                     if (ex.area() > min_gapfill_area) {
-                        Geometry::MedialAxis md{ ex, coord_t(real_max), coord_t(min), scale_t(params.flow.height()) };
+                        Geometry::MedialAxis md{ ex, coord_t(real_max), coord_t(min), scale_i(params.flow.height()) };
                         if (minlength > 0) {
                             md.set_min_length(minlength);
                         }
@@ -368,7 +409,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
                 //                Geometry::variable_width(
                 //                    poly, ExtrusionRole::GapFill, 
                 //                    params.flow, 
-                //                    scale_t(params.config->get_computed_value("resolution_internal")), 
+                //                    scale_i(params.config->get_computed_value("resolution_internal")), 
                 //                    params.flow.scaled_width() / 10)
                 //            );
                 //            polylines.erase(polylines.begin() + idx_polyline);
@@ -382,7 +423,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
                 // allow bridged gapfill, mostly for support bottom interface.
                 assert(!good_role.is_bridge());
                 if (!polylines.empty()) {
-                    ExtrusionEntitiesPtr gap_fill_entities = Geometry::thin_variable_width(polylines, ExtrusionRole::GapFill, params.flow, scale_t(params.config->get_computed_value("resolution_internal")), true);
+                    ExtrusionEntitiesPtr gap_fill_entities = Geometry::thin_variable_width(polylines, ExtrusionRole::GapFill, params.flow, scale_i(params.config->get_computed_value("resolution_internal")), true);
                     if (!gap_fill_entities.empty()) {
                         // set role if needed
                         if (fill_bridge || (good_role != ExtrusionRole::SolidInfill && good_role != ExtrusionRole::TopSolidInfill)) {
@@ -393,11 +434,14 @@ FillConcentricWGapFill::fill_surface_extrusion(
 
                         //move them into the collection
                         if (gap_fill_entities.size() == 1) {
-                            root_collection_nosort->append(std::move(gap_fill_entities));
+                            root_collection_nosort->append_child(ExtrusionEntityUPtr(gap_fill_entities.front()));
+                            gap_fill_entities.clear();
                         } else {
-                            ExtrusionEntityCollection gapsCollection;
-                            gapsCollection.append(std::move(gap_fill_entities));
-                            root_collection_nosort->append(std::move(gapsCollection));
+                            ExtrusionEntity gaps_collection(ExtrusionEntity::Children{}, true, true, false);
+                            for (ExtrusionEntity *gap : gap_fill_entities)
+                                gaps_collection.append_child(ExtrusionEntityUPtr(gap));
+                            gap_fill_entities.clear();
+                            root_collection_nosort->append_child(std::move(gaps_collection));
                         }
                     }
                 }
@@ -405,17 +449,18 @@ FillConcentricWGapFill::fill_surface_extrusion(
         }
 
 
-        if (!root_collection_nosort->entities().empty())
-            out_to_check.push_back(root_collection_nosort);
-        else delete root_collection_nosort;
+        if (root_collection_nosort->child_count() != 0) {
+            out_to_check.push_back(root_collection_nosort.get());
+            root_collection_nosort.release();
+        }
     }
 
     // external gapfill
-    ExPolygons gapfill_areas = diff_ex(ExPolygons{ surface->expolygon }, offset_ex(expp, double(scale_(0.5 * this->get_spacing()))));
+    ExPolygons gapfill_areas = diff_ex(ExPolygons{ surface->expolygon }, offset_ex(expp, scale_d(0.5 * this->get_spacing())));
     gapfill_areas = union_safety_offset_ex(gapfill_areas);
     if (gapfill_areas.size() > 0 && no_overlap_expolygons.size() > 0) {
         double minarea = double(params.flow.scaled_width()) * double(params.flow.scaled_width());
-        if (params.config != nullptr) minarea = scale_d(params.config->gap_fill_min_area.get_abs_value(params.flow.width())) * double(params.flow.scaled_width());
+        if (params.config != nullptr) minarea = scale_d(fill_region_option_effective_value(params.config, "gap_fill_min_area", params.flow.width())) * double(params.flow.scaled_width());
         for (int i = 0; i < gapfill_areas.size(); i++) {
             if (gapfill_areas[i].area() < minarea) {
                 gapfill_areas.erase(gapfill_areas.begin() + i);
@@ -437,7 +482,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
             double length_tot = 0;
             int    nb_lines   = 0;
             ExtrusionVolume get_volume;
-            for (ExtrusionEntity *ee : out_to_check) ee->visit(get_volume);
+            for (ExtrusionEntity *ee : out_to_check) get_volume.traverse(*ee);
             // compute flow to remove spacing_ratio from the equation
             // compute real volume to fill
             double polyline_volume = compute_unscaled_volume_to_fill(surface, params);
@@ -460,7 +505,7 @@ FillConcentricWGapFill::fill_surface_extrusion(
             // apply to extrusions
             ExtrusionModifyFlow visitor(mult_flow);
             for (ExtrusionEntity *ee : out_to_check) {
-                ee->visit(visitor);
+                visitor.traverse(*ee);
             }
         }
     }
@@ -479,7 +524,7 @@ void FillConcentric::_fill_surface_single(const FillParams              &params,
 
     // no rotation is supported for this infill pattern
     Point   bbox_size   = expolygon.contour.bounding_box().size();
-    coord_t min_spacing = scale_t(this->get_spacing());
+    coord_t min_spacing = scale_i(this->get_spacing());
     coord_t min_width = params.flow.scaled_width();
 
     if (params.density > 0.9999f && !params.dont_adjust) {

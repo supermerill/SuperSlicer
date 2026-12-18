@@ -1,12 +1,19 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "CalibrationOverBridgeDialog.hpp"
+
 #include "I18N.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Utils.hpp"
-#include "libslic3r/AppConfig.hpp"
+#include "libslic3r/Config/AppConfig.hpp"
 // #include "Jobs/ArrangeJob2.hpp"
 #include "GLCanvas3D.hpp"
 #include "GUI.hpp"
 #include "GUI_ObjectList.hpp"
+#include "Jobs/Worker.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
 #include <wx/scrolwin.h>
@@ -14,6 +21,12 @@
 #include <wx/file.h>
 #include <wx/wupdlock.h>
 #include "wxExtensions.hpp"
+/*
+Provides calibration samples for bridge flow and the material above bridges to
+the plater. Sample settings use whole-object printing rather than height steps.
+    CalibrationOverBridgeDialog::create_geometry() -> prepare sample objects and settings
+        set_deserialize_strict() -> select By object; set_key_value() -> use a zero height step
+*/
 
 #if ENABLE_SCROLLABLE
 static wxSize get_screen_size(wxWindow* window)
@@ -50,6 +63,8 @@ void CalibrationOverBridgeDialog::create_geometry2(wxCommandEvent& event_args) {
     create_geometry(false);
 }
 void CalibrationOverBridgeDialog::create_geometry(bool over_bridge) {
+    if (!require_plan_builder(true))
+        return;
     // wait for slicing end if needed
     wxGetApp().Yield();
 
@@ -69,7 +84,8 @@ void CalibrationOverBridgeDialog::create_geometry(bool over_bridge) {
             (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "over-bridge_tuning" / "over-bridge_flow_ratio_test.amf").string(),
             (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "over-bridge_tuning" / "over-bridge_flow_ratio_test.amf").string(),
             (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "over-bridge_tuning" / "over-bridge_flow_ratio_test.amf").string(),
-            (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "over-bridge_tuning" / "over-bridge_flow_ratio_test.amf").string()}, true, false, false, false);
+            (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "over-bridge_tuning" / "over-bridge_flow_ratio_test.amf").string()},
+        LoadFileOption::LoadModel | LoadFileOption::DontUpdateDirs);
 
     assert(objs_idx.size() == 6);
     const DynamicPrintConfig* print_config = this->gui_app->get_tab(Preset::TYPE_FFF_PRINT)->get_config();
@@ -87,13 +103,13 @@ void CalibrationOverBridgeDialog::create_geometry(bool over_bridge) {
         xyz_scale = 1;
     }
     for (size_t i = 0; i < 6; i++)
-        model.objects[objs_idx[i]]->scale(xyz_scale * 1.5f, xyz_scale * 1.5f, xyz_scale);
+        model.objects()[objs_idx[i]].scale(xyz_scale * 1.5f, xyz_scale * 1.5f, xyz_scale);
 
     // it's rotated but not around the good origin: correct that
     double init_z_rotate_angle = Geometry::deg2rad(plat->config()->opt_float("init_z_rotate"));
     Matrix3d rot_matrix = Eigen::Quaterniond(Eigen::AngleAxisd(init_z_rotate_angle, Vec3d{0,0,1})).toRotationMatrix();
     auto     translate_from_rotation = [&rot_matrix, &model, &objs_idx](int idx, Vec3d &&translation) {
-            ModelVolume *vol = model.objects[objs_idx[idx]]->volumes[model.objects[objs_idx[idx]]->volumes.size()-1];
+            ModelVolume *vol = model.objects()[objs_idx[idx]].volumes[model.objects()[objs_idx[idx]].volumes.size()-1];
             Geometry::Transformation trsf = vol->get_transformation();
             trsf.set_offset(rot_matrix * translation - translation + trsf.get_offset());
             vol->set_transformation(trsf);
@@ -101,11 +117,11 @@ void CalibrationOverBridgeDialog::create_geometry(bool over_bridge) {
 
     //add sub-part after scale
     const ConfigOptionFloatOrPercent* first_layer_height = print_config->option<ConfigOptionFloatOrPercent>("first_layer_height");
-    float patch_zscale = (first_layer_height->get_abs_value(nozzle_diameter) + nozzle_diameter / 2) / 0.4;
+    float patch_zscale = (first_layer_height->get_effective_value(nozzle_diameter) + nozzle_diameter / 2) / 0.4;
     float zshift =  0.8 * (1 - xyz_scale);
     for (size_t i = 0; i < 6; i++) {
-        model.objects[objs_idx[i]]->rotate(PI / 2, { 0,0,1 });
-        add_part(model.objects[objs_idx[i]], (boost::filesystem::path(Slic3r::resources_dir()) /"calibration" / "bridge_flow" / ("f"+std::to_string(100 + i * 5)+".amf")).string(), Vec3d{ 0, 10 * xyz_scale ,zshift }, Vec3d{ 1, 1, patch_zscale });
+        model.objects()[objs_idx[i]].rotate(PI / 2, { 0,0,1 });
+        add_part(&model.objects()[objs_idx[i]], (boost::filesystem::path(Slic3r::resources_dir()) /"calibration" / "bridge_flow" / ("f"+std::to_string(100 + i * 5)+".amf")).string(), Vec3d{ 0, 10 * xyz_scale ,zshift }, Vec3d{ 1, 1, patch_zscale });
             translate_from_rotation(i, Vec3d{ 0, 10 * xyz_scale ,zshift });
     }
 
@@ -116,7 +132,8 @@ void CalibrationOverBridgeDialog::create_geometry(bool over_bridge) {
 
     /// --- main config, please modify object config when possible ---
     DynamicPrintConfig new_print_config = *print_config; //make a copy
-    new_print_config.set_key_value("complete_objects", new ConfigOptionBool(true));
+    new_print_config.set_deserialize_strict("print_plan_builder", "ordering.plan_builder.by_object");
+    new_print_config.set_key_value("complete_objects_step", new ConfigOptionFloat(0.));
     //if skirt, use only one
     if (print_config->option<ConfigOptionInt>("skirts")->get_int() > 0 && print_config->option<ConfigOptionInt>("skirt_height")->get_int() > 0) {
         new_print_config.set_key_value("complete_objects_one_skirt", new ConfigOptionBool(true));
@@ -124,23 +141,23 @@ void CalibrationOverBridgeDialog::create_geometry(bool over_bridge) {
 
     /// --- custom config ---
     for (size_t i = 0; i < 6; i++) {
-        model.objects[objs_idx[i]]->config.set_key_value("perimeters", new ConfigOptionInt(2));
-        model.objects[objs_idx[i]]->config.set_key_value("bottom_solid_layers", new ConfigOptionInt(1)); // at least the first, to prevent adhesion issues.
-        model.objects[objs_idx[i]]->config.set_key_value("top_solid_layers", new ConfigOptionInt(3));
-        model.objects[objs_idx[i]]->config.set_key_value("fill_density", new ConfigOptionPercent(5.5));
-        model.objects[objs_idx[i]]->config.set_key_value("fill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
-        model.objects[objs_idx[i]]->config.set_key_value("infill_dense", new ConfigOptionBool(false));
-        model.objects[objs_idx[i]]->config.set_key_value("ironing", new ConfigOptionBool(false));
+        model.objects()[objs_idx[i]].config.set_key_value("perimeters", new ConfigOptionInt(2));
+        model.objects()[objs_idx[i]].config.set_key_value("bottom_solid_layers", new ConfigOptionInt(1)); // at least the first, to prevent adhesion issues.
+        model.objects()[objs_idx[i]].config.set_key_value("top_solid_layers", new ConfigOptionInt(3));
+        model.objects()[objs_idx[i]].config.set_key_value("fill_density", new ConfigOptionPercent(5.5));
+        model.objects()[objs_idx[i]].config.set_deserialize_strict("fill_pattern", "rectilinear");
+        model.objects()[objs_idx[i]].config.set_key_value("infill_dense", new ConfigOptionBool(false));
+        model.objects()[objs_idx[i]].config.set_key_value("ironing", new ConfigOptionBool(false));
         //calibration setting. Use 100 & 5 step as it's the numbers printed on the samples
         if (over_bridge) {
-            model.objects[objs_idx[i]]->config.set_key_value("over_bridge_flow_ratio", new ConfigOptionPercent(/*print_config->option<ConfigOptionPercent>("over_bridge_flow_ratio")->get_abs_value(100)*/100 + i * 5));
+            model.objects()[objs_idx[i]].config.set_key_value("over_bridge_flow_ratio", new ConfigOptionPercent(/*print_config->option<ConfigOptionPercent>("over_bridge_flow_ratio")->get_effective_value(100)*/100 + i * 5));
         } else {
-            model.objects[objs_idx[i]]->config.set_key_value("fill_top_flow_ratio", new ConfigOptionPercent(/*print_config->option<ConfigOptionPercent>("fill_top_flow_ratio")->get_abs_value(100)*/100 + i * 5));
+            model.objects()[objs_idx[i]].config.set_key_value("fill_top_flow_ratio", new ConfigOptionPercent(/*print_config->option<ConfigOptionPercent>("fill_top_flow_ratio")->get_effective_value(100)*/100 + i * 5));
         }
-        model.objects[objs_idx[i]]->config.set_key_value("layer_height", new ConfigOptionFloat(nozzle_diameter / 2));
-        model.objects[objs_idx[i]]->config.set_key_value("external_infill_margin", new ConfigOptionFloatOrPercent(400,true));
-        model.objects[objs_idx[i]]->config.set_key_value("top_fill_pattern", new ConfigOptionEnum<InfillPattern>(ipSmooth));
-        model.objects[objs_idx[i]]->config.set_key_value("fill_angle", new ConfigOptionFloat(45));
+        model.objects()[objs_idx[i]].config.set_key_value("layer_height", new ConfigOptionFloat(nozzle_diameter / 2));
+        model.objects()[objs_idx[i]].config.set_key_value("external_infill_margin", new ConfigOptionFloatOrPercent(400,true));
+        model.objects()[objs_idx[i]].config.set_deserialize_strict("top_fill_pattern", "smooth");
+        model.objects()[objs_idx[i]].config.set_key_value("fill_angle", new ConfigOptionFloat(45));
     }
 
     //update plater

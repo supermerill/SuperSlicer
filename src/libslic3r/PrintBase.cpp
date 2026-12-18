@@ -1,16 +1,49 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Pavel Mikuš @Godrak, Vojtěch Bubník @bubnikv, Roman Beránek @zavorka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "Exception.hpp"
+
 #include "PrintBase.hpp"
+
+#include <regex>
 
 #include <boost/filesystem.hpp>
 #include <boost/lexical_cast.hpp>
 
-#include <regex>
-
+#include "Exception.hpp"
 #include "I18N.hpp"
+
+/*
+PrintBase prepares model variables and output paths for print implementations.
+Some output-name variables are resolved from print statistics later. Their
+brace-delimited names survive filtering until the extension has been appended.
+
+PrintStateBase supplies transition numbers shared by independent prints.
+These numbers identify step changes. They do not protect the print's data.
+
+Operation notes:
+- update_object_placeholders: collect variables from the model
+- output_filename: expand known variables and prepare the output name
+- PrintStateBase::next_timestamp: allocate the next shared transition number
+
+Representative direct calls (branches are not a timeline):
+
+    PrintBase::update_object_placeholders()
+        |-- m_model.objects()
+        |-- model_instance->is_printable()
+        |-- config.set_key_value()
+        |-- boost::filesystem::path()
+        |-- filename()
+        `-- input_filename.substr()
+
+    PrintBase::output_filename()
+        |-- PlaceholderParser::update_timestamp()
+        |-- this->update_object_placeholders()
+        |-- process()
+        `-- filepath.replace_extension()
+*/
 
 namespace Slic3r
 {
@@ -20,7 +53,7 @@ void PrintTryCancel::operator()() const
     m_print->throw_if_canceled();
 }
 
-size_t PrintStateBase::g_last_timestamp = 0;
+std::atomic<size_t> PrintStateBase::g_last_timestamp { 0 };
 
 // Update "scale", "input_filename", "input_filename_base" placeholders from the current m_objects.
 void PrintBase::update_object_placeholders(DynamicConfig &config, const std::string & /* default_output_ext */) const
@@ -30,9 +63,9 @@ void PrintBase::update_object_placeholders(DynamicConfig &config, const std::str
     std::vector<std::string> v_scale;
     int num_objects = 0;
     int num_instances = 0;
-	for (const ModelObject *model_object : m_model.objects) {
+	for (const ModelObject &model_object : m_model.objects()) {
 		ModelInstance *printable = nullptr;
-		for (ModelInstance *model_instance : model_object->instances)
+		for (ModelInstance *model_instance : model_object.instances)
 			if (model_instance->is_printable()) {
 				printable = model_instance;
 				++ num_instances;
@@ -44,7 +77,7 @@ void PrintBase::update_object_placeholders(DynamicConfig &config, const std::str
 				"% y:" + boost::lexical_cast<std::string>(printable->get_scaling_factor(Y) * 100) +
 				"% z:" + boost::lexical_cast<std::string>(printable->get_scaling_factor(Z) * 100) + "%");
 	        if (input_file.empty())
-	            input_file = model_object->name.empty() ? model_object->input_file : model_object->name;
+	            input_file = model_object.name.empty() ? model_object.input_file : model_object.name;
 	    }
     }
     
@@ -61,8 +94,9 @@ void PrintBase::update_object_placeholders(DynamicConfig &config, const std::str
     }
 }
 
-// Generate an output file name based on the format template, default extension, and template parameters
-// (timestamps, object placeholders derived from the model, current placeholder prameters, print statistics - config_override)
+// Expand borrowed format and configuration inputs, filter text around late variables, and return an owned name;
+// preserve explicit extensions, use 0 for absent or non-integer initial_extruder options, propagate std::invalid_argument
+// for integer values outside [-1, 32767], and wrap runtime formatting failures as PlaceholderParserError.
 std::string PrintBase::output_filename(const std::string &format, const std::string &default_ext, const std::string &filename_base, const DynamicConfig *config_override) const
 {
     DynamicConfig cfg;
@@ -76,7 +110,14 @@ std::string PrintBase::output_filename(const std::string &format, const std::str
 		cfg.set_key_value("input_filename_base", new ConfigOptionString(filename_base));
     }
     try {
-        uint16_t extruder_initial = config_override->option("initial_extruder") != nullptr && config_override->option("initial_extruder")->type() == coInt ? config_override->option("initial_extruder")->get_int() : 0;
+        const int64_t raw_initial_extruder = config_override != nullptr &&
+                config_override->option("initial_extruder") != nullptr &&
+                config_override->option("initial_extruder")->type() == coInt ?
+            config_override->option("initial_extruder")->get_int() : 0;
+        if (raw_initial_extruder < EXTRUDER_ID_UNKNOWN ||
+            raw_initial_extruder > (std::numeric_limits<extruder_index_t>::max)())
+            throw std::invalid_argument("initial_extruder does not fit in extruder_index_t");
+        const extruder_index_t extruder_initial = static_cast<extruder_index_t>(raw_initial_extruder);
         boost::filesystem::path filepath = format.empty() ?
             cfg.opt_string("input_filename_base") + default_ext :
             this->placeholder_parser().process(format, extruder_initial, &cfg);
@@ -87,38 +128,37 @@ std::string PrintBase::output_filename(const std::string &format, const std::str
         }
         if (!forbidden_base.empty()) {
             const std::string filename_init = filepath.stem().string();
-            std::string filename = filename_init;
+            std::string filename;
             std::string extension = filepath.extension().string();
-            //remove {print_time} and things like that that may be computed after, and re-put them inside it after the replace.
-            std::regex placehoder = std::regex("\\{[a-z_]+\\}");
-            std::smatch matches;
-            std::string::const_iterator searchStart(filename_init.cbegin());
-            while (std::regex_search(searchStart, filename_init.cend(), matches, placehoder)) {
-                for (size_t i = 0; i < matches.size(); i++) {
-                    filename.replace(matches.position(i), matches.length(i), matches.length(i), '_');
-                }
-                searchStart = matches.suffix().first;
-            }
-            //remove unwanted characters from the cleaned string
+            const std::regex placeholder("\\{[a-z_]+\\}");
+            std::regex forbidden_regex;
             bool regexp_used = false;
             if (forbidden_base.front() == '(' || forbidden_base.front() == '[') {
                 try {
-                    filename = std::regex_replace(filename, std::regex(forbidden_base), "_");
+                    forbidden_regex = std::regex(forbidden_base);
                     regexp_used = true;
                 }catch(std::exception){}
             }
-            if (!regexp_used) {
-                for(size_t i = 0; i < forbidden_base.size(); i++)
-                    std::replace(filename.begin(), filename.end(), forbidden_base.at(i), '_');
-            }
-            //re-put {print_time} and things like that
-            searchStart = (filename_init.cbegin());
-            while (std::regex_search(searchStart, filename_init.cend(), matches, placehoder)) {
-                for (size_t i = 0; i < matches.size(); i++) {
-                    filename.replace(matches.position(i), matches.length(i), matches.str());
+
+            // Filter each text segment independently: replacements may change its length, but late variables stay intact.
+            std::smatch matches;
+            std::string::const_iterator searchStart = filename_init.cbegin();
+            bool has_placeholder;
+            do {
+                has_placeholder = std::regex_search(searchStart, filename_init.cend(), matches, placeholder);
+                std::string segment(searchStart, has_placeholder ? matches[0].first : filename_init.cend());
+                if (regexp_used) {
+                    segment = std::regex_replace(segment, forbidden_regex, "_");
+                } else {
+                    for (size_t i = 0; i < forbidden_base.size(); ++i)
+                        std::replace(segment.begin(), segment.end(), forbidden_base.at(i), '_');
                 }
-                searchStart = matches.suffix().first;
-            }
+                filename += segment;
+                if (has_placeholder) {
+                    filename += matches.str();
+                    searchStart = matches.suffix().first;
+                }
+            } while (has_placeholder);
             // set the path var
             filepath = filename + extension;
         }
@@ -146,14 +186,37 @@ std::string PrintBase::output_filepath(const std::string &path, const std::strin
     return path;
 }
 
+// Pass the borrowed base name to the legacy virtual and return its owned result; the base ignores the requested suffix and propagates formatter failures.
+std::string PrintBase::output_filename(const std::string &filename_base,
+                                       const std::string &) const
+{
+    return this->output_filename(filename_base);
+}
+
+// Resolve borrowed UTF-8 input paths and a requested suffix through PrintBase formatting; return an owned path, append only to suffixless files, and propagate filesystem or formatter failures.
+std::string PrintBase::output_filepath(const std::string &path,
+                                       const std::string &filename_base,
+                                       const std::string &default_extension) const
+{
+    if (path.empty())
+        return (boost::filesystem::path(m_model.propose_export_file_name_and_path()).parent_path() /
+                this->output_filename(filename_base, default_extension)).make_preferred().string();
+
+    boost::filesystem::path filepath(path);
+    if (boost::filesystem::is_directory(filepath))
+        return (filepath / this->output_filename(filename_base, default_extension)).make_preferred().string();
+    if (filepath.extension().empty())
+        filepath += default_extension;
+    return filepath.make_preferred().string();
+}
+
 void PrintBase::status_update_warnings(int step, PrintStateBase::WarningLevel /* warning_level */, const std::string &message, const PrintObjectBase* print_object)
 {
-    if (m_status_callback) {
-        auto status = print_object ? SlicingStatus(*print_object, step) : SlicingStatus(*this, step);
-        m_status_callback(status);
-    }
-    else if (! message.empty())
-        printf("%s warning: %s\n",  print_object ? "print_object" : "print", message.c_str());
+    SlicingStatus status = print_object ? SlicingStatus(*print_object, step) : SlicingStatus(*this, step);
+    const std::string console_message = message.empty() ? std::string() :
+        std::string(print_object != nullptr ? "print_object" : "print") +
+            " warning: " + message;
+    m_status.publish(std::move(status), console_message);
 }
 
 std::mutex& PrintObjectBase::state_mutex(PrintBase *print)

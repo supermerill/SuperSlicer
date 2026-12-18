@@ -1,13 +1,30 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Vojtěch Král @vojtechkral, Tomáš Mészáros @tamasmeszaros
 ///|/ Copyright (c) 2020 Pascal de Bruijn @pmjdebruijn
 ///|/ Copyright (c) 2018 - 2020 Martin Loidl @LoidlM
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "Field.hpp"
 
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include <regex>
+
+#include <boost/algorithm/string.hpp>
+#include <boost/algorithm/string/predicate.hpp>
+#include <boost/log/trivial.hpp>
+
+#include <wx/listbook.h>
+#include <wx/notebook.h>
+#include <wx/numformatter.h>
+#include <wx/richtooltip.h>
+#include <wx/tooltip.h>
+
+#include "libslic3r/enum_bitmask.hpp"
+#include "libslic3r/GCode/Thumbnails.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 
 #include "BitmapComboBox.hpp"
 #include "format.hpp"
@@ -15,25 +32,11 @@
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "I18N.hpp"
-#include "OG_CustomCtrl.hpp"
 #include "MainFrame.hpp"
 #include "MsgDialog.hpp"
+#include "OG_CustomCtrl.hpp"
 #include "Plater.hpp"
 #include "wxExtensions.hpp"
-
-#include <regex>
-#include "libslic3r/enum_bitmask.hpp"
-#include "libslic3r/GCode/Thumbnails.hpp"
-
-#include <boost/algorithm/string.hpp>
-#include <boost/algorithm/string/predicate.hpp>
-#include <boost/log/trivial.hpp>
-
-#include <wx/numformatter.h>
-#include <wx/tooltip.h>
-#include <wx/notebook.h>
-#include <wx/listbook.h>
-#include <wx/richtooltip.h>
 #ifdef __WXGTK2__
 #include <wx/tglbtn.h>
 #endif
@@ -47,7 +50,41 @@
 #define wxOSX false
 #endif
 
+/*
+Field and its specializations turn one configuration option into a GUI editor.
+The option definition chooses the widget and supplies its bounds, labels and
+display hints; the field parses the user's edit and reports a typed value to
+its options group. Validation and change notification are separate from saving
+the configuration to a preset or file.
+
+Create fields through the owning group's factory, then use their value and
+validation callbacks rather than reading widget text directly. Path fields add
+file selection to a string editor; their filter text is UI metadata, not the
+value stored for the setting. Widgets stay on the UI thread and belong to their
+wxWidgets parent.
+
+Representative direct calls (branches are not a timeline):
+
+    TextField::get_value_by_opt_type()
+        |-- get_vector_value()
+        |-- set_text_value()
+        `-- set_any_value()
+
+    Field::on_change_field()
+        |-- m_on_change()
+        `-- get_value()
+*/
+
 namespace Slic3r :: GUI {
+
+// Return owned display text from borrowed setting data, using its application/plugin catalogue unless marked verbatim.
+// Allocation failures propagate without changing setting data.
+static wxString translate_option_text(const ConfigOptionDef &option, const std::string &text);
+
+static wxString translate_option_text(const ConfigOptionDef &option, const std::string &text)
+{
+    return I18N::translate_in_domain(text, option.translation_domain, option.untranslated);
+}
 
 wxString double_to_string(double const value, const int max_precision /*= 6*/)
 {
@@ -279,7 +316,7 @@ wxString Field::get_tooltip_text(const wxString& default_string)
     if (m_opt.tooltip.empty())
         return "";
     wxString tooltip_text("");
-    wxString tooltip = from_u8(m_opt.tooltip);
+    wxString tooltip = translate_option_text(m_opt, m_opt.tooltip);
     update_Slic3r_string(tooltip);
 
     std::string str_opt = m_opt_key_idx.key;
@@ -301,7 +338,7 @@ wxString Field::get_tooltip_text(const wxString& default_string)
 wxString Field::get_rich_tooltip_text(const wxString& default_string)
 {
     wxString tooltip_text("");
-    wxString tooltip = from_u8(m_opt.tooltip);
+    wxString tooltip = translate_option_text(m_opt, m_opt.tooltip);
     update_Slic3r_string(tooltip);
     std::wstring wtooltip = tooltip.ToStdWstring();
     std::wstring wtooltip_text;
@@ -646,7 +683,7 @@ void TextField::get_value_by_opt_type(wxString &str, const bool check_value /* =
                 break;
             }
 
-            wxString label = m_opt.full_label.empty() ? _(m_opt.label) : _(m_opt.full_label);
+            wxString label = translate_option_text(m_opt, m_opt.full_label.empty() ? m_opt.label : m_opt.full_label);
             show_error(m_parent, format_wxstr(_L("%s doesn't support percentage"), label));
             set_text_value(double_to_string(m_opt.min, m_opt.precision).ToStdString(), true);
             m_value = double(m_opt.min);
@@ -923,28 +960,6 @@ void TextField::get_value_by_opt_type(wxString &str, const bool check_value /* =
     default: break;
     }
 
-    if (!Field::warn_zero_gapfillspeed && ("max_volumetric_speed" == m_opt_key_idx.key || "gap_fill_speed" == m_opt_key_idx.key)) {
-        bool                      show_warning = false;
-        const DynamicPrintConfig &print_config = wxGetApp().preset_bundle->fff_prints.get_edited_preset().config;
-        if ("max_volumetric_speed" == m_opt_key_idx.key && val > 0)
-            show_warning = print_config.option<ConfigOptionFloatOrPercent>("gap_fill_speed")->value == 0;
-        if ("gap_fill_speed" == m_opt_key_idx.key && val == 0)
-            show_warning = true;
-        if (show_warning) {
-            const wxString msg_text = from_u8(
-                _u8L("Auto Speed will try to maintain a constant flow rate accross all print moves."
-                     "\nIt is not recommended to include gap moves to the Auto Speed calculation(by setting this "
-                     "value to 0)."
-                     "\nVery thin gap extrusions will often not max out the flow rate of your printer."
-                     "\nAs a result, this will cause Auto Speed to lower the speeds of all other print moves to "
-                     "match the low flow rate of these thin gaps."));
-            wxMessageDialog dialog(m_parent, msg_text, _L("Parameter validation") + ": " + m_opt_key_idx.key,
-                                   wxICON_WARNING | wxOK);
-            dialog.ShowModal();
-            Field::warn_zero_gapfillspeed = true;
-        }
-    }
-
     if (need_update) {
         wxString new_str = any_to_wxstring(m_value, m_opt, m_opt_key_idx.idx);
         set_text_value(new_str.ToStdString());
@@ -973,8 +988,9 @@ bool is_defined_input_value(wxWindow* win, const ConfigOptionType& type)
     return true;
 }
 
+// Build a text widget from the option definition copied into m_opt, using its explicit or virtual preferred width; the parent is borrowed, owns the widget, and creation failures propagate.
 void TextCtrl::BUILD() {
-    auto size = wxSize((this->m_opt.type == ConfigOptionType::coPercent ? def_width_thinner() : def_width())*m_em_unit, wxDefaultCoord);
+    wxSize size((this->m_opt.type == coPercent ? def_width_thinner() : default_width())*m_em_unit, wxDefaultCoord);
     if (m_opt.height >= 0) size.SetHeight(m_opt.height*m_em_unit);
     if (m_opt.width >= 0) size.SetWidth(m_opt.width*m_em_unit);
 
@@ -984,7 +1000,7 @@ void TextCtrl::BUILD() {
     text_value = any_to_wxstring(m_opt.default_value->get_any(m_opt_key_idx.idx), m_opt, m_opt_key_idx.idx);
 
     long style = m_opt.multiline ? wxTE_MULTILINE : wxTE_PROCESS_ENTER;
-	auto temp = new text_ctrl(m_parent, text_value, "", "", wxDefaultPosition, size, style);
+	text_ctrl *temp = new text_ctrl(m_parent, text_value, "", "", wxDefaultPosition, size, style);
     if (parent_is_custom_ctrl && m_opt.height < 0)
         opt_height = (double)temp->GetSize().GetHeight()/m_em_unit;
     temp->SetFont(m_opt.is_code ?
@@ -1172,10 +1188,11 @@ boost::any& TextCtrl::get_value()
 	return m_value;
 }
 
+// Reapply the explicit or virtual text width after updating em units; this mutates a built, parent-owned widget on the GUI thread and lets sizing exceptions propagate.
 void TextCtrl::msw_rescale()
 {
     Field::msw_rescale();
-    auto size = wxSize(def_width() * m_em_unit, wxDefaultCoord);
+    wxSize size(default_width() * m_em_unit, wxDefaultCoord);
 
     if (m_opt.height >= 0)
         size.SetHeight(m_opt.height*m_em_unit);
@@ -1214,6 +1231,138 @@ void TextCtrl::change_field_value(wxEvent& event)
     event.Skip();
 };
 #endif //__WXGTK__
+
+PathCtrl::~PathCtrl()
+{
+    // The option groups of the tabs (custom controls) place the windows by hand and never give the sizer to a parent
+    // sizer, so nobody else frees it: deleting it detaches the windows that are still alive. In the other groups the
+    // sizer is added to a parent sizer, which owns it.
+    if (parent_is_custom_ctrl)
+        delete m_sizer;
+}
+
+void PathCtrl::BUILD()
+{
+    TextCtrl::BUILD();
+
+    m_button = new ScalableButton(m_parent, wxID_ANY, "browse", _L("Browse") + " " + dots, wxDefaultSize, wxDefaultPosition,
+                                  wxBU_LEFT | wxBU_EXACTFIT);
+    m_button->SetFont(wxGetApp().normal_font());
+    m_button->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { browse(); });
+
+    // Both controls are direct children of the sizer: the layout of the custom controls does not look into nested sizers.
+    m_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_sizer->Add(window, 1, wxALIGN_CENTER_VERTICAL);
+    m_sizer->Add(m_button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+}
+
+int PathCtrl::extra_width() const
+{
+    return m_button->GetSize().GetWidth();
+}
+
+// The sidetext of the option is the wildcard of the dialog, as wxFileDialog writes it ("Name (*.ext)|*.ext|All|*.*").
+// It is a filter chosen by the author of the option, so it is neither shown elsewhere nor translated.
+// Read the UTF-8 proposal, open a save/open picker with the raw filter and overwrite preference, replace it on selection, and notify around the modal lifetime; parent, definition, and callback are borrowed, false means cancellation, and picker exceptions propagate.
+bool PathCtrl::choose_path(wxWindow *parent, const ConfigOptionDef &option, std::string &value,
+                           bool defer_overwrite_confirmation, const std::function<void(bool)> &on_modal)
+{
+    // Notify the field owner while the native picker is open, including when it exits by cancellation or exception.
+    struct ModalNotice
+    {
+        // Retain the borrowed callback and announce entry; the callback must not throw.
+        explicit ModalNotice(const std::function<void(bool)> &notify) : notify(notify) { if (notify) notify(true); }
+        // Announce that the nested modal window has returned; the callback must not throw.
+        ~ModalNotice() { if (notify) notify(false); }
+
+        const std::function<void(bool)> &notify;
+    };
+
+    const bool saving = option.gui_type == ConfigOptionDef::GUIType::save_path;
+
+    const boost::filesystem::path current = into_path(from_u8(value));
+    wxString folder;
+    wxString name;
+    boost::system::error_code ec;
+    if (boost::filesystem::is_directory(current, ec)) {
+        folder = from_path(current);
+    } else {
+        folder = from_path(current.parent_path());
+        name = from_path(current.filename());
+    }
+
+    const long style = saving ? wxFD_SAVE | (!defer_overwrite_confirmation && wxGetApp().app_config->get_show_overwrite_dialog() ? wxFD_OVERWRITE_PROMPT : 0) :
+                                wxFD_OPEN | wxFD_FILE_MUST_EXIST;
+    wxFileDialog dialog(wxGetTopLevelParent(parent), saving ? _L("Save file as:") : _L("Open file:"), folder, name,
+                        from_u8(option.sidetext), style);
+    {
+        ModalNotice notice(on_modal);
+        if (dialog.ShowModal() != wxID_OK)
+            return false;
+    }
+
+    value = into_u8(dialog.GetPath());
+    return true;
+}
+
+// Use the shared picker for this field's current path, propagate a selection to the option, and report picker exceptions; the field and parent-owned controls are borrowed, cancellation changes nothing, and reported failures do not escape.
+void PathCtrl::browse()
+{
+    try {
+        std::string value = into_u8(static_cast<text_ctrl *>(window)->GetValue());
+        if (!choose_path(wxGetTopLevelParent(window), m_opt, value, m_defer_overwrite_confirmation, m_on_browse_modal))
+            return;
+        set_any_value(value, false);
+        field_changed();
+    } catch (const std::exception &ex) {
+        report_browse_error(ex.what());
+    } catch (...) {
+        report_browse_error("Unknown error while choosing a file.");
+    }
+}
+
+void PathCtrl::report_browse_error(const std::string &message)
+{
+    if (m_on_browse_error) {
+        m_on_browse_error(message);
+        return;
+    }
+    BOOST_LOG_TRIVIAL(error) << "Choosing a file for '" << m_opt_key_idx.key << "' failed: " << message;
+    show_error(window, message);
+}
+// Set the parent-owned text widget's minimum to one ordinary field width at the current scale; the field must be built and wx sizing failures propagate.
+void PathCtrl::set_minimum_width()
+{
+    window->SetMinSize(wxSize(def_width() * m_em_unit, -1));
+}
+
+// Rescale the text box and browse button after DPI changes, then apply the ordinary-width minimum; both controls are parent-owned and wx sizing failures propagate.
+void PathCtrl::msw_rescale()
+{
+    TextCtrl::msw_rescale();
+    set_minimum_width();
+    m_button->sys_color_changed();
+    m_button->InvalidateBestSize();
+    m_button->SetSize(m_button->GetBestSize());
+}
+
+void PathCtrl::sys_color_changed()
+{
+    TextCtrl::sys_color_changed();
+    m_button->sys_color_changed();
+}
+
+void PathCtrl::widget_enable()
+{
+    TextCtrl::widget_enable();
+    m_button->Enable(is_setting_enabled());
+}
+
+void PathCtrl::widget_disable()
+{
+    TextCtrl::widget_disable();
+    m_button->Disable();
+}
 
 
 wxWindow* CheckBox::GetNewWin(wxWindow* parent, const wxString& label /*= wxEmptyString*/)
@@ -1609,7 +1758,7 @@ void Choice::BUILD() {
         if (auto& labels = m_opt.enum_def->labels(); !labels.empty()) {
             bool localized = m_opt.enum_def->has_labels();
             for (const std::string& el : labels)
-                temp->Append(localized ? _(from_u8(el)) : from_u8(el));
+                temp->Append(localized ? translate_option_text(m_opt, el) : from_u8(el));
 			set_selection();
 		}
 	}
@@ -1895,7 +2044,7 @@ boost::any& Choice::get_value()
             m_value = m_opt.enum_def->value(ret_enum);
         } else if (ret_enum < 0 || !m_opt.enum_def->has_values() || m_opt.type == coStrings ||
                    (into_u8(ret_str) != m_opt.enum_def->value(ret_enum) &&
-                    ret_str != _(m_opt.enum_def->label(ret_enum)))) {
+                    ret_str != translate_option_text(m_opt, m_opt.enum_def->label(ret_enum)))) {
             // modifies ret_string!
             get_value_by_opt_type(ret_str);
         } else if (m_opt.type == coFloatOrPercent) {
@@ -1967,7 +2116,7 @@ void Choice::msw_rescale()
         if (auto& labels = m_opt.enum_def->labels(); !labels.empty()) {
             const bool localized = m_opt.enum_def->has_labels();
             for (const std::string& el : labels)
-                field->Append(localized ? _(from_u8(el)) : from_u8(el));
+                field->Append(localized ? translate_option_text(m_opt, el) : from_u8(el));
 
             if (auto opt = m_opt.enum_def->label_to_index(into_u8(selection)); opt.has_value())
                 // This enum has a value field of the same content as text_value. Select it.
@@ -2059,7 +2208,8 @@ void ColourPicker::set_internal_any_value(const boost::any &value, bool change_e
         } else {
             str_value = this->m_opt.get_default_value<ConfigOptionStrings>()->get_at(size_t(-1));
         }
-    } else if (this->m_opt.type == coGraph || this->m_opt.type == coGraphs) {
+    } else if (this->m_opt.type == coString || this->m_opt.type == coStrings ||
+               this->m_opt.type == coGraph || this->m_opt.type == coGraphs) {
         str_value = boost::any_cast<std::string>(value);
     }
     // can be ConfigOptionDef::GUIType::color
@@ -2147,8 +2297,9 @@ void GraphButton::BUILD()
         if (m_opt.graph_settings) {
             settings = *m_opt.graph_settings;
         } else {
-            settings.title       = m_opt.full_label.empty() ? m_opt.label : m_opt.full_label;
-            settings.description = m_opt.tooltip;
+            settings.title       = I18N::translate_utf8_in_domain(
+                m_opt.full_label.empty() ? m_opt.label : m_opt.full_label, m_opt.translation_domain, m_opt.untranslated);
+            settings.description = I18N::translate_utf8_in_domain(m_opt.tooltip, m_opt.translation_domain, m_opt.untranslated);
             settings.x_label     = "";
             settings.y_label     = "";
             settings.null_label  = L("No values");
@@ -2164,10 +2315,12 @@ void GraphButton::BUILD()
             settings.step_y      = 0.1;
             settings.allowed_types = {GraphData::GraphType::LINEAR, GraphData::GraphType::SPLINE, GraphData::GraphType::SQUARE};
         }
-        if (this->m_opt.type == coGraphs)
-            settings.reset_vals = m_opt.get_default_value<ConfigOptionGraphs>()->get_at(m_opt_key_idx.idx);
-        if (this->m_opt.type == coGraph)
-            settings.reset_vals = m_opt.get_default_value<ConfigOptionGraph>()->value;
+        if (!settings.has_reset_vals) {
+            if (this->m_opt.type == coGraphs)
+                settings.reset_vals = m_opt.get_default_value<ConfigOptionGraphs>()->get_at(m_opt_key_idx.idx);
+            if (this->m_opt.type == coGraph)
+                settings.reset_vals = m_opt.get_default_value<ConfigOptionGraph>()->value;
+        }
         GraphDialog dlg(this->window, current_value, settings);
         if (dlg.ShowModal() == wxID_OK) {
             m_value = current_value = dlg.get_data();
@@ -2521,5 +2674,5 @@ boost::any &SliderCtrl::get_value()
 }
 
 
-} // Slic3r :: GUI
 
+} // Slic3r :: GUI

@@ -1,20 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena
 ///|/ Copyright (c) BambuStudio 2023 manch1n @manch1n
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_ConflictChecker_hpp_
 #define slic3r_ConflictChecker_hpp_
 
-#include "libslic3r/Print.hpp"
+/* Object collision queries flatten object/support paths into height buckets and
+   compare rasterized segments from different instances. Results borrow object
+   identities; this API is not invoked by the slicing/export pipeline. */
 
+#include <optional>
 #include <queue>
 #include <vector>
-#include <optional>
 
+#include "libslic3r/Print.hpp"
 
-//used only in Print::process() after brim generation, to check for object collision
-// arc is done just after, so we don't need to worry about it
 namespace Slic3r {
 
 struct LineWithID
@@ -102,13 +106,15 @@ public:
     LineWithIDs getCurLines() const;
 };
 
-void getExtrusionPathsFromEntity(const ExtrusionEntityCollection *entity, ExtrusionPaths &paths);
+// Append owned geometry values with effective attributes; source trees remain unchanged.
+// Commands, paths without attributes and point-only paths contribute no collision segment.
+void getExtrusionPathsFromEntity(const ExtrusionEntity &entity, ExtrusionPaths &paths);
 
-ExtrusionPaths getExtrusionPathsFromLayer(LayerRegionPtrs layerRegionPtrs);
+ExtrusionPaths getExtrusionPathsFromLayer(LayerSliceIslandCRefs layer_islands);
 
-ExtrusionPaths getExtrusionPathsFromSupportLayer(SupportLayer *supportLayer);
+ExtrusionPaths getExtrusionPathsFromSupportLayer(const Layer *layer);
 
-std::pair<std::vector<ExtrusionPaths>, std::vector<ExtrusionPaths>> getAllLayersExtrusionPathsFromObject(PrintObject *obj);
+std::pair<std::vector<ExtrusionPaths>, std::vector<ExtrusionPaths>> getAllLayersExtrusionPathsFromObject(const PrintObject *obj);
 
 struct ConflictComputeResult
 {
@@ -125,7 +131,8 @@ using ConflictObjName = std::optional<std::pair<std::string, std::string>>;
 
 struct ConflictChecker
 {
-    static ConflictResultOpt  find_inter_of_lines_in_diff_objs(SpanOfConstPtrs<PrintObject> objs, const WipeTowerData& wtd);
+    // Find the earliest path intersection between different object instances.
+    static ConflictResultOpt  find_inter_of_lines_in_diff_objs(SpanOfConstPtrs<PrintObject> objs);
     static ConflictComputeOpt find_inter_of_lines(const LineWithIDs &lines);
     static ConflictComputeOpt line_intersect(const LineWithID &l1, const LineWithID &l2);
 };

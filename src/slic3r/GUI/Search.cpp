@@ -1,7 +1,10 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Pavel Mikuš @Godrak, Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "Search.hpp"
 
 #include <cstddef>
@@ -12,16 +15,16 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/nowide/convert.hpp>
 
-#include "wx/dataview.h"
-#include "wx/numformatter.h"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/PresetBundle.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "I18N.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
-
+#include "wx/dataview.h"
+#include "wx/numformatter.h"
 #define FTS_FUZZY_MATCH_IMPLEMENTATION
 #include "ExtraRenderers.hpp"
 #include "fts_fuzzy_match.h"
@@ -38,6 +41,9 @@ using GUI::from_u8;
 using GUI::into_u8;
 
 namespace Search {
+
+// Return an owned search entry for the borrowed setting and category, preserving verbatim labels/tooltips; allocations may throw.
+static SearchOption create_option(const std::string& opt_key, const int32_t opt_idx, Preset::Type type, const GroupAndCategory& gc);
 
 static char marker_by_type(Preset::Type type, PrinterTechnology pt)
 {
@@ -103,14 +109,15 @@ static SearchOption create_option(const std::string& opt_key, const int32_t opt_
     wxString local_label;
     if (opt.full_label.empty()) {
         label = opt.label;
-        local_label = _(opt.label);
+        local_label = GUI::I18N::translate_in_domain(opt.label, opt.translation_domain, opt.untranslated);
     } else {
         if (opt.label.empty() || opt.label.front() == '_') {
             label = opt.full_label;
-            local_label = _(opt.full_label);
+            local_label = GUI::I18N::translate_in_domain(opt.full_label, opt.translation_domain, opt.untranslated);
         } else {
             label = opt.full_label + " (" + opt.label + ')';
-            local_label = _(opt.full_label) + " (" + _(opt.label) + ')';
+            local_label = GUI::I18N::translate_in_domain(opt.full_label, opt.translation_domain, opt.untranslated) + " (" +
+                          GUI::I18N::translate_in_domain(opt.label, opt.translation_domain, opt.untranslated) + ')';
         }
     }
 
@@ -119,8 +126,8 @@ static SearchOption create_option(const std::string& opt_key, const int32_t opt_
                                     (label + suffix).ToStdWstring(), (local_label + suffix_local).ToStdWstring(),
                                     gc.group.ToStdWstring(), _(gc.group).ToStdWstring(),
                                     category.ToStdWstring(), GUI::Tab::translate_category(category, type).ToStdWstring() ,
-                                    wxString(opt.tooltip).ToStdWstring(), (_(opt.tooltip)).ToStdWstring(),
-                                    boost::algorithm::to_lower_copy(wxString(opt.tooltip).ToStdWstring()), boost::algorithm::to_lower_copy((_(opt.tooltip)).ToStdWstring()) };
+                                    wxString(opt.tooltip).ToStdWstring(), GUI::I18N::translate_in_domain(opt.tooltip, opt.translation_domain, opt.untranslated).ToStdWstring(),
+                                    boost::algorithm::to_lower_copy(wxString(opt.tooltip).ToStdWstring()), boost::algorithm::to_lower_copy(GUI::I18N::translate_in_domain(opt.tooltip, opt.translation_domain, opt.untranslated).ToStdWstring()) };
     return SearchOption{};
 
 }
@@ -371,7 +378,8 @@ bool OptionsSearcher::search(const std::string& search,  bool force/* = false*/)
             std::string label = into_u8(get_label(opt));
             if (view_params.all_mode && (opt.tags & current_tags) == 0) {
                 label += " " + into_u8(_L("tags")) + ":{";
-                for (AppConfig::Tag& t : Slic3r::GUI::get_app_config()->tags()) {
+                std::lock_guard<std::recursive_mutex> lk(Slic3r::GUI::get_app_config()->config_lock);
+                for (const AppConfig::Tag& t : Slic3r::GUI::get_app_config()->tags()) {
                     if ((opt.tags & t.tag) == t.tag)
                         label += " " + into_u8(_(t.name));
                 }
@@ -440,7 +448,8 @@ bool OptionsSearcher::search(const std::string& search,  bool force/* = false*/)
             label += L"  [" + std::to_wstring(score) + L"]";// add score value
             if (view_params.all_mode && (opt.tags & current_tags) == 0) {
                 label += L" " + _L("tags") + L":{";
-                for (AppConfig::Tag& t : Slic3r::GUI::get_app_config()->tags()) {
+                std::lock_guard<std::recursive_mutex> lk(Slic3r::GUI::get_app_config()->config_lock);
+                for (const AppConfig::Tag& t : Slic3r::GUI::get_app_config()->tags()) {
                     if ((opt.tags & t.tag) == t.tag)
                         label +=  " " + _(t.name);
                 }
@@ -518,6 +527,7 @@ void OptionsSearcher::append_script_option(const ConfigOptionDef &opt,
     if (label.IsEmpty())
         return;
     wxString tooltip = opt.tooltip;
+    const wxString translated_tooltip = GUI::I18N::translate_in_domain(opt.tooltip, opt.translation_domain, opt.untranslated);
     wxString tooltip_lc = tooltip;
     tooltip_lc.LowerCase();
 
@@ -532,15 +542,15 @@ void OptionsSearcher::append_script_option(const ConfigOptionDef &opt,
         idx,
         opt.mode,
         label.ToStdWstring(),
-        _(label).ToStdWstring(),
+        GUI::I18N::translate_in_domain(into_u8(label), opt.translation_domain, opt.untranslated).ToStdWstring(),
         gc.group.ToStdWstring(),
         _(gc.group).ToStdWstring(),
         gc.category.ToStdWstring(),
         _(gc.category).ToStdWstring(),
         tooltip.ToStdWstring(),
-        _(tooltip).ToStdWstring(),
+        translated_tooltip.ToStdWstring(),
         tooltip_lc.ToStdWstring(),
-        _(tooltip_lc).ToStdWstring(),
+        boost::algorithm::to_lower_copy(translated_tooltip.ToStdWstring()),
     });
 }
 void OptionsSearcher::append_preferences_option(const GUI::Line& opt_line)

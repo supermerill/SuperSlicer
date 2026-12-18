@@ -116,11 +116,14 @@ TEST_CASE("Find the closest point from ExPolys", "[ClosestPoint]") {
     //          1 - 2
     //[0,0]
     ///////////////////
+    // One unit is one millimeter: a polygon drops a last point within SCALED_EPSILON / 2 of its first one.
+    const coord_t u = scale_i(1.);
     ExPolygons ex_polys{
-        /*Ex0*/ {{0, 4}, {0, 1}, {2, 1}, {2, 4}}, 
-        /*Ex1*/ {{4, 3}, {4, 0}, {6, 0}, {6, 3}}
+        /*Ex0*/ {{0, 4 * u}, {0, u}, {2 * u, u}, {2 * u, 4 * u}},
+        /*Ex1*/ {{4 * u, 3 * u}, {4 * u, 0}, {6 * u, 0}, {6 * u, 3 * u}}
     };
-    Vec2d p{2.5, 3.5};
+    Vec2d p{2.5 * u, 3.5 * u};
+    const double unit_sq = double(u) * double(u);
 
     std::vector<Linef> lines;
     auto add_lines = [&lines](const Polygon& poly) {
@@ -141,10 +144,10 @@ TEST_CASE("Find the closest point from ExPolys", "[ClosestPoint]") {
     Vec2d  hit_point_out; 
     [[maybe_unused]] double distance_sq =
         AABBTreeLines::squared_distance_to_indexed_lines(
-        lines, tree, p, hit_idx_out, hit_point_out, 0.24/* < (0.5*0.5) */);
+        lines, tree, p, hit_idx_out, hit_point_out, 0.24 * unit_sq/* < (0.5*0.5) */);
     CHECK(hit_idx_out == std::numeric_limits<size_t>::max());
     distance_sq = AABBTreeLines::squared_distance_to_indexed_lines(
-        lines, tree, p, hit_idx_out, hit_point_out, 0.26);
+        lines, tree, p, hit_idx_out, hit_point_out, 0.26 * unit_sq);
     CHECK(hit_idx_out != std::numeric_limits<size_t>::max());
 
     //double distance = sqrt(distance_sq);
@@ -189,7 +192,7 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
         high_resolution_clock::time_point t1 = high_resolution_clock::now();
         for (int i = 0; i < build_num/100; ++i) {
             EdgeGrid::Grid grid { };
-            grid.create(lines, scaled(1.0), true);
+            grid.create(lines, scale_i(1.0), true);
             grid.calculate_sdf();
         }
         high_resolution_clock::time_point t2 = high_resolution_clock::now();
@@ -201,7 +204,7 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
         high_resolution_clock::time_point t1 = high_resolution_clock::now();
         for (int i = 0; i < build_num; ++i) {
             EdgeGrid::Grid grid { };
-            grid.create(lines, scaled(10.0), true);
+            grid.create(lines, scale_i(10.0), true);
             grid.calculate_sdf();
         }
         high_resolution_clock::time_point t2 = high_resolution_clock::now();
@@ -210,13 +213,13 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
     }
 
     EdgeGrid::Grid grid10 { };
-    grid10.create(lines, scaled(10.0), true);
-    coord_t query10_res = scaled(10.0);
+    grid10.create(lines, scale_i(10.0), true);
+    coord_t query10_res = scale_i(10.0);
     grid10.calculate_sdf();
 
     EdgeGrid::Grid grid1 { };
-    grid1.create(lines, scaled(1.0), true);
-    coord_t query1_res = scaled(1.0);
+    grid1.create(lines, scale_i(1.0), true);
+    coord_t query1_res = scale_i(1.0);
     grid1.calculate_sdf();
 
     auto tree = AABBTreeLines::build_aabb_tree_over_indexed_lines(linesf);
@@ -307,8 +310,8 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
         {
             high_resolution_clock::time_point t1 = high_resolution_clock::now();
             EdgeGrid::Grid grid1 { };
-            grid1.create(lines, scaled(1.0), true);
-            coord_t query1_res = scaled(1.0);
+            grid1.create(lines, scale_i(1.0), true);
+            coord_t query1_res = scale_i(1.0);
             grid1.calculate_sdf();
             for (const Point &qp : query_points) {
                 volatile auto dist = grid1.closest_point_signed_distance(qp, query1_res);
@@ -321,8 +324,8 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
         {
             high_resolution_clock::time_point t1 = high_resolution_clock::now();
             EdgeGrid::Grid grid10 { };
-            grid10.create(lines, scaled(10.0), true);
-            coord_t query10_res = scaled(10.0);
+            grid10.create(lines, scale_i(10.0), true);
+            coord_t query10_res = scale_i(10.0);
             grid10.calculate_sdf();
             for (const Point &qp : query_points) {
                 volatile auto dist = grid10.closest_point_signed_distance(qp, query10_res);
@@ -377,8 +380,8 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
           {
               high_resolution_clock::time_point t1 = high_resolution_clock::now();
               EdgeGrid::Grid grid1 { };
-              grid1.create(lines, scaled(1.0), true);
-              coord_t query1_res = scaled(1.0);
+              grid1.create(lines, scale_i(1.0), true);
+              coord_t query1_res = scale_i(1.0);
               grid1.calculate_sdf();
               for (const Point &qp : query_points) {
                   volatile auto dist = grid1.closest_point_signed_distance(qp, query1_res);
@@ -391,8 +394,8 @@ TEST_CASE("AABBTreeLines vs SignedDistanceGrid time Benchmark", "[AABBIndirect]"
           {
               high_resolution_clock::time_point t1 = high_resolution_clock::now();
               EdgeGrid::Grid grid10 { };
-              grid10.create(lines, scaled(10.0), true);
-              coord_t query10_res = scaled(10.0);
+              grid10.create(lines, scale_i(10.0), true);
+              coord_t query10_res = scale_i(10.0);
               grid10.calculate_sdf();
               for (const Point &qp : query_points) {
                   volatile auto dist = grid10.closest_point_signed_distance(qp, query10_res);

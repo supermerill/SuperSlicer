@@ -1,10 +1,7 @@
 //Copyright (c) 2022 Ultimaker B.V.
 //CuraEngine is released under the terms of the AGPLv3 or higher.
 
-#include <cassert>
-
 #include "BeadingStrategy.hpp"
-#include "Point.hpp"
 
 namespace Slic3r::Arachne
 {
@@ -31,7 +28,7 @@ BeadingStrategy::BeadingStrategy(const BeadingStrategy &other)
 coord_t BeadingStrategy::getTransitioningLength(coord_t lower_bead_count) const
 {
     if (lower_bead_count == 0)
-        return scaled<coord_t>(0.01);
+        return scale_i(0.01);
     return default_transition_length;
 }
 

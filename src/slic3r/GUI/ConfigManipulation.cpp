@@ -1,21 +1,73 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Pavel Mikuš @Godrak, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-// #include "libslic3r/GCodeSender.hpp"
+
 #include "ConfigManipulation.hpp"
-#include "I18N.hpp"
-#include "GUI_App.hpp"
-#include "format.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "MsgDialog.hpp"
 
 #include <string>
+#include <utility>
+
 #include <wx/msgdlg.h>
+
+#include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/SLA/SupportTreeStrategies.hpp"
+
+#include "format.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "MsgDialog.hpp"
+
+/*
+ConfigManipulation validates edited settings and enables their GUI fields.
+Print and printer updates read borrowed configurations, apply dependent values
+through callbacks and ask for confirmation when a setting combination needs it.
+Field toggles combine local printer checks with rules evaluated by the plugin
+runtime. Crossing-only wipe follows wipe availability, not perimeter avoidance.
+
+    update_print_fff_config / update_printer_fff_config: validate related values
+        `-- apply: copy changed values and reload their controls
+    toggle_print_fff_options / toggle_printer_fff_options / toggle_print_sla_options
+        |-- toggle_field: forward enabled state to the owning page
+        `-- apply_plugin_gui_rules: forward the runtime's resolved field rules
+*/
 
 namespace Slic3r {
 namespace GUI {
+
+void ConfigManipulation::apply_plugin_gui_rules(DynamicPrintConfig *config, int current_index, raw_option_preset_type scope,
+                                                const std::vector<OptionKeyIdx>* visible_settings)
+{
+    if (config == nullptr)
+        return;
+
+    // The rule evaluation and aggregation live in the orchestrator so that the
+    // exact enable/disable behavior is testable without the GUI. This function
+    // only forwards each resolved target to the active page.
+    //
+    // current_index == -1 means "global pass".
+    // current_index >= 0 means "per-extruder pass for that vector item".
+    //
+    // visible_settings is the field list of the refreshed page: when provided,
+    // only the rules of the displayed settings are evaluated. A null pointer or
+    // an empty list falls back to the full scan (page not built yet).
+    const std::vector<OptionKeyIdx> empty_filter;
+    const std::vector<OptionKeyIdx> &setting_filter = visible_settings != nullptr ? *visible_settings : empty_filter;
+
+    for (const Orchestrator::GuiRuleApplication &application :
+         Orchestrator::instance().gui_rules().evaluate(*config, scope, current_index, std::string(), setting_filter)) {
+        try {
+            this->toggle_field(application.target_key, application.enabled, application.target_index);
+        } catch (...) {
+            assert(false);
+        }
+    }
+}
 
 void ConfigManipulation::apply(DynamicPrintConfig* config, DynamicPrintConfig* new_config)
 {
@@ -85,8 +137,10 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         // && config->opt_bool("exact_last_layer_height") == false
         && config->opt_bool("infill_dense") == false
         && config->opt_bool("extra_perimeters") == false
-        && config->opt_bool("extra_perimeters_on_overhangs") == false
+        && config->option("extra_perimeters_below_area")->get_float() == 0
+        && config->opt_int("extra_perimeters_count") == 0
         && config->opt_bool("extra_perimeters_odd_layers") == false
+        && config->opt_bool("extra_perimeters_on_overhangs") == false
         && config->opt_bool("overhangs_reverse") == false
         && config->opt_bool("gap_fill_last") == false
         && config->opt_int("solid_infill_every_layers") == 0
@@ -134,10 +188,14 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
                 new_conf.set_key_value("infill_dense", new ConfigOptionBool(false));
             else if (this->local_config->get().optptr("extra_perimeters"))
                 new_conf.set_key_value("extra_perimeters", new ConfigOptionBool(false));
-            else if (this->local_config->get().optptr("extra_perimeters_on_overhangs"))
-                new_conf.set_key_value("extra_perimeters_on_overhangs", new ConfigOptionBool(false));
+            else if (this->local_config->get().optptr("extra_perimeters_below_area"))
+                new_conf.set_key_value("extra_perimeters_below_area", new ConfigOptionFloatOrPercent(0, false));
+            else if (this->local_config->get().optptr("extra_perimeters_count"))
+                new_conf.set_key_value("extra_perimeters_count", new ConfigOptionInt(0));
             else if (this->local_config->get().optptr("extra_perimeters_odd_layers"))
                 new_conf.set_key_value("extra_perimeters_odd_layers", new ConfigOptionBool(false));
+            else if (this->local_config->get().optptr("extra_perimeters_on_overhangs"))
+                new_conf.set_key_value("extra_perimeters_on_overhangs", new ConfigOptionBool(false));
             else if (this->local_config->get().optptr("overhangs_reverse"))
                 new_conf.set_key_value("overhangs_reverse", new ConfigOptionBool(false));
             else if (this->local_config->get().optptr("gap_fill_last"))
@@ -162,8 +220,10 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
             // new_conf.set_key_value("exact_last_layer_height", new ConfigOptionBool(false));
             new_conf.set_key_value("infill_dense", new ConfigOptionBool(false));
             new_conf.set_key_value("extra_perimeters", new ConfigOptionBool(false));
-            new_conf.set_key_value("extra_perimeters_on_overhangs", new ConfigOptionBool(false));
+            new_conf.set_key_value("extra_perimeters_below_area", new ConfigOptionFloatOrPercent(0, false));
+            new_conf.set_key_value("extra_perimeters_count", new ConfigOptionInt(0));
             new_conf.set_key_value("extra_perimeters_odd_layers", new ConfigOptionBool(false));
+            new_conf.set_key_value("extra_perimeters_on_overhangs", new ConfigOptionBool(false));
             new_conf.set_key_value("overhangs_reverse", new ConfigOptionBool(false));
             new_conf.set_key_value("gap_fill_last", new ConfigOptionBool(false));
             new_conf.set_key_value("solid_infill_every_layers", new ConfigOptionInt(0));
@@ -181,72 +241,6 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
             cb_value_change("fill_density", fill_density);
             if (!support)
                 cb_value_change("support_material", false);
-        }
-    }
-
-    if (config->opt_bool("wipe_tower") && config->opt_bool("support_material") && 
-        // Organic supports are always synchronized with object layers as of now.
-        config->opt_enum<SupportMaterialStyle>("support_material_style") != smsOrganic) {
-        // soluble support
-        if (((ConfigOptionEnumGeneric*)config->option("support_material_contact_distance_type"))->value == zdNone) {
-            if (!config->opt_bool("support_material_synchronize_layers")) {
-                wxString msg_text = _(L("For the Wipe Tower to work with the soluble supports, the support layers\n"
-                                        "need to be synchronized with the object layers."));
-                if (is_global_config)
-                    msg_text += "\n\n" + _(L("Shall I synchronize support layers in order to enable the Wipe Tower?"));
-                MessageDialog dialog(m_msg_dlg_parent, msg_text, _(L("Wipe Tower")),
-                                       wxICON_WARNING | (is_global_config ? wxYES | wxNO : wxOK));
-                DynamicPrintConfig new_conf = *config;
-                auto answer = dialog.ShowModal();
-                if (!is_global_config) {
-                    if (this->local_config->get().optptr("wipe_tower"))
-                        new_conf.set_key_value("wipe_tower", new ConfigOptionBool(false));
-                    else if (this->local_config->get().optptr("support_material_synchronize_layers"))
-                        new_conf.set_key_value("support_material_synchronize_layers", new ConfigOptionBool(true));
-                    else if (this->local_config->get().optptr("support_material_contact_distance_type"))
-                        new_conf.set_key_value("support_material_contact_distance_type", new ConfigOptionEnum<SupportZDistanceType>(zdFilament));
-                    else if (this->local_config->get().optptr("support_material"))
-                        new_conf.set_key_value("support_material", new ConfigOptionBool(false));
-                    this->local_config->apply_only(new_conf, this->local_config->keys(), true);
-                } else if (answer == wxID_YES) {
-                    new_conf.set_key_value("support_material_synchronize_layers", new ConfigOptionBool(true));
-                } else {
-                    new_conf.set_key_value("wipe_tower", new ConfigOptionBool(false));
-                }
-                apply(config, &new_conf);
-            }
-        } else {
-            // not-soluble support branch
-            if ((config->opt_int("support_material_extruder") != 0 || config->opt_int("support_material_interface_extruder") != 0)) {
-                wxString msg_text = _(L("The Wipe Tower currently supports the non-soluble supports only (support-> distance -> not 'none/soluble') "
-                                        "if they are printed with the current extruder without triggering a tool change. "
-                                        "(both support_material_extruder and support_material_interface_extruder need to be set to 0)."));
-                if (is_global_config)
-                    msg_text += "\n\n" + _(L("Shall I adjust those settings in order to enable the Wipe Tower?"));
-                MessageDialog dialog (m_msg_dlg_parent, msg_text, _(L("Wipe Tower")),
-                                        wxICON_WARNING | (is_global_config ? wxYES | wxNO : wxOK));
-                DynamicPrintConfig new_conf = *config;
-                auto answer = dialog.ShowModal();
-                if (!is_global_config) {
-                    if (this->local_config->get().optptr("wipe_tower"))
-                        new_conf.set_key_value("wipe_tower", new ConfigOptionBool(false));
-                    else if (this->local_config->get().optptr("support_material_extruder"))
-                        new_conf.set_key_value("support_material_extruder", new ConfigOptionInt(0));
-                    else if (this->local_config->get().optptr("support_material_interface_extruder"))
-                        new_conf.set_key_value("support_material_interface_extruder", new ConfigOptionInt(0));
-                    else if (this->local_config->get().optptr("support_material_contact_distance_type"))
-                        new_conf.set_key_value("support_material_contact_distance_type", new ConfigOptionEnum<SupportZDistanceType>(zdNone));
-                    else if (this->local_config->get().optptr("support_material"))
-                        new_conf.set_key_value("support_material", new ConfigOptionBool(false));
-                    this->local_config->apply_only(new_conf, this->local_config->keys(), true);
-                } else if (answer == wxID_YES) {
-                    new_conf.set_key_value("support_material_extruder", new ConfigOptionInt(0));
-                    new_conf.set_key_value("support_material_interface_extruder", new ConfigOptionInt(0));
-                }
-                else
-                    new_conf.set_key_value("wipe_tower", new ConfigOptionBool(false));
-                apply(config, &new_conf);
-            }
         }
     }
 
@@ -271,7 +265,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         // Ask only once.
         if (!m_support_material_overhangs_queried) {
             m_support_material_overhangs_queried = true;
-            if (!config->option("overhangs_width_speed")->is_enabled()) {
+            if (!config->option("overhangs")->get_bool()) {
                 wxString msg_text = _(L("Supports work better, if the following feature is enabled:\n"
                     "- overhangs threshold for speed & fan\n"
                     "- overhangs threshold for flow"));
@@ -282,8 +276,8 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
                         auto answer = dialog.ShowModal();
                     if (answer == wxID_YES) {
                         // Enable "detect bridging perimeters".
-                        new_conf.set_key_value("overhangs_width_speed", config->option("overhangs_width_speed")->clone()->set_enabled(true));
-                        new_conf.set_key_value("overhangs_width", config->option("overhangs_width")->clone()->set_enabled(true));
+                        new_conf.set_key_value("overhangs", new ConfigOptionBool(true));
+                        new_conf.set_key_value("overhangs_flow_ratio", config->option("overhangs_flow_ratio")->clone()->set_enabled(true));
                     } else if (answer == wxID_NO) {
                         // Do nothing, leave supports on and "detect bridging perimeters" off.
                     } else if (answer == wxID_CANCEL) {
@@ -300,21 +294,31 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         m_support_material_overhangs_queried = false;
     }
 
-    if (config->option<ConfigOptionPercent>("fill_density")->value == 100) {
-        const int fill_pattern = config->option<ConfigOptionEnum<InfillPattern>>("fill_pattern")->value;
-        bool correct_100p_fill = config->option_def("top_fill_pattern")->enum_def->enum_to_index(fill_pattern).has_value();
-        if (!correct_100p_fill) {
-            correct_100p_fill = config->option_def("bottom_fill_pattern")->enum_def->enum_to_index(fill_pattern).has_value();
-        }
-        if (!correct_100p_fill) {
-            correct_100p_fill = config->option_def("solid_fill_pattern")->enum_def->enum_to_index(fill_pattern).has_value();
-        }
+    const ConfigOption *fill_pattern_option = config->option("fill_pattern");
+    if (config->option<ConfigOptionPercent>("fill_density")->value == 100 && fill_pattern_option != nullptr) {
+        std::string fill_pattern_name = fill_pattern_option->serialize();
+        if (!fill_pattern_name.empty() && fill_pattern_name.front() == '!')
+            fill_pattern_name.erase(fill_pattern_name.begin());
+
+        // Pattern options may be plugin-defined enums, so membership is checked
+        // on the serialized value instead of an integer enum index.
+        const auto def_has_value = [config](const char *key, const std::string &value) {
+            const ConfigOptionDef *def = config->option_def(key);
+            return def != nullptr && def->has_enum_value(value);
+        };
+        const bool correct_100p_fill = def_has_value("top_fill_pattern", fill_pattern_name) ||
+                                       def_has_value("bottom_fill_pattern", fill_pattern_name) ||
+                                       def_has_value("solid_fill_pattern", fill_pattern_name);
         if (!correct_100p_fill) {
             // get fill_pattern name from enum_labels for using this one at dialog_msg
             const ConfigOptionDef *fill_pattern_def = config->option_def("fill_pattern");
             assert(fill_pattern_def != nullptr);
-            if (auto label = fill_pattern_def->enum_def->enum_to_label(fill_pattern); label.has_value()) {
-                wxString msg_text = GUI::format_wxstr(_L("The %1% infill pattern is not supposed to work at 100%% density."), _(*label));
+            const std::optional<int> fill_pattern_index =
+                fill_pattern_def->enum_def->value_to_index(fill_pattern_name);
+            if (fill_pattern_index.has_value()) {
+                wxString msg_text = GUI::format_wxstr(_L("The %1% infill pattern is not supposed to work at 100%% density."),
+                                                       I18N::translate_in_domain(fill_pattern_def->enum_def->label(*fill_pattern_index),
+                                                                                 fill_pattern_def->translation_domain));
                 if (is_global_config) {
                     msg_text += "\n\n" + _L("Shall I switch to rectilinear fill pattern?");
                 MessageDialog dialog(m_msg_dlg_parent, msg_text, _L("Infill"),
@@ -324,7 +328,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
                     std::string key_changed;
                     boost::any new_value;
                     if (!is_global_config || answer == wxID_YES) {
-                        new_conf.set_key_value("fill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
+                        new_conf.set_deserialize_strict("fill_pattern", "rectilinear");
                         key_changed = "fill_pattern";
                         new_value = new_conf.option("fill_pattern")->get_any();
                     } else {
@@ -342,330 +346,11 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
     }
 }
 
-void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
+void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config, const std::vector<OptionKeyIdx>* visible_settings)
 {
-    bool have_perimeters = config->opt_int("perimeters") > 0;
-    for (auto el : {
-        "extra_perimeters", "extra_perimeters_odd_layers", "extra_perimeters_on_overhangs",
-        "external_perimeters_first", "external_perimeter_extrusion_width", "external_perimeter_extrusion_spacing","external_perimeter_extrusion_change_odd_layers",
-        "overhangs",
-        "seam_position","staggered_inner_seams",
-        "perimeter_speed", "perimeter_reverse", "perimeter_generator",
-        "external_perimeter_speed", "small_perimeter_speed", "overhangs_dynamic_speed",
-        "small_perimeter_min_length", " small_perimeter_max_length", "spiral_vase",
-        "seam_notch_all", "seam_notch_inner", "seam_notch_outer"})
-        toggle_field(el, have_perimeters);
+    // Delegate the print-setting activation to the plugin rule registry.
 
-    bool has_spiral_vase = have_perimeters && config->opt_bool("spiral_vase");
-    
-    toggle_field("perimeter_generator", have_perimeters);
-    bool have_arachne = have_perimeters && config->opt_enum<PerimeterGeneratorType>("perimeter_generator") == PerimeterGeneratorType::Arachne;
-    bool have_perimeter_hole = !have_arachne && (config->opt_int("perimeters") == config->opt_int("perimeters_hole") || !config->is_enabled("perimeters_hole"));
-    for (auto el : {"wall_transition_length", "wall_transition_filter_deviation", "wall_transition_angle",
-                    "wall_distribution_count", "min_feature_size", "min_bead_width"}) {
-        toggle_field(el, have_arachne);
-    }
-    toggle_field("perimeters_hole", !have_arachne);
-    
-
-    for (auto el : {"perimeter_loop", "thin_perimeters", "perimeter_round_corners"})
-        toggle_field(el, have_perimeters && !have_arachne);
-
-    bool have_perimeter_loop = config->opt_bool("perimeter_loop") && !have_arachne;
-
-    bool has_external_peri_not_loop = config->opt_bool("external_perimeters_first") && !have_perimeter_loop;
-    toggle_field("external_perimeters_vase", has_external_peri_not_loop);
-    toggle_field("external_perimeters_vase_min_height", has_external_peri_not_loop && config->opt_bool("external_perimeters_vase"));
-    toggle_field("external_perimeters_first_force", has_external_peri_not_loop && !have_arachne );
-    bool is_ext_forced = config->opt_bool("external_perimeters_first_force");
-    for (auto el : { "external_perimeters_nothole", "external_perimeters_hole"})
-        toggle_field(el, has_external_peri_not_loop && !have_arachne && !is_ext_forced);
-
-    toggle_field("perimeter_bonding", config->opt_bool("external_perimeters_first") && !have_arachne && config->option("perimeter_overlap")->get_float() == 100.f && config->option("external_perimeter_overlap")->get_float() == 100.f);
-
-    
-    toggle_field("no_perimeter_unsupported_algo", have_perimeters);
-    toggle_field("only_one_perimeter_top", have_perimeters);
-    toggle_field("only_one_perimeter_first_layer", config->opt_int("perimeters") > 1);
-    bool have_overhangs_reverse = have_perimeters && !have_arachne && !config->opt_bool("perimeter_reverse");
-    toggle_field("overhangs_reverse", have_overhangs_reverse);
-    toggle_field("overhangs_reverse_threshold", have_overhangs_reverse && config->opt_bool("overhangs_reverse"));
-    toggle_field("overhangs_speed_enforce", have_perimeters && !have_perimeter_loop);
-    toggle_field("min_width_top_surface", have_perimeters && config->opt_bool("only_one_perimeter_top"));
-    toggle_field("thin_perimeters_all", have_perimeters && config->option("thin_perimeters")->get_float() != 0 && !have_arachne);
-    bool have_thin_wall = !have_arachne && have_perimeters;
-    toggle_field("thin_walls", have_thin_wall);
-    for (auto el : { "thin_walls_min_width", "thin_walls_overlap", "thin_walls_merge" })
-        toggle_field(el, have_thin_wall && config->opt_bool("thin_walls"));
-
-    for (auto el : { "seam_angle_cost", "seam_travel_cost", "seam_visibility" })
-        toggle_field(el, have_perimeters && config->option<ConfigOptionEnum<SeamPosition>>("seam_position")->value == SeamPosition::spCost);
-
-    toggle_field("perimeter_loop_seam", have_perimeter_loop);
-
-    bool have_notch = have_perimeters && (config->option("seam_notch_all")->get_float() != 0 ||
-                                          config->option("seam_notch_inner")->get_float() != 0 ||
-                                          config->option("seam_notch_outer")->get_float() != 0);
-    toggle_field("seam_notch_angle", have_notch);
-
-    bool have_gap_fill = !have_arachne;
-    toggle_field("gap_fill_enabled", have_gap_fill);
-    for (auto el : { "gap_fill_last"})
-        toggle_field(el, have_gap_fill && config->opt_bool("gap_fill_enabled"));
-    if (have_gap_fill) {
-        have_gap_fill = config->opt_bool("gap_fill_enabled");
-        for (InfillPattern ip : {config->opt_enum<InfillPattern>("bottom_fill_pattern"),
-                                 config->opt_enum<InfillPattern>("solid_fill_pattern"),
-                                 config->opt_enum<InfillPattern>("top_fill_pattern")}) {
-            if (ip == InfillPattern::ipConcentricGapFill || ip == InfillPattern::ipRectilinearWGapFill ||
-                ip == InfillPattern::ipMonotonicWGapFill) {
-                have_gap_fill = true;
-            }
-        }
-    }
-    for (auto el : { "gap_fill_extension", "gap_fill_max_width", "gap_fill_min_area", "gap_fill_min_length", "gap_fill_min_width" })
-        toggle_field(el, have_gap_fill);
-    // gap fill  can appear in infill
-    //toggle_field("gap_fill_speed", have_perimeters && config->opt_bool("gap_fill_enabled"));
-
-    for (auto el : { "fuzzy_skin_thickness", "fuzzy_skin_point_dist" })
-        toggle_field(el, config->option<ConfigOptionEnum<FuzzySkinType>>("fuzzy_skin")->value != FuzzySkinType::None);
-
-    bool have_infill = config->option<ConfigOptionPercent>("fill_density")->value > 0;
-    // infill_extruder uses the same logic as in Print::extruders()
-    for (auto el : { "fill_aligned_z", "fill_pattern", "infill_connection", "infill_every_layers", "infill_only_where_needed",
-                    "solid_infill_every_layers", "solid_infill_below_area", "solid_infill_below_layer_area", "solid_infill_below_width",
-                    "infill_extruder", "infill_anchor_max" })
-        toggle_field(el, have_infill);
-    // Only allow configuration of open anchors if the anchoring is enabled.
-    bool has_infill_anchors = have_infill && config->option<ConfigOptionEnum<InfillConnection>>("infill_connection")->value != InfillConnection::icNotConnected;
-    toggle_field("infill_anchor_max", has_infill_anchors);
-    has_infill_anchors = has_infill_anchors && config->option<ConfigOptionFloatOrPercent>("infill_anchor_max")->value > 0;
-    toggle_field("infill_anchor", has_infill_anchors);
-
-    bool can_have_infill_dense = config->option<ConfigOptionPercent>("fill_density")->value < 50;
-    for (auto el : { "infill_dense" })
-        toggle_field(el, can_have_infill_dense);
-
-    bool have_infill_dense = config->opt_bool("infill_dense") && can_have_infill_dense;
-    for (auto el : { "infill_dense_algo" })
-        toggle_field(el, have_infill_dense);
-    if(have_infill)
-        for (auto el : { "infill_every_layers", "infill_only_where_needed" })
-            toggle_field(el, !have_infill_dense);
-
-    bool has_top_solid_infill 	 = config->opt_int("top_solid_layers") > 0 || has_spiral_vase || config->opt_int("solid_infill_every_layers") == 1;
-    bool has_bottom_solid_infill = config->opt_int("bottom_solid_layers") > 0 || config->opt_int("solid_infill_every_layers") == 1;
-    bool has_solid_infill 		 = has_top_solid_infill || has_bottom_solid_infill || (have_infill && (config->opt_int("solid_infill_every_layers") > 0 || config->opt_float("solid_infill_below_area") > 0));
-    // solid_infill_extruder uses the same logic as in Print::extruders()
-    for (auto el : { "top_fill_pattern", "bottom_fill_pattern", "solid_fill_pattern", "enforce_full_fill_volume", "external_infill_margin", "bridged_infill_margin",
-        "solid_infill_extruder", "solid_infill_extrusion_width", "solid_nfill_extrusion_change_odd_layers", "solid_infill_extrusion_spacing", "solid_infill_speed" })
-        toggle_field(el, has_solid_infill);
-
-    toggle_field("infill_first", (has_solid_infill || have_infill));
-
-    for (auto el : {"fill_angle_cross","fill_angle_follow_model","fill_angle_increment", "fill_angle_template", "bridge_angle", "infill_extrusion_width",
-                    "infill_extrusion_spacing", "infill_extrusion_change_odd_layers", "infill_speed" })
-        toggle_field(el, have_infill || has_solid_infill);
-        
-    toggle_field("fill_angle", (have_infill || has_solid_infill) && ((ConfigOptionVectorBase*)config->option("fill_angle_template"))->size() == 0);
-
-    const bool has_ensure_vertical_shell_thickness = config->opt_enum<EnsureVerticalShellThickness>("ensure_vertical_shell_thickness") != EnsureVerticalShellThickness::Disabled;
-    toggle_field("top_solid_min_thickness", ! has_spiral_vase && has_top_solid_infill && has_ensure_vertical_shell_thickness);
-    toggle_field("bottom_solid_min_thickness", ! has_spiral_vase && has_bottom_solid_infill && has_ensure_vertical_shell_thickness);
-
-    //speed
-    for (auto el : { "small_perimeter_min_length", "small_perimeter_max_length" })
-        toggle_field(el, config->option("small_perimeter_speed")->get_float() > 0);
-
-    bool has_ironing_pattern = config->opt_enum<InfillPattern>("top_fill_pattern") == InfillPattern::ipSmooth
-        || config->opt_enum<InfillPattern>("bottom_fill_pattern") == InfillPattern::ipSmooth
-        || config->opt_enum<InfillPattern>("solid_fill_pattern") == InfillPattern::ipSmooth;
-    for (auto el : {"fill_smooth_width, fill_smooth_distribution" })
-        toggle_field(el, has_ironing_pattern);
-
-    for (auto el : { "ironing", "top_fill_pattern", "infill_connection_top",  "top_infill_extrusion_width",  "top_infill_extrusion_spacing", "top_solid_infill_speed" })
-        toggle_field(el, has_top_solid_infill || (has_spiral_vase && has_bottom_solid_infill));
-
-    for (auto el : { "bottom_fill_pattern", "infill_connection_bottom" })
-        toggle_field(el, has_bottom_solid_infill);
-
-    for (auto el : { "solid_fill_pattern", "infill_connection_solid", "bridge_fill_pattern", "infill_connection_bridge" })
-        toggle_field(el, has_solid_infill); // should be top_solid_layers") > 1 || bottom_solid_layers") > 1
-
-    for (auto el : { "hole_to_polyhole_threshold", "hole_to_polyhole_twisted" })
-        toggle_field(el, config->opt_bool("hole_to_polyhole"));
-
-    for (auto el : { "overhangs_bridge_threshold", "overhangs_bridge_upper_layers" })
-        toggle_field(el, config->get_float("overhangs_max_slope") > 0);
-
-    bool have_skirt = config->opt_int("skirts") > 0;
-    toggle_field("skirt_height", have_skirt && config->opt_enum<DraftShield>("draft_shield") != dsEnabled);
-    toggle_field("skirt_width", have_skirt);
-    for (auto el : { "skirt_brim", "skirt_distance", "skirt_distance_from_brim", "draft_shield", "min_skirt_length" })
-        toggle_field(el, have_skirt);
-
-    bool have_brim = config->opt_float("brim_width") > 0 || config->opt_float("brim_width_interior") > 0;
-    toggle_field("brim_separation", have_brim);
-    // perimeter_extruder uses the same logic as in Print::extruders()
-    toggle_field("perimeter_extruder", have_perimeters || have_brim);
-
-    toggle_field("brim_ears", config->opt_float("brim_width") > 0);
-    toggle_field("brim_inside_holes", config->opt_float("brim_width") > 0 && config->opt_float("brim_width_interior") == 0);
-    toggle_field("brim_ears_max_angle", have_brim && config->opt_bool("brim_ears"));
-    toggle_field("brim_ears_pattern", have_brim && config->opt_bool("brim_ears"));
-
-    bool have_raft = config->opt_int("raft_layers") > 0;
-    bool have_support_material = config->opt_bool("support_material") || have_raft;
-    bool have_support_material_auto = have_support_material && config->opt_bool("support_material_auto");
-    bool have_support_interface = have_support_material && (config->opt_int("support_material_interface_layers") > 0 || config->opt_int("support_material_bottom_interface_layers") > 0);
-    bool have_support_soluble = have_support_material && ((ConfigOptionEnumGeneric*)config->option("support_material_contact_distance_type"))->value == zdNone;
-    auto support_material_style = config->opt_enum<SupportMaterialStyle>("support_material_style");
-    for (auto el : { "support_material_style", "support_material_pattern", "support_material_with_sheath",
-                    "support_material_spacing", "support_material_angle", "support_material_angle_height", 
-                    "support_material_bottom_interface_layers", "support_material_interface_layers",
-                    "dont_support_bridges", "support_material_extrusion_width",
-                    "support_material_contact_distance_type",
-                    "support_material_xy_spacing",
-                    "support_material_layer_height"})
-        toggle_field(el, have_support_material);
-    toggle_field("support_material_threshold", have_support_material_auto);
-    toggle_field("support_material_bottom_contact_distance", have_support_material && ! have_support_soluble);
-    toggle_field("support_material_closing_radius", have_support_material && support_material_style == smsSnug);
-
-    const bool has_organic_supports = support_material_style == smsOrganic && 
-                                     (config->opt_bool("support_material") || 
-                                      config->opt_int("support_material_enforce_layers") > 0);
-    for (const std::string& key : { "support_tree_angle", "support_tree_angle_slow", "support_tree_branch_diameter",
-                                    "support_tree_branch_diameter_angle", "support_tree_branch_diameter_double_wall", 
-                                    "support_tree_tip_diameter", "support_tree_branch_distance", "support_tree_top_rate" })
-        toggle_field(key, has_organic_supports);
-
-    for (auto el : { "support_material_contact_distance", "support_material_bottom_contact_distance" })
-        toggle_field(el, have_support_material && !have_support_soluble);
-
-    for (auto el : { "support_material_bottom_interface_pattern", "support_material_top_interface_pattern", "support_material_interface_spacing", "support_material_interface_extruder",
-                    "support_material_interface_speed", "support_material_interface_contact_loops", "support_material_interface_layer_height"
-                    "support_material_interface_angle", "support_material_interface_angle_increment"})
-        toggle_field(el, have_support_material && have_support_interface);
-    toggle_field("support_material_synchronize_layers", have_support_soluble);
-
-    // organic suport don't use soem fields, force disable them.
-    if (has_organic_supports) {
-        for (const std::string &key :
-             {"support_material_interface_layer_height", "support_material_bottom_interface_pattern",
-              "support_material_interface_contact_loops", "support_material_with_sheath", "support_material_pattern",
-              "support_material_spacing", "support_material_angle", "support_material_angle_height", "support_material_layer_height",
-              "support_material_bottom_interface_pattern"})
-            toggle_field(key, false);
-    }
-
-    toggle_field("perimeter_extrusion_width", have_perimeters || have_brim);
-    toggle_field("perimeter_extrusion_spacing", have_perimeters || have_brim);
-    toggle_field("perimeter_extrusion_change_odd_layers", have_perimeters || have_brim);
-    toggle_field("skirt_extrusion_width", have_skirt);
-    toggle_field("support_material_extruder", have_support_material || have_skirt);
-    toggle_field("support_material_speed", have_support_material || have_skirt || have_brim);
-    toggle_field("brim_speed", have_brim || have_skirt);
-
-    bool have_raft_soluble = have_support_material && ((ConfigOptionEnumGeneric*)config->option("raft_contact_distance_type"))->value == zdNone;
-    toggle_field("raft_contact_distance", have_raft && !have_raft_soluble);
-    for (auto el : { "raft_expansion", "first_layer_acceleration_over_raft", "first_layer_speed_over_raft",
-        "raft_layer_height", "raft_interface_layer_height"})
-        toggle_field(el, have_raft);
-
-    //for default_extrusion_width/spacing, you need to ahve at least an extrusion_width with 0
-    auto opt_first_layer_width = config->option("first_layer_extrusion_width");
-    auto opt_first_layer_infill_width = config->option("first_layer_infill_extrusion_width");
-    assert(opt_first_layer_width);
-    assert(opt_first_layer_infill_width);
-    bool have_default_width = 
-        (opt_first_layer_width->is_enabled() && opt_first_layer_width->get_float() == 0) ||
-        (opt_first_layer_infill_width->is_enabled() && opt_first_layer_infill_width->get_float() == 0) ||
-        (config->option("perimeter_extrusion_width")->get_float() == 0 && (have_perimeters || have_brim)) ||
-        (config->option("external_perimeter_extrusion_width")->get_float() == 0 && have_perimeters) ||
-        (config->option("infill_extrusion_width")->get_float() == 0 && (have_infill || has_solid_infill)) ||
-        (config->option("solid_infill_extrusion_width")->get_float() == 0 && has_solid_infill) ||
-        (config->option("top_infill_extrusion_width")->get_float() == 0 && has_top_solid_infill) ||
-        (config->option("support_material_extrusion_width")->get_float() == 0 && have_support_material) ||
-        (config->option("skirt_extrusion_width")->get_float() == 0 && have_skirt);
-    toggle_field("extrusion_width", have_default_width);
-    toggle_field("extrusion_spacing", have_default_width);
-    
-    toggle_field("first_layer_extrusion_spacing", opt_first_layer_width->is_enabled());
-    toggle_field("first_layer_infill_extrusion_spacing", opt_first_layer_infill_width->is_enabled());
-    
-
-    bool has_PP_ironing = has_top_solid_infill && config->opt_bool("ironing");
-    for (auto el : { "ironing_type", "ironing_flowrate", "ironing_spacing", "ironing_angle" })
-        toggle_field(el, has_PP_ironing);
-
-    bool has_ironing = has_PP_ironing || has_ironing_pattern;
-    for (auto el : { "ironing_speed" })
-        toggle_field(el, has_ironing);
-    
-
-    bool have_sequential_printing = config->opt_bool("complete_objects") || config->opt_float("parallel_objects_step") > 0;
-    for (auto el : { /*"extruder_clearance_radius", "extruder_clearance_height",*/ "complete_objects_one_skirt",
-        "complete_objects_sort"})
-        toggle_field(el, have_sequential_printing);
-    toggle_field("parallel_objects_step", !config->opt_bool("complete_objects"));
-
-    bool have_ooze_prevention = config->opt_bool("ooze_prevention");
-    toggle_field("standby_temperature_delta", have_ooze_prevention);
-
-    bool have_wipe_tower = config->opt_bool("wipe_tower");
-    for (auto el : { "wipe_tower_x", "wipe_tower_y", "wipe_tower_width", "wipe_tower_rotation_angle", "wipe_tower_brim_width",
-                     "wipe_tower_cone_angle", "wipe_tower_extra_spacing",
-                     "wipe_tower_bridging", "wipe_tower_brim", "wipe_tower_no_sparse_layers", "single_extruder_multi_material_priming",
-                     "wipe_tower_speed", "wipe_tower_wipe_starting_speed",
-                     "wipe_tower_extrusion_width" })
-        toggle_field(el, have_wipe_tower);
-
-    bool have_non_zero_mmu_segmented_region_max_width = config->opt_float("mmu_segmented_region_max_width") > 0.;
-    toggle_field("mmu_segmented_region_interlocking_depth", have_non_zero_mmu_segmented_region_max_width);
-
-    toggle_field("avoid_crossing_curled_overhangs", !config->opt_bool("avoid_crossing_perimeters"));
-    toggle_field("avoid_crossing_perimeters", !config->opt_bool("avoid_crossing_curled_overhangs"));
-
-    bool have_avoid_crossing_perimeters = config->opt_bool("avoid_crossing_perimeters");
-    toggle_field("avoid_crossing_perimeters_max_detour", have_avoid_crossing_perimeters);
-    toggle_field("avoid_crossing_not_first_layer", have_avoid_crossing_perimeters);
-    toggle_field("avoid_crossing_top", have_avoid_crossing_perimeters);
-    
-    toggle_field("enforce_retract_first_layer", config->opt_bool("only_retract_when_crossing_perimeters"));
-
-
-    for (auto el : { "fill_smooth_width", "fill_smooth_distribution" })
-        toggle_field(el, (has_top_solid_infill && config->option<ConfigOptionEnum<InfillPattern>>("top_fill_pattern")->value == InfillPattern::ipSmooth)
-            || (has_bottom_solid_infill && config->option<ConfigOptionEnum<InfillPattern>>("bottom_fill_pattern")->value == InfillPattern::ipSmooth)
-            || (has_solid_infill && config->option<ConfigOptionEnum<InfillPattern>>("solid_fill_pattern")->value == InfillPattern::ipSmooth)
-            || (have_support_material && config->option<ConfigOptionEnum<InfillPattern>>("support_material_top_interface_pattern")->value == InfillPattern::ipSmooth)
-            || (have_support_material && config->option<ConfigOptionEnum<InfillPattern>>("support_material_bottom_interface_pattern")->value == InfillPattern::ipSmooth));
-
-    //TODO: can the milling_diameter or the milling_cutter be check to enable/disable this?
-    for (auto el : { "milling_after_z", "milling_extra_size", "milling_speed" })
-        toggle_field(el, config->opt_bool("milling_post_process"));
-
-    bool have_default_acceleration = config->option<ConfigOptionFloatOrPercent>("default_acceleration")->value > 0;
-    for (auto el : { "perimeter_acceleration", "external_perimeter_acceleration", "thin_walls_acceleration" })
-        toggle_field(el, have_default_acceleration && have_perimeters);
-    toggle_field("infill_acceleration", have_default_acceleration && have_infill);
-    toggle_field("solid_infill_acceleration", have_default_acceleration && has_solid_infill);
-    toggle_field("top_solid_infill_acceleration", have_default_acceleration && has_top_solid_infill);
-    toggle_field("ironing_acceleration", have_default_acceleration && has_ironing);
-    toggle_field("support_material_acceleration", have_default_acceleration && (have_support_material || have_brim || have_skirt));
-    toggle_field("support_material_interface_acceleration", have_default_acceleration && have_support_material && have_support_interface);
-    toggle_field("brim_acceleration", have_default_acceleration && (have_brim || have_skirt));
-    for (auto el : { "bridge_acceleration", "internal_bridge_acceleration", "overhangs_acceleration", "gap_fill_acceleration", "travel_acceleration", "travel_deceleration_use_target", "first_layer_acceleration" })
-        toggle_field(el, have_default_acceleration);
-
-    // for default speed, it needs at least a dependent field with a %
-    toggle_field("default_speed", config->option<ConfigOptionFloatOrPercent>("perimeter_speed")->percent || 
-        config->option<ConfigOptionFloatOrPercent>("solid_infill_speed")->percent || 
-        config->option<ConfigOptionFloatOrPercent>("bridge_speed")->percent || 
-        config->option<ConfigOptionFloatOrPercent>("support_material_speed")->percent);
-    toggle_field("max_print_speed", config->opt_float("max_volumetric_speed") != 0);
+    this->apply_plugin_gui_rules(config, -1, RAW_PRESET_TYPE_FFF_PRINT, visible_settings);
 }
 
 
@@ -725,7 +410,7 @@ void ConfigManipulation::update_printer_fff_config(DynamicPrintConfig *config,
         }
     }
 }
-void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, DynamicPrintConfig &full_config)
+void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, const std::vector<OptionKeyIdx>* visible_settings)
 {
 
     size_t extruder_count = config->option("nozzle_diameter")->size();
@@ -733,16 +418,17 @@ void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, 
     toggle_field("single_extruder_multi_material", extruder_count > 1);
 
     //thumbnails
-    bool custom_color = config->opt_bool("thumbnails_custom_color");
+    bool custom_color = config->option("thumbnail_color_mode")->get_int() == int(ThumbnailColorMode::Uniform);
     toggle_field("thumbnails_color", custom_color);
-    const ConfigOptionEnum<GCodeThumbnailsFormat>* thumbnails_format = config->option<ConfigOptionEnum<GCodeThumbnailsFormat>>("thumbnails_format");
+    const ConfigOption* thumbnails_format = config->option("thumbnails_format");
     
     if (thumbnails_format) {
-        toggle_field("thumbnails_end_file", thumbnails_format->value != (GCodeThumbnailsFormat::BIQU));
-        toggle_field("thumbnails_tag_format", thumbnails_format->value != (GCodeThumbnailsFormat::BIQU));
+        toggle_field("thumbnails_end_file", thumbnails_format->serialize() != "BIQU");
+        toggle_field("thumbnails_tag_format", thumbnails_format->serialize() != "BIQU");
     }
 
     bool have_arc_fitting = config->option("arc_fitting")->get_int() != int(ArcFittingType::Disabled);
+    toggle_field("arc_fitting_ignore_holes", have_arc_fitting);
     toggle_field("arc_fitting_resolution", have_arc_fitting);
     toggle_field("arc_fitting_tolerance", have_arc_fitting);
 
@@ -755,7 +441,7 @@ void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, 
     toggle_field("gcode_min_resolution", gcode_min_length || max_gcode_per_second);
     toggle_field("gcode_command_buffer", max_gcode_per_second);
 
-    auto flavor = config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
+    auto flavor = gcode_flavor(*config);
     bool is_marlin_flavor = flavor == gcfMarlinLegacy || flavor == gcfMarlinFirmware;
     // Disable silent mode for non-marlin firmwares.
     toggle_field("silent_mode", is_marlin_flavor);
@@ -799,22 +485,20 @@ void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, 
 
         // some options only apply when not using firmware retraction
         vec.resize(0);
-        vec = { "retract_speed", "deretract_speed", "retract_before_wipe", "retract_restart_extra", "wipe", "wipe_speed" , "wipe_only_crossing"};
+        vec = { "retract_speed", "deretract_speed", "retract_before_wipe",
+            "retract_restart_extra", "wipe", "wipe_speed" , "wipe_only_crossing",
+            "wipe_return"};
         for (auto el : vec) {
             toggle_field(el, retraction && !use_firmware_retraction, i);
         }
 
         bool wipe = config->opt_bool("wipe", i) && have_retract_length;
         vec.resize(0);
-        vec = { "retract_before_wipe", "wipe_only_crossing", "wipe_speed" };
+        vec = { "retract_before_wipe", "wipe_only_crossing", "wipe_return", "wipe_speed" };
         for (auto el : vec) {
             toggle_field(el, wipe, i);
         }
 
-        // wipe_only_crossing can only work if avoid_crossing_perimeters
-        if (!full_config.option("avoid_crossing_perimeters")->get_bool()) {
-            toggle_field("wipe_only_crossing", false, i);
-        }
         
         toggle_field("travel_lift_before_obstacle", ramping_lift, i);
 
@@ -822,6 +506,10 @@ void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, 
 
         bool toolchange_retraction = config->opt_float("retract_length_toolchange", i) > 0;
         toggle_field("retract_restart_extra_toolchange", extruder_count > 1 && toolchange_retraction, i);
+        toggle_field("retract_restart_toolchange_on_perimeter", extruder_count > 1 && toolchange_retraction, i);
+        toggle_field("retract_restart_wipe_toolchange", extruder_count > 1 && toolchange_retraction, i);
+
+        this->apply_plugin_gui_rules(config, int(i), RAW_PRESET_TYPE_FFF_PRINTER, visible_settings);
     }
 
     if (config->opt_bool("single_extruder_multi_material") && extruder_count > 1) {
@@ -830,9 +518,11 @@ void ConfigManipulation::toggle_printer_fff_options(DynamicPrintConfig *config, 
             toggle_field(el, have_advanced_wipe_volume);
         }
     }
+
+    this->apply_plugin_gui_rules(config, -1, RAW_PRESET_TYPE_FFF_PRINTER, visible_settings);
 }
 
-void ConfigManipulation::toggle_print_sla_options(DynamicPrintConfig* config)
+void ConfigManipulation::toggle_print_sla_options(DynamicPrintConfig* config, const std::vector<OptionKeyIdx>* visible_settings)
 {
     bool supports_en = config->opt_bool("supports_enable");
     sla::SupportTreeType treetype = config->opt_enum<sla::SupportTreeType>("support_tree_type");
@@ -899,6 +589,8 @@ void ConfigManipulation::toggle_print_sla_options(DynamicPrintConfig* config)
     toggle_field("pad_object_connector_stride", zero_elev);
     toggle_field("pad_object_connector_width", zero_elev);
     toggle_field("pad_object_connector_penetration", zero_elev);
+
+    this->apply_plugin_gui_rules(config, -1, RAW_PRESET_TYPE_SLA_PRINT, visible_settings);
 }
 
 

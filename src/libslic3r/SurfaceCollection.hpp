@@ -1,15 +1,19 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) Slic3r 2013 - 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_SurfaceCollection_hpp_
 #define slic3r_SurfaceCollection_hpp_
 
-#include "libslic3r.h"
-#include "Surface.hpp"
+#include <cstddef>
 #include <initializer_list>
+#include <utility>
 #include <vector>
+
+#include "Surface.hpp"
 
 namespace Slic3r {
 
@@ -36,7 +40,10 @@ public:
     void remove_type(const SurfaceType type);
     void remove_type(const SurfaceType type, ExPolygons *polygons);
     void remove_types(std::initializer_list<SurfaceType> types);
+    //Deprecated, use ExPolygons
     void filter_by_type(const SurfaceType type, Polygons* polygons) const;
+    void filter_by_type(const SurfaceType type, ExPolygons &polygons) const;
+    //Deprecated
     void filter_by_type_flag(Polygons* polygons, const SurfaceType flags_needed, const SurfaceType flags_not_allowed = stNone) const;
     void set_type(SurfaceType type) {
         for (Surface &surface : this->surfaces)

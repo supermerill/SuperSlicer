@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Lukáš Hejl @hejllukas, Filip Sykala @Jony01, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) 2017 Eyal Soha @eyal0
 ///|/ Copyright (c) Slic3r 2013 - 2016 Alessandro Ranellucci @alranel
@@ -7,14 +8,16 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_Line_hpp_
 #define slic3r_Line_hpp_
 
+#include <type_traits>
+
 #include "libslic3r.h"
 #include "Point.hpp"
-
-#include <type_traits>
+#include "TypeTraits.hpp"
 
 namespace Slic3r {
 
@@ -27,8 +30,6 @@ class ThickLine;
 typedef std::vector<Line> Lines;
 typedef std::vector<Line3> Lines3;
 typedef std::vector<ThickLine> ThickLines;
-
-Linef3 transform(const Linef3& line, const Transform3d& t);
 
 namespace line_alg {
 
@@ -76,7 +77,7 @@ auto angle_to_x(const L &l)
 
 // Distance to the closest point of line.
 template<class L>
-inline double distance_to_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &point, Vec<Dim<L>, Scalar<L>> *nearest_point)
+inline distsqrf_t distance_to_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &point, Vec<Dim<L>, Scalar<L>> *nearest_point)
 {
     using VecType = Vec<Dim<L>, double>;
     const VecType  v  = (get_b(line) - get_a(line)).template cast<double>();
@@ -108,17 +109,17 @@ inline double distance_to_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &p
 
 // Distance to the closest point of line.
 template<class L>
-double distance_to_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
+distsqrf_t distance_to_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
 {
     Vec<Dim<L>, Scalar<L>> nearest_point;
     return distance_to_squared<L>(line, point, &nearest_point);
 }
 
-template<class L>
-double distance_to(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
-{
-    return std::sqrt(distance_to_squared(line, point));
-}
+//template<class L>
+//distf_t distance_to(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
+//{
+//    return std::sqrt(distance_to_squared(line, point));
+//}
 
 // Returns a squared distance to the closest point on the infinite.
 // Returned nearest_point (and returned squared distance to this point) could be beyond the 'a' and 'b' ends of the segment.
@@ -144,7 +145,7 @@ double distance_to_infinite_squared(const L &line, const Vec<Dim<L>, Scalar<L>> 
 // Returns a squared distance to the closest point on the infinite.
 // Closest point (and returned squared distance to this point) could be beyond the 'a' and 'b' ends of the segment.
 template<class L>
-double distance_to_infinite_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
+distsqrf_t distance_to_infinite_squared(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
 {
     Vec<Dim<L>, Scalar<L>> nearest_point;
     return distance_to_infinite_squared<L>(line, point, &nearest_point);
@@ -153,7 +154,7 @@ double distance_to_infinite_squared(const L &line, const Vec<Dim<L>, Scalar<L>> 
 // Returns a distance to the closest point on the infinite.
 // Closest point (and returned squared distance to this point) could be beyond the 'a' and 'b' ends of the segment.
 template<class L>
-double distance_to_infinite(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
+distf_t distance_to_infinite(const L &line, const Vec<Dim<L>, Scalar<L>> &point)
 {
     return std::sqrt(distance_to_infinite_squared(line, point));
 }
@@ -209,14 +210,14 @@ public:
     void   translate(double x, double y) { this->translate(Point(x, y)); }
     void   rotate(double angle, const Point &center) { this->a.rotate(angle, center); this->b.rotate(angle, center); }
     void   reverse() { std::swap(this->a, this->b); }
-    coordf_t length() const { return (b.cast<coordf_t>() - a.cast<coordf_t>()).norm(); }
+    distf_t length() const { return (b.cast<coordf_t>() - a.cast<coordf_t>()).norm(); }
     Point  midpoint() const { return (this->a + this->b) / 2; }
     bool   intersection_infinite(const Line &other, Point* point) const;
     bool   operator==(const Line &rhs) const { return this->a == rhs.a && this->b == rhs.b; }
-    double distance_to_squared(const Point &point) const { return distance_to_squared(point, this->a, this->b); }
-    double distance_to_squared(const Point &point, Point *closest_point) const { return line_alg::distance_to_squared(*this, point, closest_point); }
-    coordf_t distance_to(const Point &point) const { return distance_to(point, this->a, this->b); }
-    double distance_to_infinite_squared(const Point &point, Point *closest_point) const { return line_alg::distance_to_infinite_squared(*this, point, closest_point); }
+    distsqrf_t distance_to_squared(const Point &point) const { return distance_to_squared_abp(this->a, this->b, point); }
+    distsqrf_t distance_to_squared(const Point &point, Point *closest_point) const { return distance_to_squared_abp(this->a, this->b, point, closest_point); }
+    coordf_t distance_to(const Point &point) const { return std::sqrt(distance_to_squared_abp(this->a, this->b, point)); }
+    distsqrf_t distance_to_infinite_squared(const Point &point, Point *closest_point) const { return line_alg::distance_to_infinite_squared(*this, point, closest_point); }
     coordf_t perp_distance_to(const Point &point) const;
     bool   parallel_to(double angle) const;
     bool   parallel_to(const Line& line) const;
@@ -233,17 +234,20 @@ public:
     // Extend the line from both sides by an offset.
     void   extend(coordf_t offset);
 
-    static inline double distance_to_squared(const Point &point, const Point &a, const Point &b) { return line_alg::distance_to_squared(Line{a, b}, Vec<2, coord_t>{point}); }
-    static coordf_t distance_to(const Point &point, const Point &a, const Point &b) { return sqrt(distance_to_squared(point, a, b)); }
+    // not precise enough. something is lost in the abstraction.
+    // { return line_alg::distance_to_squared(Line{a, b}, Vec<2, coord_t>{point}); }
+    //static coordf_t distance_to_abp(const Point &a, const Point &b, const Point &point) { return sqrt(distance_to_squared_abp(a, b, point)); }
     Point point_at(coordf_t distance) const;
     coord_t dot(const Line &l2) const { return vector().dot(l2.vector()); }
-    void extend_end(coordf_t distance) { Line line = *this; line.reverse(); this->b = line.point_at(-distance); }
-    void extend_start(coordf_t distance) { this->a = this->point_at(-distance); }
+    void extend_end(distf_t distance) { Line line = *this; line.reverse(); this->b = line.point_at(-distance); }
+    void extend_start(distf_t distance) { this->a = this->point_at(-distance); }
 
     // Returns a distance to the closest point on the infinite.
     // Closest point (and returned squared distance to this point) could be beyond the 'a' and 'b' ends of the segment.
-    static inline double distance_to_infinite_squared(const Point &point, const Point &a, const Point &b) { return line_alg::distance_to_infinite_squared(Line{a, b}, Vec<2, coord_t>{point}); }
+    static inline distsqrf_t distance_to_infinite_squared(const Point &point, const Point &a, const Point &b) { return line_alg::distance_to_infinite_squared(Line{a, b}, Vec<2, coord_t>{point}); }
     static coordf_t distance_to_infinite(const Point &point, const Point &a, const Point &b) { return sqrt(distance_to_infinite_squared(point, a, b)); }
+    // version optimized to work on int-4 Points, to reduce cast & to avoid precision issues.
+    static double distance_to_squared_abp(const Point &a, const Point &b, const Point &point, Point *nearest_point = nullptr);
 
     Point a;
     Point b;
@@ -331,6 +335,29 @@ BoundingBox get_extents(const Lines &lines);
 // start Boost
 #include <boost/polygon/polygon.hpp>
 namespace boost { namespace polygon {
+    template <>
+    struct geometry_concept<Slic3r::Point> { using type = point_concept; };
+
+    template <>
+    struct point_traits<Slic3r::Point> {
+        using coordinate_type = coord_t;
+
+        static inline coordinate_type get(const Slic3r::Point& point, orientation_2d orient) {
+            return static_cast<coordinate_type>(point((orient == HORIZONTAL) ? 0 : 1));
+        }
+    };
+
+    template <>
+    struct point_mutable_traits<Slic3r::Point> {
+        using coordinate_type = coord_t;
+        static inline void set(Slic3r::Point& point, orientation_2d orient, coord_t value) {
+            point((orient == HORIZONTAL) ? 0 : 1) = value;
+        }
+        static inline Slic3r::Point construct(coord_t x_value, coord_t y_value) {
+            return Slic3r::Point(x_value, y_value);
+        }
+    };
+
     template <>
     struct geometry_concept<Slic3r::Line> { typedef segment_concept type; };
 

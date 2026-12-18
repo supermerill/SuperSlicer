@@ -1,18 +1,21 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Oleksandra Iushchenko @YuSanka, Filip Sykala @Jony01
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "EmbossJob.hpp"
 
 #include <stdexcept>
-#include <type_traits>
+
 #include <boost/log/trivial.hpp>
 
-#include <libslic3r/Model.hpp>
-#include <libslic3r/Format/OBJ.hpp> // load_obj for default mesh
-#include <libslic3r/CutSurface.hpp> // use surface cuts
-#include <libslic3r/BuildVolume.hpp> // create object
-#include <libslic3r/SLA/ReprojectPointsOnMesh.hpp>
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Format/OBJ.hpp" // load_obj for default mesh
+#include "libslic3r/CutSurface.hpp" // use surface cuts
+#include "libslic3r/BuildVolume.hpp" // create object
+#include "libslic3r/SLA/ReprojectPointsOnMesh.hpp"
 
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
@@ -26,7 +29,7 @@
 #include "slic3r/GUI/CameraUtils.hpp"
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/3DScene.hpp"
-#include "slic3r/GUI/Jobs/Worker.hpp" 
+#include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 #include "slic3r/Utils/RaycastManager.hpp"
 
@@ -376,7 +379,7 @@ void CreateObjectJob::finalize(bool canceled, std::exception_ptr &eptr)
         new_object->ensure_on_bed();
 
         // Actualize right panel and set inside of selection
-        app.obj_list()->paste_objects_into_list({model.objects.size() - 1});
+        app.obj_list()->paste_objects_into_list({model.objects().size() - 1});
     }
 #ifdef _DEBUG
     check_model_ids_validity(model);
@@ -388,7 +391,7 @@ void CreateObjectJob::finalize(bool canceled, std::exception_ptr &eptr)
     GLCanvas3D      *canvas  = plater->canvas3D();
     GLGizmosManager &manager = canvas->get_gizmos_manager();
     if (manager.get_current_type() != m_input.gizmo)
-        manager.open_gizmo(m_input.gizmo);
+        manager.open_gizmo(m_input.gizmo, false);
 
     // redraw scene
     canvas->reload_scene(true);
@@ -597,7 +600,7 @@ bool start_create_volume_without_position(CreateVolumeParams &input, DataBasePtr
 
     Size s = input.canvas.get_canvas_size();
     Vec2d screen_center(s.get_width() / 2., s.get_height() / 2.);
-    const ModelObjectPtrs &objects = selection.get_model()->objects;
+    const ModelObjectPtrs &objects = selection.get_model()->object_ptrs();
 
     // No selected object so create new object
     if (selection.is_empty() || object_idx < 0 || 
@@ -758,8 +761,10 @@ bool check(const DataUpdate &input, bool is_main_thread, bool use_surface)
     assert(input.base != nullptr);
     bool res = input.base != nullptr;
     res &= check(*input.base, check_fontfile, use_surface);
-    if (is_main_thread)
-        assert(get_model_volume(input.volume_id, wxGetApp().model().objects) != nullptr);
+    if (is_main_thread) {
+        ModelObjectPtrs objects = wxGetApp().model().object_ptrs();
+        assert(get_model_volume(input.volume_id, objects) != nullptr);
+    }
     assert(input.base->cancel != nullptr);
     res &= input.base->cancel != nullptr;
     if (is_main_thread)
@@ -835,9 +840,6 @@ std::vector<BoundingBoxes> create_line_bounds(const ExPolygonsWithIds &shapes, s
 
 template<typename Fnc> TriangleMesh create_mesh_per_glyph(DataBase &input, Fnc was_canceled)
 {
-    // method use square of coord stored into int64_t
-    static_assert( (std::is_same<Point::coord_type, int32_t>() && std::is_same<Coord2, int64_t>())
-        || (std::is_same<Point::coord_type, int64_t>() && std::is_same<Coord2, double>()));
     const EmbossShape &shape = input.create_shape();
     if (shape.shapes_with_ids.empty())
         return {};
@@ -854,7 +856,7 @@ template<typename Fnc> TriangleMesh create_mesh_per_glyph(DataBase &input, Fnc w
     // half of font em size for direction of letter emboss
     // double  em_2_mm      = prop.size_in_mm / 2.; // TODO: fix it
     double em_2_mm = 5.;
-    int32_t em_2_polygon = static_cast<int32_t>(std::round(scale_t(em_2_mm)));
+    int32_t em_2_polygon = static_cast<int32_t>(std::round(scale_i(em_2_mm)));
 
     size_t s_i_offset = 0; // shape index offset(for next lines)
     indexed_triangle_set result;
@@ -881,7 +883,7 @@ template<typename Fnc> TriangleMesh create_mesh_per_glyph(DataBase &input, Fnc w
             Eigen::AngleAxisd rotate(angle + M_PI_2, Vec3d::UnitY());
 
             const PolygonPoint &sample = samples[i];
-            Vec2d offset_vec = unscale(sample.point); // [in mm]
+            Vec2d offset_vec = unscale_p(sample.point); // [in mm]
             Eigen::Translation<double, 3> offset_tr(offset_vec.x(), 0., -offset_vec.y());
             Transform3d tr = offset_tr * rotate * to_zero * scale_tr;
 
@@ -1039,7 +1041,8 @@ void update_volume(TriangleMesh &&mesh, const DataUpdate &data, const Transform3
         Plater::TakeSnapshot snapshot(plater, snap_name, UndoRedo::SnapshotType::GizmoAction);
     }
 
-    ModelVolume *volume = get_model_volume(data.volume_id, plater->model().objects);   
+    ModelObjectPtrs model_objects = plater->model().object_ptrs();
+    ModelVolume *volume = get_model_volume(data.volume_id, model_objects);
 
     // could appear when user delete edited volume
     if (volume == nullptr)
@@ -1069,7 +1072,7 @@ void create_volume(TriangleMesh                    &&mesh,
     Plater          *plater   = app.plater();
     ObjectList      *obj_list = app.obj_list();
     GLCanvas3D      *canvas   = plater->canvas3D();
-    ModelObjectPtrs &objects  = plater->model().objects;
+    ModelObjectPtrs objects  = plater->model().object_ptrs();
 
     ModelObject *obj        = nullptr;
     size_t       object_idx = 0;
@@ -1155,7 +1158,7 @@ void create_volume(TriangleMesh                    &&mesh,
     // Now is valid text volume selected open emboss gizmo
     GLGizmosManager &manager = canvas->get_gizmos_manager();
     if (manager.get_current_type() != gizmo)
-        manager.open_gizmo(gizmo);
+        manager.open_gizmo(gizmo, false);
 
     // update model and redraw scene
     //canvas->reload_scene(true);
@@ -1303,7 +1306,7 @@ TriangleMesh cut_per_glyph_surface(DataBase &input1, const SurfaceVolumeData &in
         
     // half of font em size for direction of letter emboss
     double  em_2_mm      = 5.; // TODO: fix it
-    int32_t em_2_polygon = static_cast<int32_t>(std::round(scale_(em_2_mm)));
+    int32_t em_2_polygon = static_cast<int32_t>(std::round(scale_i(em_2_mm)));
 
     size_t s_i_offset = 0; // shape index offset(for next lines)
     indexed_triangle_set result;
@@ -1322,7 +1325,7 @@ TriangleMesh cut_per_glyph_surface(DataBase &input1, const SurfaceVolumeData &in
             auto rotate = Eigen::AngleAxisd(angle + M_PI_2, Vec3d::UnitY());
 
             const PolygonPoint &sample = samples[i];
-            Vec2d offset_vec = unscale(sample.point); // [in mm]
+            Vec2d offset_vec = unscale_p(sample.point); // [in mm]
             auto offset_tr = Eigen::Translation<double, 3>(offset_vec.x(), 0., -offset_vec.y());
 
             ExPolygons glyph_shape = es.shapes_with_ids[s_i_offset + i].expoly;
@@ -1541,7 +1544,7 @@ bool start_create_volume_on_surface_job(CreateVolumeParams &input, DataBasePtr d
     if (model == nullptr)
         return on_bad_state(std::move(data));
 
-    const ModelObjectPtrs &objects = model->objects;
+    const ModelObjectPtrs &objects = model->object_ptrs();
     const ModelVolume     *volume  = get_model_volume(*input.gl_volume, objects);
     assert(volume != nullptr);
     if (volume == nullptr)

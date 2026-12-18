@@ -1,26 +1,28 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2022 Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_Factories_hpp_
 #define slic3r_GUI_Factories_hpp_
 
+#include <array>
 #include <map>
 #include <vector>
-#include <array>
 
 #include <wx/bitmap.h>
 
-#include "libslic3r/Config.hpp"
+#include "libslic3r/Config/ConfigOption.hpp"
 
-#include "libslic3r/PrintConfig.hpp"
 #include "wxExtensions.hpp"
-
 class wxMenu;
 class wxMenuItem;
 
 namespace Slic3r {
 
+class DynamicPrintConfig;
 enum class ModelVolumeType : int;
 
 namespace GUI {

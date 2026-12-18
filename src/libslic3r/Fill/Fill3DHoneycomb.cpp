@@ -2,12 +2,15 @@
 ///|/ Copyright (c) SuperSlicer 2019 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../ClipperUtils.hpp"
-#include "../ShortestPath.hpp"
-#include "../Surface.hpp"
 
 #include "Fill3DHoneycomb.hpp"
+
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/ShortestPath.hpp"
+#include "libslic3r/Surface.hpp"
 
 namespace Slic3r {
 
@@ -157,7 +160,7 @@ void Fill3DHoneycomb::_fill_surface_single(
     
     // generate pattern
     Polylines   polylines = makeGrid(
-        scale_(this->z),
+        scale_i(this->z),
         distance,
         (size_t)ceil(bb.size().x() / distance) + 1,
         (size_t)ceil(bb.size().y() / distance) + 1,
@@ -175,7 +178,7 @@ void Fill3DHoneycomb::_fill_surface_single(
     if (params.connection == icNotConnected || polylines.size() <= 1)
         append(polylines_out, chain_polylines(std::move(polylines)));
     else
-        this->connect_infill(std::move(polylines), expolygon, polylines_out, scale_t(this->get_spacing()), params);
+        this->connect_infill(std::move(polylines), expolygon, polylines_out, scale_i(this->get_spacing()), params);
 }
 
 } // namespace Slic3r

@@ -1,14 +1,19 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2022 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_TriangleMeshSlicer_hpp_
 #define slic3r_TriangleMeshSlicer_hpp_
 
 #include <functional>
 #include <vector>
-#include "Polygon.hpp"
+
+#include <admesh/stl.h>
+
 #include "ExPolygon.hpp"
+#include "Polygon.hpp"
 
 namespace Slic3r {
 
@@ -24,7 +29,8 @@ struct MeshSlicingParams
         // Maintain all contours, orient all contours CCW.
         // slice_mesh_ex() applies ClipperLib::pftNonZero rule, thus holes will be closed.
         Positive,
-        // Orient all contours CCW and keep only the contour with the largest area.
+        // Orient all contours CCW and keep only the contour with the largest (absolute) area;
+        // the layer is empty when every contour has a zero area.
         // This mode is useful for slicing complex objects in vase mode.
         PositiveLargestContour,
     };

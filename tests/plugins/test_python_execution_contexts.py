@@ -1,0 +1,517 @@
+"""Behavior tests for Python step contexts, progress and cooperative cancellation."""
+
+import ctypes
+import gc
+import importlib
+import importlib.util
+from pathlib import Path
+import re
+import sys
+import tempfile
+import types
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNTIME = ROOT / "src/libslic3r/Api/plugin/python"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(RUNTIME))
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class PythonExecutionContextTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        generator = load_module("execution_context_api_generator", RUNTIME / "generate_slic3r_api.py")
+        cls.generated_directory = tempfile.TemporaryDirectory()
+        generated_path = Path(cls.generated_directory.name) / "slic3r_api_generated.py"
+        generated_path.write_text(generator.generate(), encoding="utf-8")
+        sys.path.insert(0, cls.generated_directory.name)
+        cls.generated = importlib.import_module("slic3r_api_generated")
+        cls.run_context = importlib.import_module("slic3r_run_context")
+        cls.execution = importlib.import_module("steps.execution")
+        cls.api_module = importlib.import_module("slic3r_api")
+        cls.pipeline = importlib.import_module("slic3r_pipeline")
+
+    @classmethod
+    def tearDownClass(cls):
+        sys.path.remove(cls.generated_directory.name)
+        cls.generated_directory.cleanup()
+
+    def test_plugin_base_distinguishes_default_and_absent_exclusive_groups(self):
+        singleton = self.api_module.PluginBase("test.singleton", 1)
+        service = self.api_module.PluginBase("test.service", 1, exclusive_group="")
+
+        self.assertEqual(singleton.exclusive_group, "test.singleton")
+        self.assertEqual(service.exclusive_group, "")
+
+    def test_perimeter_module_publishes_only_overridden_hooks(self):
+        """Select typed hooks without offering the unsupported legacy record."""
+        module = importlib.import_module("steps.perimeter_module")
+
+        class Module(module.PerimeterModulePlugin):
+            def after(self, call, state, tree, node):
+                """Leave the borrowed node unchanged."""
+
+        provider = Module("test.module")
+        self.assertEqual(provider.step, self.api_module.PERIMETER_GENERATION_MODULE)
+        self.assertEqual(provider._slic3r_module_hooks(), 4)
+        self.assertFalse(hasattr(module, "PerimeterModuleContext"))
+        self.assertFalse(hasattr(module, "PublishedPerimeterGenerationModule"))
+
+    def test_low_level_polyholes_releases_partial_allocations_on_failure(self):
+        """Inject allocation and point-building failures; every created polygon is freed without touching an unrelated storage allocation."""
+        polyholes = load_module(
+            "execution_context_polyholes_low_level",
+            ROOT / "src/plugins_python/polyholes/polyholes_low_level.py",
+        )
+        for failure in ("allocation", "null_allocation", "points"):
+            with self.subTest(failure=failure):
+                live = {999}
+                allocated = []
+                released = []
+
+                def allocate(storage):
+                    self.assertEqual(storage, 900)
+                    if len(allocated) == 2 and failure != "points":
+                        if failure == "null_allocation":
+                            return 0
+                        raise MemoryError("Polygon allocation failed")
+                    handle = len(allocated) + 1
+                    allocated.append(handle)
+                    live.add(handle)
+                    return handle
+
+                def release(storage, handle):
+                    self.assertEqual(storage, 900)
+                    live.remove(handle)
+                    released.append(handle)
+                    return 1
+
+                def push_point(handle, point):
+                    raise RuntimeError("Polygon point construction failed")
+
+                api = types.SimpleNamespace(
+                    host=types.SimpleNamespace(storage_free=release),
+                    storage_new_polygon=allocate,
+                    polygon_push_back=push_point,
+                    polygon_make_clockwise=lambda handle: None,
+                )
+                call = types.SimpleNamespace(throw_if_cancelled=lambda: None)
+                with self.assertRaises(MemoryError if failure != "points" else RuntimeError):
+                    polyholes._create_polyholes(
+                        api, 900, self.api_module.CPoint(0, 0),
+                        self.api_module.scale_i(2.5), self.api_module.scale_i(0.4),
+                        True, 0.0, call,
+                    )
+                self.assertEqual(len(allocated), 5 if failure == "points" else 2)
+                self.assertEqual(released, allocated)
+                self.assertEqual(live, {999})
+
+    def test_pre_perimeter_record_wraps_borrowed_handles(self):
+        """Read the original Print and object through the record lent by the batch."""
+        payload = self.generated.RunCtxPrepareForPerimeters(ctypes.c_void_p(11), ctypes.c_void_p(12))
+        batch = self.generated.PipelinePrePerimeterPayload(1, ctypes.pointer(payload))
+        api = types.SimpleNamespace(host=types.SimpleNamespace())
+
+        context = self.execution.PrePerimeterObject(api, batch.objects[0])
+        self.assertEqual(context.pre_perimeter_print().address, 11)
+        self.assertEqual(context.pre_perimeter_object().address, 12)
+        payload.object = None
+        with self.assertRaises(ValueError):
+            self.execution.PrePerimeterObject(api, batch.objects[0])
+
+    def test_writer_payload_borrows_plan_and_firmware_and_copies_path(self):
+        """Use the provider call for firmware and the writer call for publication."""
+        raw = self.generated
+        ops = raw.RawGcodeFirmwareVtable()
+        ops.struct_size = ctypes.sizeof(ops)
+        firmware = raw.RawGcodeFirmwareInstance(0, 17, ctypes.pointer(ops), 19)
+        firmware.struct_size = ctypes.sizeof(firmware)
+        published = []
+
+        @self.generated.GCODE_PUBLISH_READER_SOURCE_PATH
+        def publish(_context, path):
+            published.append(path.decode("utf-8"))
+            return 1
+
+        payload = self.generated.RunCtxGenerateGcode(
+            ctypes.c_void_p(21), ctypes.c_void_p(22), ctypes.addressof(firmware),
+            b"out/test.gcode", ctypes.c_void_p(23), publish,
+        )
+        api = types.SimpleNamespace(host=types.SimpleNamespace(plugin_call_is_cancelled=lambda _: False))
+        call = self.run_context.PluginCall(api, 91)
+        context = self.execution.GCodePayload(api, call, ctypes.addressof(payload))
+
+        self.assertEqual(context.print().address, 21)
+        plan = context.plan()
+        self.assertEqual(plan.address, 22)
+        self.assertIsInstance(plan, self.execution.PrintingPlan)
+        self.assertNotIsInstance(plan, self.execution.MutablePrintingPlan)
+        self.assertEqual(
+            ctypes.addressof(context.firmware()._instance), ctypes.addressof(firmware)
+        )
+        self.assertEqual(context.firmware()._instance.call, 19)
+        copied_path = context.output_path()
+        payload.output_path = b"out/next.gcode"
+        self.assertEqual(copied_path, "out/test.gcode")
+        context.publish_reader_source_path("viewer/temp.gcode")
+        self.assertEqual(published, ["viewer/temp.gcode"])
+
+    def test_infill_pattern_params_are_copied_but_output_is_borrowed(self):
+        """Keep the typed pattern's recipe copy separate from its borrowed output."""
+        from steps.infill_pattern import InfillPatternSurface
+
+        params = self.generated.RawInfillPatternParams()
+        params.pattern_id = 42
+        payload = self.generated.RunCtxInfillPattern(
+            ctypes.c_void_p(1), ctypes.c_void_p(2), ctypes.c_void_p(3), ctypes.c_void_p(4),
+            ctypes.c_void_p(5), ctypes.c_void_p(6), ctypes.c_void_p(7), ctypes.c_void_p(8),
+            ctypes.pointer(params), ctypes.c_void_p(9),
+        )
+        context = InfillPatternSurface(types.SimpleNamespace(host=types.SimpleNamespace()), ctypes.addressof(payload))
+
+        copied = context.params
+        copied.pattern_id = 99
+        self.assertEqual(params.pattern_id, 42)
+        self.assertEqual(context.output.address, 9)
+
+    def test_wipe_tower_payload_borrows_print_and_mutable_whole_plan(self):
+        """Match the typed C record and keep its whole-plan view mutable."""
+        payload = self.generated.RunCtxGenerateWipeTower()
+        fields = dict(payload._fields_)
+        for name in ("edit_wipe", "collect_wipe", "generate_wipe"):
+            self.assertTrue(issubclass(fields[name], ctypes._CFuncPtr))
+        self.assertFalse(hasattr(self.generated, "RawWipeTowerWipeInterface"))
+        payload.print = ctypes.c_void_p(71)
+        payload.plan = ctypes.c_void_p(72)
+        api = types.SimpleNamespace(host=types.SimpleNamespace())
+        call = self.run_context.PluginCall(api, 91)
+        context = self.execution.WipeTowerPayload(api, call, ctypes.addressof(payload))
+        self.assertEqual(context.print().address, 71)
+        self.assertEqual(context.plan().address, 72)
+        self.assertIsInstance(context.plan(), self.execution.MutablePrintingPlan)
+        self.assertIs(self.pipeline._PAYLOADS[self.generated.STEP_WIPETOWER], self.execution.WipeTowerPayload)
+        self.assertIs(self.pipeline._RAW_PAYLOADS[self.generated.STEP_ORDERING], self.generated.RunCtxExtrusionOrdering)
+
+    def test_pipeline_steps_match_native_runner_exactly(self):
+        """Compare each named native runner predicate with the Python dispatch keys."""
+        native = (ROOT / "src/libslic3r/Steps/StepPipeline.hpp").read_text(encoding="utf-8")
+        predicate = re.search(r"inline bool step_uses_pipeline_runner\([^)]*\) noexcept\s*{([^}]*)}", native)
+        self.assertIsNotNone(predicate)
+        names = set(re.findall(r"\bstep == (STEP_\w+)", predicate[1]))
+        self.assertEqual(len(names), 19)
+        from_steps = {getattr(self.generated, name) for name in names}
+        python_steps = (set(self.pipeline._PAYLOADS) | set(self.pipeline._RAW_PAYLOADS) |
+                        {self.generated.STEP_INFILL, self.generated.STEP_LAYER_EXTRUSION_EDIT})
+        self.assertEqual(python_steps, from_steps)
+
+    def test_wipe_pipeline_uses_the_original_record_and_parent(self):
+        """Observe indexed dispatch and copy the reported request and exit before return."""
+        raw = self.generated
+        wipe = importlib.import_module("steps.wipe_tower")
+        record = raw.RunCtxGenerateWipeTower()
+        calls = []
+        api = types.SimpleNamespace(host=types.SimpleNamespace(plugin_call_is_cancelled=lambda _: False))
+        call = self.run_context.PluginCall(api, 91)
+        view = self.execution.WipeTowerPayload(api, call, ctypes.addressof(record))
+        record.print, record.plan = 71, 72
+        self.assertEqual((view.print().address, view.plan().address), (71, 72))
+        self.assertEqual(view.wipe_plugin_count(), 0)
+        with self.assertRaises(IndexError):
+            view.edit_wipe(0)
+        record.wipe_plugin_count = 1
+        record.host_context = 123
+        anchor = wipe.WipeTowerAnchor(0, 1, 2, 3)
+        value = wipe.WipeTowerRequest(4, anchor, anchor, False, True, 5.0, False)
+        root = self.execution.MutableExtrusionEntity(api, 73)
+        band = wipe.WipeTowerBand(6, 0.3, 0.2, raw.CVec2d(0, 0), raw.CVec2d(4, 3),
+                                  raw.CVec2d(1, 2), 0.4, None, root, 0.42)
+        request_out = []
+        dispatcher_accepts = True
+        report_statuses = []
+
+        @raw.WIPE_TOWER_EDIT
+        def edit(pointer, parent, index):
+            calls.append(("edit", pointer, parent, index))
+            return 1
+
+        @raw.WIPE_TOWER_COLLECT
+        def collect(pointer, parent, index, context, report):
+            calls.append(("collect", pointer, parent, index))
+            incoming = value._raw()
+            if not dispatcher_accepts:
+                return 0
+            report_statuses.append(report(context, ctypes.byref(incoming)))
+            incoming.private_id = 19
+            if report_statuses[-1] == 0:
+                report_statuses.append(report(context, ctypes.byref(incoming)))
+            return 1
+
+        @raw.WIPE_TOWER_GENERATE
+        def generate(pointer, parent, index, request, input_band, exit):
+            calls.append(("generate", pointer, parent, index))
+            request_out.append((request.contents.private_id, input_band.contents.outgoing_root,
+                                exit.contents.x))
+            exit.contents.x = 7
+            return int(len(request_out) == 1)
+
+        record.edit_wipe, record.collect_wipe, record.generate_wipe = edit, collect, generate
+        self.assertTrue(view.edit_wipe(0))
+        collected = []
+        self.assertTrue(view.collect_wipe(0, lambda item: collected.append(item) or True))
+        self.assertEqual(collected, [value])
+        self.assertTrue(view.collect_wipe(0, lambda _: False))
+        self.assertEqual(report_statuses, [1, 0, 0])
+        dispatcher_accepts = False
+        self.assertFalse(view.collect_wipe(0, lambda _: self.fail("dispatch refusal ran the reporter")))
+        self.assertEqual(report_statuses, [1, 0, 0])
+        dispatcher_accepts = True
+        raised_reports = []
+
+        def fail_report(item):
+            """Reject the first request by raising instead of returning false."""
+            raised_reports.append(item)
+            raise ValueError("first wipe reporter failure")
+
+        with self.assertRaisesRegex(ValueError, "^first wipe reporter failure$"):
+            view.collect_wipe(0, fail_report)
+        self.assertEqual(raised_reports, [value])
+        self.assertEqual(report_statuses, [1, 0, 0, 0, 0])
+        self.assertEqual(view.generate_wipe(0, value, band).x, 7)
+        self.assertIsNone(view.generate_wipe(0, value, band))
+        self.assertEqual(request_out, [(4, 73, 1.0)] * 2)
+        self.assertEqual(calls, [(phase, ctypes.addressof(record), 91, 0)
+                                 for phase in ("edit", "collect", "collect", "collect", "collect",
+                                               "generate", "generate")])
+
+    def test_support_demand_edit_goes_through_the_call(self):
+        """Pass the typed call and island unchanged; borrow the result or propagate refusal."""
+        calls = []
+        result = 51
+
+        def get_mutable(call, island):
+            """Record the borrowed handles and return the current host result."""
+            calls.append((int(call.value or 0), int(island.value or 0)))
+            return result
+
+        api = types.SimpleNamespace(host=types.SimpleNamespace(support_demand_get_island_mutable_v2=get_mutable))
+        call = self.run_context.PluginCall(api, 91)
+        island = types.SimpleNamespace(c_handle=lambda: ctypes.c_void_p(41))
+        demand = call.support_demand_get_island_mutable(island)
+        self.assertEqual(demand.address, 51)
+        self.assertEqual(calls, [(91, 41)])
+        result = 0
+        self.assertIsNone(call.support_demand_get_island_mutable(island))
+
+    def test_support_batch_exposes_the_pattern_callbacks(self):
+        """The support batch validates its pattern callbacks and passes missing handles as NULL."""
+        generated = self.generated
+        calls = []
+
+        def resolve(ctx, plugin_id):
+            calls.append(("resolve", ctypes.cast(ctx, ctypes.c_void_p).value, plugin_id))
+            return 9
+
+        def generate(ctx, pattern_id, layer, island, region_island, primary_region,
+                     surface, no_overlap_areas, params, output):
+            calls.append(("generate", ctypes.cast(ctx, ctypes.c_void_p).value, pattern_id, layer, island,
+                          region_island, primary_region, surface, no_overlap_areas,
+                          params.contents.density, output))
+            return 0
+
+        resolve_cb = generated.SUPPORT_RESOLVE_PATTERN_ID(resolve)
+        generate_cb = generated.SUPPORT_GENERATE_PATTERN(generate)
+        payload = generated.RunCtxGenerateSupport(
+            ctypes.c_void_p(31), ctypes.c_void_p(32), ctypes.c_void_p(33), resolve_cb, generate_cb
+        )
+        raw_batch = generated.PipelineGenerateSupportPayload(1, ctypes.pointer(payload))
+        api = types.SimpleNamespace(host=types.SimpleNamespace())
+        batch = self.execution.SupportBatch(api, None, ctypes.addressof(raw_batch))
+        self.assertEqual(batch.object_count(), 1)
+        context = batch.object_at(0)
+        self.assertIsNotNone(context)
+        self.assertEqual(context.support_print().address, 31)
+        self.assertEqual(context.support_object().address, 32)
+
+        # Both callbacks receive the payload itself as their context; a failed call reports False.
+        self.assertEqual(context.support_resolve_pattern_id("rectilinear"), 9)
+        params = generated.RawInfillPatternParams()
+        params.density = 0.5
+        self.assertFalse(context.support_generate_pattern(9, None, None, None, None, 46, None, params, 47))
+        self.assertEqual(calls, [
+            ("resolve", ctypes.addressof(payload), b"rectilinear"),
+            ("generate", ctypes.addressof(payload), 9, None, None, None, None, 46, None, 0.5, 47),
+        ])
+
+        payload.generate_pattern = generated.SUPPORT_GENERATE_PATTERN()
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
+        payload.generate_pattern = generate_cb
+        payload.resolve_pattern_id = generated.SUPPORT_RESOLVE_PATTERN_ID()
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
+
+    def test_support_toolpath_batch_borrows_and_validates_handles(self):
+        """The indexed batch rejects invalid indices, missing handles and missing callbacks."""
+        generated = self.generated
+        calls = []
+
+        def resolve(ctx, plugin_id):
+            calls.append(("resolve", ctypes.cast(ctx, ctypes.c_void_p).value, plugin_id))
+            return 7
+
+        def generate(ctx, pattern_id, layer, island, region_island, primary_region,
+                     surface, no_overlap_areas, params, output):
+            calls.append(("generate", ctypes.cast(ctx, ctypes.c_void_p).value, pattern_id, layer, island,
+                          region_island, primary_region, surface, no_overlap_areas,
+                          params.contents.density, output))
+            return 1
+
+        resolve_cb = generated.SUPPORT_TOOLPATH_RESOLVE_PATTERN_ID(resolve)
+        generate_cb = generated.SUPPORT_TOOLPATH_GENERATE_PATTERN(generate)
+        payload = generated.RunCtxSupportToolpath(
+            ctypes.c_void_p(31), ctypes.c_void_p(32), ctypes.c_void_p(33), resolve_cb, generate_cb
+        )
+        indices = (ctypes.c_uint32 * 1)(2)
+        raw_batch = generated.PipelineSupportToolpathPayload(1, ctypes.pointer(payload), indices, 4)
+        api = types.SimpleNamespace(host=types.SimpleNamespace())
+        batch = self.execution.SupportToolpathBatch(api, None, ctypes.addressof(raw_batch))
+        self.assertEqual(batch.object_count(), 1)
+        self.assertEqual(batch.total_object_count(), 4)
+        self.assertEqual(batch.object_index_at(0), 2)
+        context = batch.object_at(0)
+        self.assertIsNotNone(context)
+        self.assertEqual(context.support_toolpath_print().address, 31)
+        self.assertEqual(context.support_toolpath_object().address, 32)
+        self.assertIsInstance(context, self.execution.SupportToolpathObject)
+
+        # Both callbacks receive the payload itself as their context.
+        self.assertEqual(context.support_toolpath_resolve_pattern_id("supportbase"), 7)
+        params = generated.RawInfillPatternParams()
+        params.density = 0.5
+        self.assertTrue(context.support_toolpath_generate_pattern(7, 41, 42, 43, 44, 45, 46, params, 47))
+        self.assertEqual(calls, [
+            ("resolve", ctypes.addressof(payload), b"supportbase"),
+            ("generate", ctypes.addressof(payload), 7, 41, 42, 43, 44, 45, 46, 0.5, 47),
+        ])
+
+        with self.assertRaises(IndexError):
+            batch.object_at(1)
+        payload.object = None
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
+        payload.object = ctypes.c_void_p(32)
+        payload.print = None
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
+        payload.print = ctypes.c_void_p(31)
+        payload.generate_pattern = generated.SUPPORT_TOOLPATH_GENERATE_PATTERN()
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
+        payload.generate_pattern = generate_cb
+        payload.resolve_pattern_id = generated.SUPPORT_TOOLPATH_RESOLVE_PATTERN_ID()
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
+
+    def test_pipeline_setup_distinguishes_cancellation_from_failure(self):
+        """A stop has no diagnostic; a real setup failure prevents the run."""
+        errors = []
+        payload = self.generated.PipelinePrePerimeterPayload()
+        step = self.generated.STEP_PRE_PERIMETER
+        for reason in ("cancelled", "failure"):
+            with self.subTest(reason=reason):
+                errors.clear()
+                stopped = reason == "cancelled"
+                ran = []
+                host = types.SimpleNamespace(
+                    plugin_call_is_cancelled=lambda _call: stopped,
+                    plugin_call_report_error=lambda _call, message: errors.append(message.decode("utf-8")),
+                )
+                base = self.pipeline.PluginPipeline
+
+                class Provider(base):
+                    def pipeline_setup(self, execution):
+                        """Fail progress preparation unless the call has already stopped."""
+                        execution.call.throw_if_cancelled()
+                        raise RuntimeError("invalid progress format")
+
+                    def pipeline_run(self, execution, session):
+                        """Record a run so a failed setup cannot silently proceed."""
+                        ran.append(True)
+
+                provider = Provider("test.progress.failure", step)
+                api = types.SimpleNamespace(host=host)
+                session = provider._slic3r_pipeline_setup(api, step, 901, ctypes.addressof(payload))
+                if session is not None:
+                    provider._slic3r_pipeline_run(api, step, 901, ctypes.addressof(payload), session)
+                self.assertIsNone(session)
+                self.assertEqual(ran, [])
+                self.assertEqual(errors, [] if stopped else ["Python pipeline_setup failed: invalid progress format"])
+
+    def test_parallel_helper_rethrows_worker_failure_after_native_callbacks(self):
+        calls = []
+
+        class Host:
+            @staticmethod
+            def plugin_call_parallel_for(call, begin, end, callback, user_data):
+                for index in range(int(begin), int(end)):
+                    callback(call, index, ctypes.c_void_p(100 + index), user_data)
+                return end - begin
+
+        def worker(_call, index, storage):
+            calls.append((index, storage))
+            if index == 1:
+                raise ValueError("worker failed")
+
+        host = Host()
+        host.plugin_call_is_cancelled = lambda _call: False
+        call = self.run_context.PluginCall(types.SimpleNamespace(host=host), 901)
+        with self.assertRaisesRegex(ValueError, "worker failed"):
+            call.serial_for(0, 3, worker)
+        self.assertEqual(calls, [(0, 100), (1, 101)])
+
+    def test_parallel_helper_releases_chained_tracebacks_before_scratch_destruction(self):
+        releases = []
+
+        class Host:
+            scratch_alive = False
+
+            def plugin_call_parallel_for(self, call, begin, end, callback, user_data):
+                for index in range(int(begin), int(end)):
+                    self.scratch_alive = True
+                    callback(call, index, ctypes.c_void_p(100 + index), user_data)
+                    self.scratch_alive = False
+                return end - begin
+
+        host = Host()
+
+        class ScratchOwned:
+            def __del__(self):
+                releases.append(host.scratch_alive)
+
+        def worker(_call, _index, _storage):
+            scratch_object = ScratchOwned()
+            try:
+                raise ValueError("inner failure")
+            except ValueError as inner:
+                raise RuntimeError("outer failure") from inner
+
+        host.plugin_call_is_cancelled = lambda _call: False
+        call = self.run_context.PluginCall(types.SimpleNamespace(host=host), 901)
+        with self.assertRaisesRegex(RuntimeError, "outer failure"):
+            call.serial_for(0, 1, worker)
+        gc.collect()
+
+        self.assertEqual(releases, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()

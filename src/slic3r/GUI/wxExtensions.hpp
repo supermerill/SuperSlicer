@@ -1,30 +1,31 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Hejl @hejllukas, Enrico Turri @enricoturri1966, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_wxExtensions_hpp_
 #define slic3r_GUI_wxExtensions_hpp_
 
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/Color.hpp"
+#include <functional>
+#include <string>
+#include <vector>
 
+#include <wx/bmpbndl.h>
+#include <wx/bmpbuttn.h>
+#include <wx/bmpcbox.h>
+#include <wx/button.h>
 #include <wx/checklst.h>
 #include <wx/combo.h>
 #include <wx/dataview.h>
-#include <wx/button.h>
-#include <wx/bmpbuttn.h>
-#include <wx/sizer.h>
+#include <wx/dcmemory.h>
 #include <wx/menu.h>
-#include <wx/bmpcbox.h>
-#include <wx/bmpbndl.h>
+#include <wx/sizer.h>
 #include <wx/statbmp.h>
 #include <wx/timer.h>
-#include <wx/dcmemory.h>
 
-#include <vector>
-#include <functional>
-
-
+#include "libslic3r/Color.hpp"
 #ifndef __linux__
 void                sys_color_changed_menu(wxMenu* menu);
 #else 
@@ -71,6 +72,7 @@ int     em_unit(wxWindow* win);
 
 wxBitmapBundle* get_bmp_bundle(const std::string& bmp_name, int width = 16, int height = -1, const std::string& new_color_rgb = std::string());
 wxBitmapBundle* get_bmp_bundle(const std::string& bmp_name, int width, int height, Slic3r::ColorReplaces& color_changes);
+wxBitmapBundle* insert_svg_bmp_bundle(const std::string& bmp_name, const std::string& svg_data, int width = 16, int height = -1);
 wxBitmapBundle* get_empty_bmp_bundle(int width, int height);
 wxBitmapBundle* get_solid_bmp_bundle(int width, int height, const std::string& color);
 

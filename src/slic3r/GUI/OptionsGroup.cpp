@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Tomáš Mészáros @tamasmeszaros, David Kocík @kocikdav, Lukáš Matěna @lukasmatena, Vojtěch Král @vojtechkral, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) 2018 Martin Loidl @LoidlM
 ///|/
@@ -9,28 +10,57 @@
 ///|/ Copyright (c) 2011 Richard Goodwin
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "OptionsGroup.hpp"
-#include "ConfigExceptions.hpp"
-#include "Plater.hpp"
-#include "GUI_App.hpp"
-#include "MainFrame.hpp"
-#include "OG_CustomCtrl.hpp"
-#include "MsgDialog.hpp"
-#include "format.hpp"
-#include "Tab.hpp"
 
 #include <utility>
+
+#include <boost/algorithm/string/classification.hpp>
+#include <boost/algorithm/string/split.hpp>
+
 #include <wx/bookctrl.h>
 #include <wx/numformatter.h>
-#include <boost/algorithm/string/split.hpp>
-#include <boost/algorithm/string/classification.hpp>
-#include "libslic3r/Exception.hpp"
-#include "libslic3r/Utils.hpp"
-#include "libslic3r/AppConfig.hpp"
-#include "libslic3r/Preset.hpp"
-#include "I18N.hpp"
 
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/Config/Preset.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "ConfigExceptions.hpp"
+#include "format.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "MainFrame.hpp"
+#include "MsgDialog.hpp"
+#include "OG_CustomCtrl.hpp"
+#include "Plater.hpp"
+#include "Tab.hpp"
+
+/*
+Build a settings form from configuration option definitions. OptionsGroup
+chooses a Field specialization, places it in a row, then connects validated edits
+to the group's value/change callbacks. ConfigOptionsGroup adds access to an
+actual configuration store; the row layout and the stored option value remain
+different responsibilities.
+
+Field creation uses gui_type before falling back to the option's value type.
+This lets path, choice and other specialized editors reuse ordinary setting
+definitions without publishing an extra global option. Widgets are parent-owned
+and all layout/validation callbacks run on the GUI thread.
+
+Representative direct calls (branches are not a timeline):
+
+    OptionsGroup::activate_line()
+        |-- opt.sidetext_is_file_filter()
+        |-- build_field()
+        |-- field->create_enable_widget()
+        `-- option.sidetext_is_file_filter()
+
+    OptionsGroup::build_field()
+        `-- field->set_edit_tooltip()
+*/
 namespace Slic3r { namespace GUI {
 
 const t_field& OptionsGroup::build_field(const Option& opt) {
@@ -60,6 +90,14 @@ const t_field& OptionsGroup::build_field(const OptionKeyIdx& key_idx, const Conf
     case ConfigOptionDef::GUIType::legend: // StaticText
         m_fields.emplace(key_idx, StaticText::Create<StaticText>(this->ctrl_parent(), opt, key_idx));
         break;
+    case ConfigOptionDef::GUIType::save_path:
+    case ConfigOptionDef::GUIType::open_path:
+        // A path is a string; for any other type of option, the field of the type is the only one that can edit it.
+        if (opt.type == coString) {
+            m_fields.emplace(key_idx, PathCtrl::Create<PathCtrl>(this->ctrl_parent(), opt, key_idx));
+            break;
+        }
+        [[fallthrough]];
     default:
         switch (opt.type) {
             case coFloatOrPercent:
@@ -150,6 +188,9 @@ OptionsGroup::OptionsGroup(	wxWindow* _parent, const wxString& title,
                 staticbox(title!=""), extra_column(extra_clmn)
 {
     assert(Tab::fake_build || m_parent);
+
+    sidetext_font = wxFont(wxGetApp().normal_font());
+    label_font = wxFont(wxGetApp().normal_font());
 }
 
 Option::Option(const ConfigOptionDef &_opt, int32_t idx /*= -1*/)
@@ -158,7 +199,7 @@ Option::Option(const ConfigOptionDef &_opt, int32_t idx /*= -1*/)
         wxString tooltip;
         if (opt.opt_key.rfind("branching", 0) == 0)
             tooltip = _L("Unavailable for this method.") + "\n";
-        tooltip += _(opt.tooltip);
+        tooltip += I18N::translate_in_domain(opt.tooltip, opt.translation_domain, opt.untranslated);
 
         update_Slic3r_string(tooltip);
 
@@ -262,7 +303,8 @@ void OptionsGroup::append_line(const Line& line)
 
     //if first control don't have a label, use the line one for the tooltip
     if (!option_set.empty() && (option_set.front().opt.label.empty() || "_" == option_set.front().opt.label)) {
-        wxString tooltip = _(option_set.front().opt.tooltip);
+        wxString tooltip = I18N::translate_in_domain(option_set.front().opt.tooltip,
+                                                      option_set.front().opt.translation_domain, option_set.front().opt.untranslated);
         update_Slic3r_string(tooltip);
         m_lines.back().label_tooltip = tooltip;
     }
@@ -330,8 +372,8 @@ void OptionsGroup::activate_line(Line& line)
 
 	// if we have a single option with no label, no sidetext just add it directly to sizer
     if (option_set.size() == 1 && title_width == 0 && option_set.front().opt.full_width &&
-		option_set.front().opt.sidetext.size() == 0 && option_set.front().side_widget == nullptr &&
-		line.get_extra_widgets().size() == 0) {
+		(option_set.front().opt.sidetext.empty() || option_set.front().opt.sidetext_is_file_filter()) &&
+		option_set.front().side_widget == nullptr && line.get_extra_widgets().size() == 0) {
 
 		const auto& option = option_set.front();
 		const auto& field = build_field(option);
@@ -409,9 +451,10 @@ void OptionsGroup::activate_line(Line& line)
     }
 
     // If we have a single option with no sidetext just add it directly to the grid sizer
-    if (option_set.size() == 1 && option_set.front().opt.sidetext.size() == 0 &&
-        option_set.front().side_widget == nullptr && line.get_extra_widgets().size() == 0 &&
-        !option_set.front().opt.can_be_disabled) {
+    if (option_set.size() == 1 &&
+        (option_set.front().opt.sidetext.empty() || option_set.front().opt.sidetext_is_file_filter()) &&
+        option_set.front().opt.label.size() == 0 && option_set.front().side_widget == nullptr &&
+        line.get_extra_widgets().size() == 0 && !option_set.front().opt.can_be_disabled) {
         const auto& option = option_set.front();
         const auto& field = build_field(option);
 
@@ -438,7 +481,7 @@ void OptionsGroup::activate_line(Line& line)
                                                                       option.label :
                                                                       option.label.substr(0, option.label.size() - 1);
                 // those two parameter names require localization with context
-                const wxString str_label = _(opt_label);
+                const wxString str_label = I18N::translate_in_domain(opt_label, option.translation_domain, option.untranslated);
                 bool no_dots = str_label.empty() || option.label.back() == '_';
                 label = new wxStaticText(this->ctrl_parent(), wxID_ANY,
                    (no_dots ? str_label : (str_label + ": ")), wxDefaultPosition, //wxDefaultSize);
@@ -477,12 +520,13 @@ void OptionsGroup::activate_line(Line& line)
                 h_sizer->Add(field->getSizer(), 0, wxALIGN_CENTER_VERTICAL, 0) :
                 h_sizer->Add(field->getWindow(), 0, wxALIGN_CENTER_VERTICAL, 0);
 
-            // add sidetext if any
-            if ((!option.sidetext.empty() || sidetext_width > 0) && option.sidetext_width != 0){
+            // add sidetext if any (the sidetext of a path is a file filter, not a text to show)
+            const bool has_sidetext = !option.sidetext.empty() && !option.sidetext_is_file_filter();
+            if ((has_sidetext || sidetext_width > 0) && option.sidetext_width != 0){
                 wxString textstring;
-                if(!option.sidetext.empty())
+                if(has_sidetext)
                     if (option.sidetext.at(option.sidetext.size() - 1) != '_') {
-                        textstring = _(option.sidetext);
+                        textstring = I18N::translate_in_domain(option.sidetext, option.translation_domain, option.untranslated);
                     } else {
                         textstring = option.sidetext.substr(0, option.sidetext.size() - 1);
                     }
@@ -618,10 +662,10 @@ void OptionsGroup::clear(bool destroy_custom_ctrl)
 
 Line OptionsGroup::create_single_option_line(const Option& option, const std::string& path/* = std::string()*/) const
 {
-    wxString tooltip = _(option.opt.tooltip);
+    wxString tooltip = I18N::translate_in_domain(option.opt.tooltip, option.opt.translation_domain, option.opt.untranslated);
     update_Slic3r_string(tooltip);
-    // note: Line constructor already do _()
-	Line retval{ _(option.opt.label), tooltip };
+    // Line must not translate display text a second time.
+	Line retval{ I18N::translate_in_domain(option.opt.label, option.opt.translation_domain, option.opt.untranslated), tooltip, Line::TextState::Resolved };
 	retval.label_path = path;
     if(option.opt.label.empty()) {
         retval.append_option(option);

@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, David Kocík @kocikdav, Lukáš Hejl @hejllukas, Pavel Mikuš @Godrak, Filip Sykala @Jony01, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2022 Michael Kirsch
 ///|/ Copyright (c) 2021 Boleslaw Ciesielski
@@ -16,42 +17,91 @@
 ///|/ Copyright (c) 2012 Sam Wong
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "Plater.hpp"
-#include "slic3r/GUI/Jobs/UIThreadWorker.hpp"
 
-#include <cstddef>
+/*
+Plater connects model editing, slicing and export to the main GUI controls.
+It owns the editable scene and its UI configuration, schedules work through
+BackgroundSlicingProcess, and applies returned progress and preview results.
+The worker owns execution; the canvas and sidebar display its results rather
+than generating a second set of slicing geometry.
+Every FFF validation result synchronizes red clearance contours, including errors
+that clear a previous overlay. Changed or forced validation updates notifications;
+unchanged updates preserve dismissed notices. Clearance and clamped travel height
+have independent notification types so all three notices coexist and support
+warnings retain their action link. Warnings do not invalidate slicing.
+
+An export action chooses how already-generated commands are delivered. Keep
+that action distinct from starting or invalidating slicing, so cancelling a
+destination dialog does not discard a usable preview or the user's scene.
+
+Plater owns model/config UI state and schedules background processing. Tower
+move events encode the owner index+1 in Z (zero for global); instance XY values
+are offsets from ModelInstance translation, shared by every owner instance.
+The sliced-info panel formats measured whole-print/per-tool totals and times,
+ including object/wipe-tower filament-length and material-cost shares.
+ Export action information is the translated button text and removable-media
+ suitability returned by the selected FFF provider's synchronous QUERY.
+
+Representative direct calls (branches are not a timeline):
+
+    Plater::load_project()
+        |-- Plater::priv::reset(): clear the plate and its recorded project path
+        `-- load_files(): load objects and settings before recording the project path
+
+    Plater::export_3mf()
+        `-- store_3mf(): write the archive before recording its path
+
+    Plater::priv::export_gcode()
+        |-- update_background_process()
+        |-- background_process.schedule_upload()
+        |-- background_process.schedule_export()
+        `-- this->restart_background_process()
+
+    Plater::priv::update_background_process()
+        |-- background_process.validate() -> collect errors, warnings and contours
+        |-- process_validation_feedback() -> synchronize notifications and contours
+        `-- canvas->set_sequential_print_clearance_contours() -> retain the red overlay
+*/
+#include "Plater.hpp"
+#include "libslic3r/Exception.hpp"
+
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <future>
 #include <numeric>
 #include <optional>
-#include <vector>
-#include <string>
 #include <regex>
-#include <future>
+#include <string>
 #include <utility>
+#include <vector>
+
 #include <boost/algorithm/string.hpp>
-#include <boost/nowide/cstdio.hpp>
 #include <boost/filesystem/fstream.hpp>
-#include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/convert.hpp>
+#include <boost/nowide/cstdio.hpp>
 
-#include <wx/sizer.h>
-#include <wx/stattext.h>
-#include <wx/button.h>
 #include <wx/bmpcbox.h>
-#include <wx/statbox.h>
-#include <wx/statbmp.h>
-#include <wx/filedlg.h>
-#include <wx/dnd.h>
-#include <wx/progdlg.h>
-#include <wx/wupdlock.h>
-#include <wx/numdlg.h>
-#include <wx/debug.h>
 #include <wx/busyinfo.h>
+#include <wx/button.h>
+#include <wx/debug.h>
+#include <wx/dnd.h>
+#include <wx/filedlg.h>
+#include <wx/numdlg.h>
+#include <wx/progdlg.h>
+#include <wx/sizer.h>
+#include <wx/statbmp.h>
+#include <wx/statbox.h>
+#include <wx/stattext.h>
 #include <wx/stdpaths.h>
+#include <wx/wupdlock.h>
+
+#include "slic3r/GUI/Jobs/UIThreadWorker.hpp"
 #ifdef _WIN32
 #include <wx/richtooltip.h>
 #include <wx/custombgwin.h>
@@ -60,6 +110,7 @@
 
 #include <LibBGCode/convert/convert.hpp>
 
+#include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/libslic3r.h"
@@ -68,14 +119,16 @@
 #include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Format/OBJ.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "libslic3r/Platform.hpp"
 #include "libslic3r/Polygon.hpp"
-#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/PrintObject.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/SLA/Hollowing.hpp"
 #include "libslic3r/SLA/SupportPoint.hpp"
@@ -110,7 +163,9 @@
 #include "NotificationManager.hpp"
 #include "PresetComboBoxes.hpp"
 #include "PrintHostDialogs.hpp"
+#include "ProjectDirtyStateManager.hpp"
 #include "RemovableDriveManager.hpp"
+#include "Search.hpp"
 #include "Selection.hpp"
 #include "Tab.hpp"
 #include "WipeTowerDialog.hpp"
@@ -126,17 +181,19 @@
 #include "Jobs/NotificationProgressIndicator.hpp"
 #include "Jobs/PlaterWorker.hpp"
 #include "Jobs/BoostThreadWorker.hpp"
-#include "../Utils/ASCIIFolding.hpp"
-#include "../Utils/PrintHost.hpp"
-#include "../Utils/FixModelByWin10.hpp"
-#include "../Utils/UndoRedo.hpp"
-#include "../Utils/PresetUpdater.hpp"
-#include "../Utils/Process.hpp"
+#include "Jobs/OrientJob.hpp"
+#include "libslic3r/Utils/ASCIIFolding.hpp"
+#include "slic3r/Utils/PrintHost.hpp"
+#include "slic3r/Utils/FixModelByWin10.hpp"
+#include "slic3r/Utils/UndoRedo.hpp"
+#include "slic3r/Utils/PresetUpdater.hpp"
+#include "slic3r/Utils/Process.hpp"
 #include "Gizmos/GLGizmoSimplify.hpp" // create suggestion notification
 #include "Gizmos/GLGizmoSVG.hpp" // Drop SVG file
 #include "Gizmos/GLGizmoCut.hpp"
 #include "Widgets/CheckBox.hpp"
 #include "LoadStepDialog.hpp"
+#include "libslic3r/Format/HFP.hpp"
 
 #ifdef __APPLE__
 #include "Gizmos/GLGizmosManager.hpp"
@@ -161,7 +218,7 @@ namespace GUI {
 // Trigger Plater::schedule_background_process().
 wxDEFINE_EVENT(EVT_SCHEDULE_BACKGROUND_PROCESS,     SimpleEvent);
 // BackgroundSlicingProcess updates UI with slicing progress: Status bar / progress bar has to be updated, possibly scene has to be refreshed,
-// see PrintBase::SlicingStatus for the content of the message.
+// See PrintStatus::SlicingStatus for the content of the message.
 wxDEFINE_EVENT(EVT_SLICING_UPDATE,                  SlicingStatusEvent);
 // FDM slicing finished, but G-code was not exported yet. Initial G-code preview shall be displayed by the UI.
 wxDEFINE_EVENT(EVT_SLICING_COMPLETED,               wxCommandEvent);
@@ -292,9 +349,7 @@ void ObjectInfo::update_warning_icon(const std::string& warning_icon_name)
 
 enum SlicedInfoIdx
 {
-    siFilament_g,
-    siFilament_m,
-    siFilament_mm3,
+    siFilament,
     siMateril_unit,
     siCost,
     siEstimatedTime,
@@ -308,9 +363,13 @@ class SlicedInfo : public wxStaticBoxSizer
 public:
     SlicedInfo(wxWindow *parent);
     void SetTextAndShow(SlicedInfoIdx idx, const wxString& text, const wxString& new_label="");
+    // Fill the value columns of a row; the filament row has three (length, volume, weight).
+    // "N/A" in the first column hides the row, an empty column is hidden.
+    void SetColumnsAndShow(SlicedInfoIdx idx, const std::vector<wxString>& columns, const wxString& new_label="");
 
 private:
-    std::vector<std::pair<wxStaticText*, wxStaticText*>> info_vec;
+    // Label and value columns of each row.
+    std::vector<std::pair<wxStaticText*, std::vector<wxStaticText*>>> info_vec;
 };
 
 SlicedInfo::SlicedInfo(wxWindow *parent) :
@@ -324,19 +383,24 @@ SlicedInfo::SlicedInfo(wxWindow *parent) :
 
     info_vec.reserve(siCount);
 
-    auto init_info_label = [this, parent, grid_sizer](wxString text_label) {
+    auto init_info_label = [this, parent, grid_sizer](wxString text_label, size_t nb_columns = 1) {
         auto *text = new wxStaticText(parent, wxID_ANY, text_label);
         text->SetFont(wxGetApp().small_font());
-        auto info_label = new wxStaticText(parent, wxID_ANY, "N/A");
-        info_label->SetFont(wxGetApp().small_font());
         grid_sizer->Add(text, 0);
-        grid_sizer->Add(info_label, 0);
-        info_vec.push_back(std::pair<wxStaticText*, wxStaticText*>(text, info_label));
+        // Several columns form a table: right aligned under their unit.
+        auto *values_sizer = new wxBoxSizer(wxHORIZONTAL);
+        std::vector<wxStaticText*> values;
+        for (size_t i = 0; i < nb_columns; ++i) {
+            auto info_label = new wxStaticText(parent, wxID_ANY, "N/A", wxDefaultPosition, wxDefaultSize, nb_columns > 1 ? wxALIGN_RIGHT : 0);
+            info_label->SetFont(wxGetApp().small_font());
+            values_sizer->Add(info_label, 0, i > 0 ? wxLEFT : 0, 10);
+            values.push_back(info_label);
+        }
+        grid_sizer->Add(values_sizer, 0);
+        info_vec.emplace_back(text, std::move(values));
     };
 
-    init_info_label(_L("Used Filament (g)"));
-    init_info_label(_L("Used Filament (m)"));
-    init_info_label(_L("Used Filament (mm³)"));
+    init_info_label(_L("Used Filament"), 3);
     init_info_label(_L("Used Material (unit)"));
     init_info_label(_L("Cost (money)"));
     init_info_label(_L("Estimated printing time"));
@@ -348,13 +412,23 @@ SlicedInfo::SlicedInfo(wxWindow *parent) :
 
 void SlicedInfo::SetTextAndShow(SlicedInfoIdx idx, const wxString& text, const wxString& new_label/*=""*/)
 {
-    const bool show = text != "N/A";
-    if (show)
-        info_vec[idx].second->SetLabelText(text);
+    SetColumnsAndShow(idx, { text }, new_label);
+}
+
+void SlicedInfo::SetColumnsAndShow(SlicedInfoIdx idx, const std::vector<wxString>& columns, const wxString& new_label/*=""*/)
+{
+    assert(!columns.empty());
+    const bool show = columns.front() != "N/A";
     if (!new_label.IsEmpty())
         info_vec[idx].first->SetLabelText(new_label);
     info_vec[idx].first->Show(show);
-    info_vec[idx].second->Show(show);
+    const std::vector<wxStaticText*>& values = info_vec[idx].second;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const bool show_column = show && i < columns.size() && !columns[i].IsEmpty();
+        if (show_column)
+            values[i]->SetLabelText(columns[i]);
+        values[i]->Show(show_column);
+    }
 }
 
 // Frequently changed parameters
@@ -964,6 +1038,8 @@ Sidebar::Sidebar(Plater *parent)
 
     // Events
     p->btn_export_gcode->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { p->plater->export_gcode(false); });
+    // Right click: choose the G-code exporter (only this button).
+    p->btn_export_gcode->Bind(wxEVT_CONTEXT_MENU, [this](wxContextMenuEvent&) { p->plater->show_gcode_exporter_menu(); });
     p->btn_reslice->Bind(wxEVT_BUTTON, [this](wxCommandEvent&)
     {
         if (p->plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
@@ -996,7 +1072,7 @@ Sidebar::Sidebar(Plater *parent)
 
 Sidebar::~Sidebar() {}
 
-void Sidebar::init_filament_combo(PlaterPresetComboBox** combo, const int extr_idx)
+void Sidebar::init_filament_combo(PlaterPresetComboBox** combo, const extruder_index_t extr_idx)
 {
     *combo = new PlaterPresetComboBox(p->presets_panel, Slic3r::Preset::TYPE_FFF_FILAMENT);
     (*combo)->set_extruder_idx(extr_idx);
@@ -1288,12 +1364,15 @@ void Sidebar::jump_to_option(size_t selected)
         if ((opt.tags & mode) != mode) {
             wxString your_modes = _L("Your current tags:");
             wxString option_modes = _L("Option tags:");
-            for (AppConfig::Tag& t : get_app_config()->tags()) {
-                if ((t.tag & mode) == t.tag) {
-                    your_modes += " " + _(t.name);
-                }
-                if ((t.tag & opt.tags) == t.tag) {
-                    option_modes += " " + _(t.name);
+            {
+                std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
+                for (const AppConfig::Tag& t : get_app_config()->tags()) {
+                    if ((t.tag & mode) == t.tag) {
+                        your_modes += " " + _(t.name);
+                    }
+                    if ((t.tag & opt.tags) == t.tag) {
+                        option_modes += " " + _(t.name);
+                    }
                 }
             }
             //ask if we need to switch to this mode
@@ -1367,7 +1446,7 @@ void Sidebar::update_objects_list_extruder_column(size_t extruders_count)
 void Sidebar::show_info_sizer()
 {
     Selection& selection = wxGetApp().plater()->canvas3D()->get_selection();
-    ModelObjectPtrs objects = p->plater->model().objects;
+    ModelObjectPtrs objects = p->plater->model().object_ptrs();
     const int obj_idx = selection.get_object_idx();
     const int inst_idx = selection.get_instance_idx();
 
@@ -1433,6 +1512,11 @@ void Sidebar::show_info_sizer()
     }
 }
 
+// Read borrowed FFF/SLA results and presets to update owned sidebar labels,
+// visibility and notifications, including the filament table (length, volume and weight)
+// and the object/tower shares.
+// Absent measurements show N/A; UI/config/allocation failures propagate without
+// transferring result ownership.
 void Sidebar::update_sliced_info_sizer()
 {
     if (p->sliced_info->IsShown(size_t(0)))
@@ -1443,7 +1527,7 @@ void Sidebar::update_sliced_info_sizer()
             wxString new_label = _L("Used Material (ml)") + ":";
             const bool is_supports = ps.support_used_material > 0.0;
             if (is_supports)
-                new_label += format_wxstr("\n    - %s\n    - %s", _L_PLURAL("object", "objects", p->plater->model().objects.size()), _L("supports and pad"));
+                new_label += format_wxstr("\n    - %s\n    - %s", _L_PLURAL("object", "objects", p->plater->model().objects().size()), _L("supports and pad"));
 
             wxString info_text = is_supports ?
                 wxString::Format("%.2f \n%.2f \n%.2f", (ps.objects_used_material + ps.support_used_material) / 1000,
@@ -1470,157 +1554,85 @@ void Sidebar::update_sliced_info_sizer()
             p->plater->get_notification_manager()->set_slicing_complete_print_time(_u8L("Estimated printing time") + ": " + boost::nowide::narrow(t_est), p->plater->is_sidebar_collapsed());
 
             // Hide non-SLA sliced info parameters
-            p->sliced_info->SetTextAndShow(siFilament_m, "N/A");
-            p->sliced_info->SetTextAndShow(siFilament_mm3, "N/A");
-            p->sliced_info->SetTextAndShow(siFilament_g, "N/A");
+            p->sliced_info->SetTextAndShow(siFilament, "N/A");
             p->sliced_info->SetTextAndShow(siWTNumbetOfToolchanges, "N/A");
         }
         else
         {
             const PrintStatistics& ps = p->plater->fff_print().print_statistics();
+            const PrintConfig& print_config = p->plater->fff_print().config();
             const bool is_wipe_tower = ps.total_wipe_tower_filament > 0;
 
-            bool imperial_units = wxGetApp().app_config->get_bool("use_inches");
-            double koef = imperial_units ? ObjectManipulation::in_to_mm : 1000.0;
+            const bool imperial_units = wxGetApp().app_config->get_bool("use_inches");
+            const double length_koef = imperial_units ? ObjectManipulation::in_to_mm : 1000.0;
+            const double volume_koef = imperial_units ? pow(ObjectManipulation::mm_to_in, 3) : 1.0;
+            const bool has_weight = ps.total_weight != 0.0;
 
-            wxString new_label = imperial_units ? _L("Used Filament (in)") : _L("Used Filament (m)");
-            if (is_wipe_tower)
-                new_label += format_wxstr(":\n    - %1%\n    - %2%", _L("objects"), _L("wipe tower"));
-
-            wxString info_text = is_wipe_tower ?
-                                wxString::Format("%.2f \n%.2f \n%.2f", ps.total_used_filament / koef,
-                                                (ps.total_used_filament - ps.total_wipe_tower_filament) / koef,
-                                                ps.total_wipe_tower_filament / koef) :
-                                wxString::Format("%.2f", ps.total_used_filament / koef);
-            // if multiple filament/extruders, then print them all
-            if (ps.filament_stats.size() > 1 || ps.color_extruderid_to_used_filament.size() > 0) {
-                new_label += ":";
-                const std::vector<ExtruderFilaments>& filament_presets = wxGetApp().preset_bundle->extruders_filaments;
-                const PresetCollection& filaments = wxGetApp().preset_bundle->filaments;
+            // Filament table: one line per row and one column per unit (length, volume, weight),
+            // each column starting with its unit. Without density, the weight column is hidden.
+            wxString new_label;
+            std::vector<wxString> columns = { imperial_units ? "in" : "m", from_u8(imperial_units ? "in³" : "mm³"), has_weight ? "g" : "" };
+            auto add_line = [&](const wxString& label, double length, double volume, double weight, double spool_weight) {
+                new_label += "\n" + label;
+                columns[0] += wxString::Format("\n%.2f", length / length_koef);
+                columns[1] += wxString::Format("\n%.2f", volume * volume_koef);
+                if (has_weight) {
+                    columns[2] += wxString::Format("\n%.2f", weight);
+                    if (spool_weight != 0.0)
+                        columns[2] += wxString::Format(" (%.2f)", weight + spool_weight);
+                }
+            };
+            // if multiple filament/extruders, then print them all with their spool weight,
+            // otherwise the total line has the spool weight of the only extruder
+            const bool per_extruder = ps.filament_stats.size() > 1 || !ps.color_extruderid_to_used_filament.empty();
+            const double single_spool_weight = !per_extruder && ps.filament_stats.size() == 1 ?
+                print_config.filament_spool_weight.get_at(ps.filament_stats.begin()->first) : 0.0;
+            bool has_spool = single_spool_weight != 0.0;
+            add_line(_L("Used Filament") + ":", ps.total_used_filament, ps.total_extruded_volume, ps.total_weight, single_spool_weight);
+            if (is_wipe_tower) {
+                add_line("    - " + _L("objects"), ps.total_used_filament - ps.total_wipe_tower_filament,
+                         ps.total_extruded_volume - ps.total_wipe_tower_volume, ps.total_weight - ps.total_wipe_tower_filament_weight, 0.0);
+                add_line("    - " + _L("wipe tower"), ps.total_wipe_tower_filament, ps.total_wipe_tower_volume,
+                         ps.total_wipe_tower_filament_weight, 0.0);
+            }
+            if (per_extruder) {
                 //for each extruder
                 for (const auto& [filament_id, filament_vol] : ps.filament_stats) {
+                    const double area = 0.25 * PI * pow(print_config.filament_diameter.get_at(filament_id), 2);
+                    const double density = print_config.filament_density.get_at(filament_id);
+                    const double spool_weight = print_config.filament_spool_weight.get_at(filament_id);
+                    has_spool = has_spool || spool_weight != 0.0;
+                    auto add_extruder_line = [&](const wxString& label, double volume) {
+                        add_line("    - " + label, volume / area, volume, volume * density * 0.001, spool_weight);
+                    };
+                    // print each color change for this extruder (lengths in mm), the last color has the rest
                     int items_printed = 0;
-                    double total_length = 0;
-                    const Preset* filament_preset = filaments.find_preset(filament_presets[filament_id].get_selected_preset_name(), false);
-                    if (filament_preset) {
-                        double crosssection = 0.5 * filament_preset->config.opt_float("filament_diameter", filament_id);
-                        crosssection *= crosssection * PI;
-                        double mm3_to_m = 0.001 / crosssection;
-                        // print each color change for this extruder
-                        for (auto entry : ps.color_extruderid_to_used_filament) {
-                            if (filament_id == entry.first) {
-                                items_printed++;
-                                new_label += "\n    - " + format_wxstr(_L("Color %1% at extruder %2%"), items_printed , (filament_id + 1));
-                                total_length += entry.second;
-                                info_text += wxString::Format("\n%.2f (%.2f)", entry.second / 1000, total_length / 1000);
-                            }
-                        }
-                        //print total for this extruder
-                        if (items_printed == 0) {
-                            new_label += "\n    - " + format_wxstr(_L("Filament at extruder %1%"), filament_id + 1);
-                            //new_label += from_u8((boost::format("\n    - %1% %2%") % _utf8(L("Color")) % ps.color_extruderid_to_used_filament.size()).str());
-                            info_text += wxString::Format("\n%.2f", filament_vol * mm3_to_m);
-                        } 
-                        else {
-                            new_label += "\n    - " + format_wxstr(_L("Color %1% at extruder %2%"), (items_printed+1), (filament_id + 1));
-                            info_text += wxString::Format("\n%.2f (%.2f)", (filament_vol - total_length) * mm3_to_m, filament_vol * mm3_to_m);
+                    double colors_volume = 0;
+                    for (const auto& [extruder_id, length] : ps.color_extruderid_to_used_filament) {
+                        if (extruder_id == size_t(filament_id)) {
+                            items_printed++;
+                            add_extruder_line(format_wxstr(_L("Color %1% at extruder %2%"), items_printed, filament_id + 1), length * area);
+                            colors_volume += length * area;
                         }
                     }
+                    if (items_printed == 0)
+                        add_extruder_line(format_wxstr(_L("Filament at extruder %1%"), filament_id + 1), filament_vol);
+                    else
+                        add_extruder_line(format_wxstr(_L("Color %1% at extruder %2%"), items_printed + 1, filament_id + 1), filament_vol - colors_volume);
                 }
             }
-            p->sliced_info->SetTextAndShow(siFilament_m, info_text, new_label);
-
-            koef = imperial_units ? pow(ObjectManipulation::mm_to_in, 3) : 1.0f;
-            new_label = imperial_units ? _L("Used Filament (in³)") : _L("Used Filament (mm³)");
-            info_text = wxString::Format("%.2f", imperial_units ? ps.total_extruded_volume * koef : ps.total_extruded_volume);
-            p->sliced_info->SetTextAndShow(siFilament_mm3,  info_text,      new_label);
-
-            if (ps.total_weight == 0.0)
-                p->sliced_info->SetTextAndShow(siFilament_g, "N/A");
-            else {
-                new_label = _L("Used Filament (g)");
-                info_text = wxString::Format("%.2f", ps.total_weight);
-
-                
-                const auto& extruders_filaments = wxGetApp().preset_bundle->extruders_filaments;
-                if (ps.filament_stats.size() > 1 || ps.color_extruderid_to_used_weight.size() > 0) {
-                    bool has_spool = false;
-                    new_label += ":";
-
-                    //for each extruder
-                    for (const auto& [filament_id, filament_vol] : ps.filament_stats) {
-                        assert(filament_id < extruders_filaments.size());
-                        if (const Preset* filament_preset = extruders_filaments[filament_id].get_selected_preset()) {
-                            double spool_weight = filament_preset->config.opt_float("filament_spool_weight", 0);
-                            double filament_density = filament_preset->config.opt_float("filament_density", filament_id);
-                            double crosssection = filament_preset->config.opt_float("filament_diameter", filament_id);
-                            crosssection *= crosssection;
-                            crosssection *= 0.25 * PI;
-                            double m_to_g = filament_density / (crosssection * 1000);
-                            double mm3_to_g = filament_density *0.001;
-                            int items_printed = 0;
-                            double total_length = 0;
-                            //for (int i = 0; i < ps.color_extruderid_to_used_filament.size(); i++) {
-                            //    new_label += from_u8((boost::format("\n    - %1% %2%") % _utf8(L("Color")) % (i + 1)).str());
-                            //    total_weight += ps.color_extruderid_to_used_weight[i].second;
-                            //    info_text += (ps.color_extruderid_to_used_weight[i].second == 0 ? "\nN/A" : wxString::Format("\n%.2f", ps.color_extruderid_to_used_weight[i].second / 1000))
-                            //        + (total_weight == 0 ? " (N/A)" : wxString::Format(" (%.2f)", total_weight / 1000));
-                            //}
-                            if (spool_weight != 0.0)
-                                has_spool = true;
-                            for (auto entry : ps.color_extruderid_to_used_filament) {
-                                if (filament_id == entry.first) {
-                                    items_printed++;
-                                    new_label += "\n    - " + format_wxstr(_L("Color %1% at extruder %2%"), items_printed, (filament_id + 1));
-                                    total_length += entry.second;
-                                    info_text += wxString::Format("\n%.2f", entry.second * m_to_g);
-                                    if (spool_weight != 0.0)
-                                        info_text += wxString::Format(" (%.2f)", entry.second * m_to_g + spool_weight);
-                                }
-                            }
-                            //print total for this extruder
-                            if (items_printed == 0) {
-                                new_label += "\n    - " + format_wxstr(_L("Filament at extruder %1%"), filament_id + 1);
-                                //new_label += from_u8((boost::format("\n    - %1% %2%") % _utf8(L("Color")) % ps.color_extruderid_to_used_filament.size()).str());
-                                info_text += wxString::Format("\n%.2f", filament_vol * mm3_to_g);
-                                if (spool_weight != 0.0)
-                                    info_text += wxString::Format(" (%.2f)", filament_vol * mm3_to_g + spool_weight);
-                            } else {
-                                new_label += "\n    - " + format_wxstr(_L("Color %1% at extruder %2%"), (items_printed + 1), (filament_id + 1));
-                                info_text += wxString::Format("\n%.2f", (filament_vol - total_length) * mm3_to_g);
-                                if (spool_weight != 0.0)
-                                    info_text += wxString::Format(" (%.2f)", (filament_vol - total_length) * mm3_to_g + spool_weight);
-                            }
-                        }
-                    }
-                    if (has_spool)
-                        new_label += "\n      " + _L("(including spool)");
-                } else if(ps.filament_stats.size() == 1) {
-                    //add spool to main line if there is only one filament
-                    if (const Preset* filament_preset = extruders_filaments[ps.filament_stats.begin()->first].get_selected_preset()) {
-                        double spool_weight = filament_preset->config.opt_float("filament_spool_weight", 0);
-                        if (spool_weight != 0.0) {
-                            new_label += "\n      " + _L("(including spool)");
-                            info_text += wxString::Format(" (%.2f)\n", ps.total_weight + spool_weight);
-                        }
-                    }
-                } else {
-                    // not possible anymore in 2.7?
-                    assert(false);
-                }
-                p->sliced_info->SetTextAndShow(siFilament_g, info_text, new_label);
-            }
+            if (has_weight && has_spool)
+                new_label += "\n      " + _L("(including spool)");
+            p->sliced_info->SetColumnsAndShow(siFilament, columns, new_label);
 
             new_label = _L("Cost");
             if (is_wipe_tower)
                 new_label += format_wxstr(":\n    - %1%\n    - %2%", _L("objects"), _L("wipe tower"));
-
-            info_text = ps.total_cost == 0.0 ? "N/A" :
-                        is_wipe_tower ?
-                        wxString::Format("%.2f \n%.2f \n%.2f", ps.total_cost,
-                                            (ps.total_cost - ps.total_wipe_tower_cost),
-                                            ps.total_wipe_tower_cost) :
-                        wxString::Format("%.2f", ps.total_cost);
+            wxString info_text = ps.total_cost == 0.0 ? "N/A" :
+                is_wipe_tower ?
+                wxString::Format("%.2f \n%.2f \n%.2f", ps.total_cost,
+                                 ps.total_cost - ps.total_wipe_tower_cost, ps.total_wipe_tower_cost) :
+                wxString::Format("%.2f", ps.total_cost);
             p->sliced_info->SetTextAndShow(siCost, info_text,      new_label);
 
             const std::chrono::system_clock::time_point time_now = std::chrono::system_clock::now();
@@ -1656,7 +1668,7 @@ void Sidebar::update_sliced_info_sizer()
                 p->sliced_info->SetTextAndShow(siEstimatedTime, info_text, new_label);
             }
 
-            p->sliced_info->SetTextAndShow(siWTNumbetOfToolchanges, ps.total_toolchanges > 0 ? wxString::Format("%.d", ps.total_toolchanges) : "N/A");
+            p->sliced_info->SetTextAndShow(siWTNumbetOfToolchanges, ps.statistics_available ? wxString::Format("%d", ps.total_toolchanges) : "N/A");
 
             // Hide non-FFF sliced info parameters
             p->sliced_info->SetTextAndShow(siMateril_unit, "N/A");
@@ -1855,6 +1867,7 @@ bool PlaterDropTarget::OnDropFiles(wxCoord x, wxCoord y, const wxArrayString &fi
 // State to manage showing after export notifications and device ejecting
 enum ExportingStatus{
     NOT_EXPORTING,
+    EXPORTING_FFF,
     EXPORTING_TO_REMOVABLE,
     EXPORTING_TO_LOCAL
 };
@@ -1928,11 +1941,12 @@ struct Plater::priv
     static const std::regex pattern_printRequest;
     static const std::regex pattern_step;
 
+    // Initialize the plater's owned controls and scene configuration.
     priv(Plater *q, MainFrame *main_frame);
     ~priv();
 
     bool is_project_dirty() const {
-        bool no_project = m_project_filename.empty() && model.objects.empty(); 
+        bool no_project = m_project_filename.empty() && model.objects().empty(); 
         return !no_project && dirty_state.is_dirty();
     }
     bool is_presets_dirty() const { return dirty_state.is_presets_dirty(); }
@@ -2035,12 +2049,19 @@ struct Plater::priv
     void update_main_toolbar_tooltips();
 //   std::shared_ptr<ProgressStatusBar> statusbar();
     bool get_config_bool(const std::string &key) const;
-
-    std::vector<size_t> load_files(const std::vector<fs::path>& input_files, bool load_model, bool load_config, bool update_dirs = true, bool used_inches = false);
+    
+    //std::vector<size_t> load_files(const std::vector<fs::path>& input_files, bool load_model, bool load_config, bool update_dirs = true, bool used_inches = false);
+    std::vector<size_t> load_files(const std::vector<fs::path>& input_files, LoadFileOptions options);
     std::vector<size_t> load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z = false, bool call_selection_changed = true);
 
     fs::path get_export_file_path(GUI::FileType file_type);
-    wxString get_export_file(GUI::FileType file_type);
+    // return <filename, file filter index>
+    std::pair<wxString, int> get_export_file(GUI::FileType file_type, 
+        wxFileDialogBase::ExtraControlCreatorFunction extra_option_factory = nullptr,
+        std::function<void(wxWindow*)> extra_option_reader = nullptr);
+    std::pair<wxString, int> get_export_file(std::vector<GUI::FileType> file_types, 
+        wxFileDialogBase::ExtraControlCreatorFunction extra_option_factory = nullptr,
+        std::function<void(wxWindow*)> extra_option_reader = nullptr);
 
     const Selection& get_selection() const;
     Selection& get_selection();
@@ -2056,6 +2077,8 @@ struct Plater::priv
     void remove_all();
     bool delete_object_from_model(size_t obj_idx);
     void delete_all_objects_from_model();
+    // Clear the plate, warnings and recorded project path, and set the project name to name
+    // (an empty name clears it).
     void reset(std::string name = "");
     void mirror(Axis axis);
     void split_object();
@@ -2080,7 +2103,10 @@ struct Plater::priv
     void suppress_snapshots()   { m_prevent_snapshots++; }
     void allow_snapshots()      { m_prevent_snapshots--; }
 
-    void process_validation_warning(const std::vector<std::string>& warning) const;
+    // Synchronize FFF contours even for errors or an empty print; publish notices
+    // by independent type only when requested. Borrowed scene data remains unchanged.
+    // Clearance and clamped travel height coexist with generic warnings and support action links.
+    void process_validation_feedback(const std::vector<std::string>& warnings, bool update_notifications) const;
 
     bool background_processing_enabled() const { return this->get_config_bool("background_processing"); }
     void update_print_volume_state();
@@ -2102,6 +2128,12 @@ struct Plater::priv
         UPDATE_BACKGROUND_PROCESS_FORCE_EXPORT = 16,
     };
     // returns bit mask of UpdateBackgroundProcessReturnState
+    // Apply pending model/configuration data, validate it and refresh the current FFF export action on valid updates.
+    // Apply a local copy and return update-state bits. Every FFF result synchronizes
+    // red clearance contours; changed or forced validation also updates warnings.
+    // Valid data queries cached action information with ordinary-action fallback on
+    // query failure. Print retains configuration; cleanup failure marks data invalid.
+    // QUERY does not retain borrowed model data.
     unsigned int update_background_process(bool force_validation = false, bool postpone_error_messages = false);
     // Restart background processing thread based on a bitmask of UpdateBackgroundProcessReturnState.
     bool restart_background_process(unsigned int state);
@@ -2114,7 +2146,20 @@ struct Plater::priv
 			GUI::show_error(this->q, msg);
 		}
 	}
-    void export_gcode(fs::path output_path, bool output_path_on_removable_media, PrintHostJob upload_job);
+    // Schedule an SLA path, an FFF suggestion, or a printer upload on the background process; invalid configuration leaves work unscheduled.
+    // fff_exporter_id names the G-code exporter of an FFF export; empty uses the printer setting.
+    void export_gcode(fs::path output_path, bool output_path_on_removable_media, PrintHostJob upload_job,
+                      const std::string &fff_suggestion_directory = std::string(),
+                      const std::string &fff_suggestion_filename_base = std::string(),
+                      bool fff_ascii_fallback = false,
+                      const std::string &fff_exporter_id = std::string());
+    // Tell whether an export may start: a non-empty plate, no gizmo in editing mode and no earlier processing error.
+    bool can_start_export();
+    // G-code exporter chosen for this session from the export button menu; empty means the printer's gcode_exporter_plugin setting.
+    std::string                 gcode_exporter_choice;
+    // Current FFF action information; an empty label and true suitability preserve the ordinary export action.
+    wxString                    gcode_export_action_label;
+    bool                        gcode_export_supports_removable_media = true;
     void reload_from_disk();
     bool replace_volume_with_stl(int object_idx, int volume_idx, const fs::path& new_path, const wxString& snapshot = "");
     void replace_with_stl();
@@ -2123,7 +2168,9 @@ struct Plater::priv
 
     void on_select_preset(wxCommandEvent&);
     void on_slicing_update(SlicingStatusEvent&);
+    void process_slicing_status(const PrintStatus::SlicingStatus &status);
     void on_slicing_completed(wxCommandEvent&);
+    // Stop completed work before reading results; classify an FFF cancellation by reference readiness, then update GUI state and notifications.
     void on_process_completed(SlicingProcessCompletedEvent&);
 	void on_export_began(wxCommandEvent&);
     void on_layer_editing_toggled(bool enable);
@@ -2131,6 +2178,9 @@ struct Plater::priv
 
 	void clear_warnings();
 	void add_warning(const Slic3r::PrintStateBase::Warning &warning, size_t oid);
+    // Drain and show queued plugin messages. When plugin_loading is true, push PluginLoadMessage
+    // notifications that slicing updates leave open; otherwise push slicing notifications.
+    void display_plugin_messages(bool plugin_loading);
     // Update notification manager with the current state of warnings produced by the background process (slicing).
 	void actualize_slicing_warnings(const PrintBase &print);
     void actualize_object_warnings(const PrintBase& print);
@@ -2146,12 +2196,17 @@ struct Plater::priv
 
     void on_object_select(SimpleEvent&);
     void on_right_click(RBtnEvent&);
+    // Persist a global tower position or an object's shared instance-tower offset.
+    // Persist global tower position or shared object offsets and refresh the affected settings UI.
     void on_wipetower_moved(Vec3dEvent&);
     void on_wipetower_rotated(Vec3dEvent&);
     void on_update_geometry(Vec3dsEvent<2>&);
     void on_3dcanvas_mouse_dragging_started(SimpleEvent&);
     void on_3dcanvas_mouse_dragging_finished(SimpleEvent&);
 
+    // Apply owned QUERY action information to the button and immediately refresh visibility when it changes.
+    void apply_gcode_export_action(const Orchestrator::GCodeExporterSelection &selection);
+    // Show slicing, export and removable-media actions according to the cached readiness and exporter suitability.
     void show_action_buttons(const bool is_ready_to_slice) const;
 
     // Set the bed shape to a single closed 2D polygon(array of two element arrays),
@@ -2167,6 +2222,7 @@ struct Plater::priv
     bool can_split_to_objects() const;
     bool can_split_to_volumes() const;
     bool can_arrange() const;
+    bool can_orient() const;
     bool can_layers_editing() const;
     bool can_fix_through_winsdk() const;
     bool can_simplify() const;
@@ -2195,6 +2251,7 @@ struct Plater::priv
     ExportingStatus             exporting_status { NOT_EXPORTING };
     std::string                 last_output_path;
     std::string                 last_output_dir_path;
+    wxString                    project_file_path; // Last project opened or saved since reset.
     bool                        inside_snapshot_capture() { return m_prevent_snapshots != 0; }
 	bool                        process_completed_with_error { false };
    
@@ -2233,15 +2290,24 @@ const std::regex Plater::priv::pattern_prusa(".*prusa", std::regex::icase);
 const std::regex Plater::priv::pattern_zip(".*zip", std::regex::icase);
 const std::regex Plater::priv::pattern_step(".*[.](step|stp)", std::regex::icase);
 
+// Borrow the plater/frame and initialize owned controls plus a scene-config subset containing tower defaults; UI/config allocation failures propagate.
 Plater::priv::priv(Plater *q, MainFrame *main_frame)
     : q(q)
     , main_frame(main_frame)
-    , config(Slic3r::DynamicPrintConfig::new_from_defaults_keys({
+    , config(Slic3r::DynamicPrintConfig::new_from_defaults_keys([](std::vector<std::string> keys) {
+        // Inactive providers do not publish their settings into the global definition.
+        keys.erase(std::remove_if(keys.begin(), keys.end(), [](const std::string &key) {
+            return !PrintConfigDef::instance().has(key);
+        }), keys.end());
+        return keys;
+    }({
         // These keys are used by (at least) printconfig::min_object_distance
         "bed_shape", "bed_custom_texture", "bed_custom_model", 
         "brim_width", "brim_width_interior","brim_separation",
-        "complete_objects",
-        "parallel_objects_step",
+        "print_plan_builder",
+        "complete_objects_step",
+        "complete_objects_step_max_z",
+        "complete_islands",
         "complete_objects_sort",
         "complete_objects_one_skirt",
         "brim_per_object",
@@ -2258,8 +2324,9 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
         "skirt_extrusion_width", "skirt_height", "first_layer_extrusion_spacing", "perimeter_extrusion_spacing", "extrusion_spacing",
         "variable_layer_height", "nozzle_diameter", "single_extruder_multi_material",
         "wipe_tower", "wipe_tower_brim_width", "wipe_tower_rotation_angle", "wipe_tower_width", "wipe_tower_x", "wipe_tower_y",
+        "wipe_tower_per_object", "wipe_tower_object_x", "wipe_tower_object_y", "wipe_tower_extruder_toolchange", "spiral_vase",
         "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "wipe_tower_extruder",
-        "filament_minimal_purge_on_wipe_tower", "wiping_volumes_matrix", // for wipe_tower_data
+        "filament_minimal_purge_on_wipe_tower", "wiping_volumes_matrix",
         "extruder_colour", "filament_colour", "material_colour",
         "printer_model", "printer_notes", "printer_technology",
         // These values are necessary to construct SlicingParameters by the Canvas3D variable layer height editor.
@@ -2267,7 +2334,7 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
         "perimeters", "perimeter_extruder", "fill_density", "infill_extruder", "raft_layers", 
         "support_material", "support_material_extruder", "support_material_interface_extruder", "support_material_contact_distance", "top_solid_layers",
         "z_step"
-        }))
+        })))
     , sidebar(new Sidebar(q))
     , notification_manager(std::make_unique<NotificationManager>(q))
     , m_worker{q, std::make_unique<NotificationProgressIndicator>(notification_manager.get()), "ui_worker"}
@@ -2280,7 +2347,11 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     background_process.set_fff_print(&fff_print);
     background_process.set_sla_print(&sla_print);
     background_process.set_gcode_result(gcode_result);
-    background_process.set_thumbnail_cb([this](const ThumbnailsParams& params) { return this->generate_thumbnails(params, Camera::EType::Ortho); });
+    background_process.set_thumbnail_cb([this](const ThumbnailsParams& params) {
+        const Camera::EType projection = params.projection == 1 ?
+            Camera::EType::Perspective : Camera::EType::Ortho;
+        return this->generate_thumbnails(params, projection);
+    });
     background_process.set_slicing_completed_event(EVT_SLICING_COMPLETED);
     background_process.set_finished_event(EVT_PROCESS_COMPLETED);
 	background_process.set_export_began_event(EVT_EXPORT_BEGAN);
@@ -2288,11 +2359,15 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     background_process.select_technology(this->printer_technology);
     // Register progress callback from the Print class to the Plater.
 
-    auto statuscb = [this](const Slic3r::PrintBase::SlicingStatus &status) {
-        wxQueueEvent(this->q, new Slic3r::SlicingStatusEvent(EVT_SLICING_UPDATE, 0, status));
+    auto register_status_wakeup = [this](PrintBase &print) {
+        PrintBase *source = &print;
+        print.status().set_gui_wakeup_callback([this, source]() {
+            wxQueueEvent(this->q, new Slic3r::SlicingStatusEvent(
+                EVT_SLICING_UPDATE, 0, source, source->status().generation()));
+        });
     };
-    fff_print.set_status_callback(statuscb);
-    sla_print.set_status_callback(statuscb);
+    register_status_wakeup(fff_print);
+    register_status_wakeup(sla_print);
     this->q->Bind(EVT_SLICING_UPDATE, &priv::on_slicing_update, this);
 
     view3D = new View3D(q, bed, &model, config, &background_process);
@@ -2445,7 +2520,13 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     if (wxGetApp().is_editor()) {
         this->q->Bind(EVT_EJECT_DRIVE_NOTIFICAION_CLICKED, [this](EjectDriveNotificationClickedEvent&) { this->q->eject_drive(); });
         this->q->Bind(EVT_EXPORT_GCODE_NOTIFICAION_CLICKED, [this](ExportGcodeNotificationClickedEvent&) { this->q->export_gcode(true); });
-        this->q->Bind(EVT_PRESET_UPDATE_AVAILABLE_CLICKED, [](PresetUpdateAvailableClickedEvent&) {  wxGetApp().get_preset_updater()->on_update_notification_confirm(); });
+        this->q->Bind(EVT_PRESET_UPDATE_AVAILABLE_CLICKED, [this](PresetUpdateAvailableClickedEvent &) {
+#ifdef USE_GTHUB_PRESET_UPDATE
+            wxGetApp().get_preset_updater()->show_synch_window(this->q, _L("Managing vendor bundles:"), [](bool){});
+#else
+            wxGetApp().get_preset_updater()->on_update_notification_confirm();
+#endif
+        });
         this->q->Bind(EVT_REMOVABLE_DRIVE_EJECTED, [this, q](RemovableDriveEjectEvent &evt) {
 		    if (evt.data.second) {
 			    q->show_action_buttons();
@@ -2668,9 +2749,16 @@ void Plater::notify_about_installed_presets()
     }
 }
 
-std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_files, bool load_model, bool load_config, bool update_dirs/* = true*/, bool imperial_units/* = false*/)
+std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_files, LoadFileOptions options)
+    //bool load_model, bool load_config, bool update_dirs/* = true*/, bool imperial_units/* = false*/)
 {
      if (input_files.empty()) { return std::vector<size_t>(); }
+
+     bool load_model = options & LoadFileOption::LoadModel;
+     bool load_config = options & LoadFileOption::LoadConfig;
+     bool update_dirs = !(options & LoadFileOption::DontUpdateDirs);
+     bool imperial_units = options & LoadFileOption::ImperialUnits;
+     bool unbake_trsf = options & LoadFileOption::UnbakeTransformation;
 
     auto *nozzle_dmrs = config->opt<ConfigOptionFloats>("nozzle_diameter");
 
@@ -2705,7 +2793,10 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 
     wxBusyCursor busy;
 
-    auto *new_model = (!load_model || one_by_one) ? nullptr : new Slic3r::Model();
+    std::optional<Model> new_model;
+    if (load_model && !one_by_one) {
+        new_model = Slic3r::Model();
+    }
     std::vector<size_t> obj_idxs;
 
     int answer_convert_from_meters          = wxOK_DEFAULT;
@@ -2739,6 +2830,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         const bool type_prusa = std::regex_match(path.string(), pattern_prusa);
         const bool type_step = std::regex_match(path.string(), pattern_step);
 
+
         if (type_step && !apply_step_import_parameters_to_all &&
             wxGetApp().app_config->get_bool("show_step_import_parameters")) {
 
@@ -2755,9 +2847,8 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
             } else
                 continue;
         }
-        
-        
-        Slic3r::Model model;
+
+        Slic3r::Model loaded_model;
         bool is_project_file = type_prusa;
         try {
             if (type_3mf || type_zip_amf) {
@@ -2774,11 +2865,16 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 }
 #endif
                 DynamicPrintConfig config;
+                // Preset metadata of the profiles of the project, applied by the preset bundle when it loads the presets.
+                std::string profile_sections;
                 PrinterTechnology loaded_printer_technology {ptFFF};
                 {
                     DynamicPrintConfig config_loaded;
                     ConfigSubstitutionContext config_substitutions{ ForwardCompatibilitySubstitutionRule::Enable };
-                    model = Slic3r::Model::read_from_archive(path.string(), &config_loaded, &config_substitutions, only_if(load_config, Model::LoadAttribute::CheckVersion));
+                    loaded_model = Slic3r::Model::read_from_archive(path.string(), &config_loaded, &config_substitutions,
+                                                             only_if(load_config, Model::LoadAttribute::CheckVersion) |
+                                                             only_if(unbake_trsf, Model::LoadAttribute::UnbakeTransformation),
+                                                             &profile_sections);
                     if (load_config && !config_loaded.empty()) {
                         // loaded: allow to ask again for support_material_overhangs
                         wxGetApp().get_tab(Preset::TYPE_FFF_PRINT)->get_config_manipulation().initialize_support_material_overhangs_queried(false);
@@ -2788,7 +2884,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 
                         // We can't to load SLA project if there is at least one multi-part object on the bed
                         if (loaded_printer_technology == ptSLA) {
-                            const ModelObjectPtrs& objects = q->model().objects;
+                            const ModelObjectPtrs& objects = q->model().object_ptrs();
                             for (auto object : objects)
                                 if (object->volumes.size() > 1) {
                                     Slic3r::GUI::show_info(nullptr,
@@ -2810,7 +2906,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                     if (! config_substitutions.empty())
                         show_substitutions_info(config_substitutions.get(), filename.string());
 
-                    this->model.custom_gcode_per_print_z = model.custom_gcode_per_print_z;
+                    this->model.custom_gcode_per_print_z = loaded_model.custom_gcode_per_print_z;
                 }
 
                 if (load_config) {
@@ -2838,11 +2934,11 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 
                         Preset::normalize(config);
                         PresetBundle* preset_bundle = wxGetApp().preset_bundle.get();
-                        preset_bundle->load_config_model(filename.string(), std::move(config));
+                        preset_bundle->load_config_model(filename.string(), std::move(config), profile_sections);
                         q->notify_about_installed_presets();
 
                         if (loaded_printer_technology == ptFFF)
-                            CustomGCode::update_custom_gcode_per_print_z_from_config(model.custom_gcode_per_print_z, &preset_bundle->project_config);
+                            CustomGCode::update_custom_gcode_per_print_z_from_config(loaded_model.custom_gcode_per_print_z, &preset_bundle->project_config);
 
                         // For exporting from the amf/3mf we shouldn't check printer_presets for the containing information about "Print Host upload"
                         wxGetApp().load_current_presets(false);
@@ -2856,31 +2952,33 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         wxGetApp().app_config->update_config_dir(path.parent_path().string());
                 }
             } else {
-               
                if (load_model) {
-                  if (type_step) {
-                  // Do not load config with STEP type
+                    if (type_step) {
+                        // Do not load config with STEP type
                         load_config = false;
-                        double linear_precision = string_to_double_decimal_point(wxGetApp().app_config->get("linear_precision"));
-                        double angle_precision = string_to_double_decimal_point(wxGetApp().app_config->get("angle_precision"));
-                        model = Slic3r::Model::read_from_file(path.string(),
-                                                                 nullptr,
-                                                                 nullptr,
-                                                                 only_if(load_config, Model::LoadAttribute::CheckVersion),
-                                                                 std::make_pair(linear_precision, angle_precision));
-                  } else {
-                        model = Slic3r::Model::read_from_file(path.string(),
-                                          nullptr,
-                                          nullptr,
-                                          only_if(load_config, Model::LoadAttribute::CheckVersion));
-                  }
-               }
-               
-                for (auto obj : model.objects) {
-                    if (obj->name.empty()) {
-                        obj->name = fs::path(obj->input_file).filename().string();
+                        double linear_precision = string_to_double_decimal_point(
+                            wxGetApp().app_config->get("linear_precision"));
+                        double angle_precision = string_to_double_decimal_point(
+                            wxGetApp().app_config->get("angle_precision"));
+                        loaded_model =
+                            Slic3r::Model::read_from_file(path.string(), nullptr, nullptr,
+                                                          only_if(load_config, Model::LoadAttribute::CheckVersion) |
+                                                              only_if(unbake_trsf,
+                                                                      Model::LoadAttribute::UnbakeTransformation),
+                                                          std::make_pair(linear_precision, angle_precision));
+                    } else {
+                        loaded_model =
+                            Slic3r::Model::read_from_file(path.string(), nullptr, nullptr,
+                                                          only_if(load_config, Model::LoadAttribute::CheckVersion) |
+                                                              only_if(unbake_trsf,
+                                                                      Model::LoadAttribute::UnbakeTransformation));
                     }
-                    obj->rotate(Geometry::deg2rad(config->opt_float("init_z_rotate")), Axis::Z);
+                }
+                for (ModelObject &obj : loaded_model.objects()) {
+                    if (obj.name.empty()) {
+                        obj.name = fs::path(obj.input_file).filename().string();
+                    }
+                    obj.rotate(Geometry::deg2rad(config->opt_float("init_z_rotate")), Axis::Z);
                 }
             }
         } catch (const ConfigurationError &e) {
@@ -2893,16 +2991,23 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         }
 
         if (load_model) {
-            // The model should now be initialized
+            // The inner model should now be initialized
 
-            auto convert_from_imperial_units = [](Model& model, bool only_small_volumes) {
-                model.convert_from_imperial_units(only_small_volumes);
+            for (const std::string &warning : loaded_model.mesh_validation_warnings())
+                notification_manager->push_notification(NotificationType::CustomNotification,
+                    NotificationManager::NotificationLevel::WarningNotificationLevel, warning);
+
+            // copy extra fields
+            this->model.baked_transformation = loaded_model.baked_transformation;
+
+            auto convert_from_imperial_units = [](Model& model_to_convert, bool only_small_volumes) {
+                model_to_convert.convert_from_imperial_units(only_small_volumes);
 //                wxGetApp().app_config->set("use_inches", "1");
 //                wxGetApp().sidebar().update_ui_from_settings();
             };
 
             if (!is_project_file) {
-                if (int deleted_objects = model.removed_objects_with_zero_volume(); deleted_objects > 0) {
+                if (int deleted_objects = loaded_model.removed_objects_with_zero_volume(); deleted_objects > 0) {
                     MessageDialog(q, format_wxstr(_L_PLURAL(
                         "Object size from file %s appears to be zero.\n"
                         "This object has been removed from the model",
@@ -2912,53 +3017,53 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                 }
                 if (imperial_units)
                     // Convert even if the object is big.
-                    convert_from_imperial_units(model, false);
-                else if (!type_3mf && model.looks_like_saved_in_meters()) {
-                    auto convert_model_if = [](Model& model, bool condition) {
+                    convert_from_imperial_units(loaded_model, false);
+                else if (!type_3mf && loaded_model.looks_like_saved_in_meters()) {
+                    auto convert_model_if = [](Model& model_to_convert, bool condition) {
                         if (condition)
                             //FIXME up-scale only the small parts?
-                            model.convert_from_meters(true);
+                            model_to_convert.convert_from_meters(true);
                     };
                     if (answer_convert_from_meters == wxOK_DEFAULT) {
                         RichMessageDialog dlg(q, format_wxstr(_L_PLURAL(
                             "The dimensions of the object from file %1% seem to be defined in meters.\n"
                             "The internal unit of %2% is a millimeter. Do you want to recalculate the dimensions of the object?",
                             "The dimensions of some objects from file %1% seem to be defined in meters.\n"
-                            "The internal unit of %2% is a millimeter. Do you want to recalculate the dimensions of these objects?", model.objects.size()), from_path(filename), SLIC3R_APP_NAME) + "\n",
+                            "The internal unit of %2% is a millimeter. Do you want to recalculate the dimensions of these objects?", loaded_model.objects().size()), from_path(filename), SLIC3R_APP_NAME) + "\n",
                             _L("The object is too small"), wxICON_QUESTION | wxYES_NO);
                         dlg.ShowCheckBox(_L("Apply to all the remaining small objects being loaded."));
                         int answer = dlg.ShowModal();
                         if (dlg.IsCheckBoxChecked())
                             answer_convert_from_meters = answer;
                         else 
-                            convert_model_if(model, answer == wxID_YES);
+                            convert_model_if(loaded_model, answer == wxID_YES);
                     }
-                    convert_model_if(model, answer_convert_from_meters == wxID_YES);
+                    convert_model_if(loaded_model, answer_convert_from_meters == wxID_YES);
                 }
-                else if (!type_3mf && model.looks_like_imperial_units() && false) { // don't do that, as it can be annoying (but usa).
-                    auto convert_model_if = [convert_from_imperial_units](Model& model, bool condition) {
+                else if (!type_3mf && loaded_model.looks_like_imperial_units() && false) { // don't do that, as it can be annoying (but usa).
+                    auto convert_model_if = [convert_from_imperial_units](Model& model_to_convert, bool condition) {
                         if (condition)
                             //FIXME up-scale only the small parts?
-                            convert_from_imperial_units(model, true);
+                            convert_from_imperial_units(model_to_convert, true);
                     };
                     if (answer_convert_from_imperial_units == wxOK_DEFAULT) {
                         RichMessageDialog dlg(q, format_wxstr(_L_PLURAL(
                             "The dimensions of the object from file %1% seem to be defined in inches.\n"
                             "The internal unit of %2% is a millimeter. Do you want to recalculate the dimensions of the object?",
                             "The dimensions of some objects from file %1% seem to be defined in inches.\n"
-                            "The internal unit of %2% is a millimeter. Do you want to recalculate the dimensions of these objects?", model.objects.size()), from_path(filename), SLIC3R_APP_NAME) + "\n",
+                            "The internal unit of %2% is a millimeter. Do you want to recalculate the dimensions of these objects?", loaded_model.objects().size()), from_path(filename), SLIC3R_APP_NAME) + "\n",
                             _L("The object is too small"), wxICON_QUESTION | wxYES_NO);
                         dlg.ShowCheckBox(_L("Apply to all the remaining small objects being loaded."));
                         int answer = dlg.ShowModal();
                         if (dlg.IsCheckBoxChecked())
                             answer_convert_from_imperial_units = answer;
                         else 
-                            convert_model_if(model, answer == wxID_YES);
+                            convert_model_if(loaded_model, answer == wxID_YES);
                     }
-                    convert_model_if(model, answer_convert_from_imperial_units == wxID_YES);
+                    convert_model_if(loaded_model, answer_convert_from_imperial_units == wxID_YES);
                 }
 
-                if (model.looks_like_multipart_object()) {
+                if (loaded_model.looks_like_multipart_object()) {
                     if (answer_consider_as_multi_part_objects == wxOK_DEFAULT) {
                         RichMessageDialog dlg(q, _L(
                             "This file contains several objects positioned at multiple heights.\n"
@@ -2970,14 +3075,14 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         if (dlg.IsCheckBoxChecked())
                             answer_consider_as_multi_part_objects = answer;
                         if (answer == wxID_YES)
-                            model.convert_multipart_object(nozzle_dmrs->size());
+                            loaded_model.convert_multipart_object(nozzle_dmrs->size());
                     }
                     else if (answer_consider_as_multi_part_objects == wxID_YES)
-                        model.convert_multipart_object(nozzle_dmrs->size());
+                        loaded_model.convert_multipart_object(nozzle_dmrs->size());
                 }
             }
             if ((wxGetApp().get_mode() == comSimple && !get_app_config()->get_bool("objects_always_expert"))
-                && (type_3mf || type_any_amf) && model_has_advanced_features(model)) {
+                && (type_3mf || type_any_amf) && model_has_advanced_features(loaded_model)) {
                 MessageDialog msg_dlg(q, _L("This file cannot be loaded in a simple mode. Do you want to switch to an advanced mode?")+"\n",
                     _L("Detected advanced data"), wxICON_WARNING | wxOK | wxCANCEL);
                 if (msg_dlg.ShowModal() == wxID_OK) {
@@ -2988,7 +3093,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                     return obj_idxs;
             }
 
-            for (ModelObject* model_object : model.objects) {
+            for (ModelObject* model_object : loaded_model.object_ptrs()) {
                 if (!type_3mf && !type_zip_amf) {
                     model_object->center_around_origin(false);
                     if (type_any_amf && model_object->instances.empty()) {
@@ -3001,23 +3106,29 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
             }
 
             if (one_by_one) {
-                if ((type_3mf && !is_project_file) || (type_any_amf && !type_zip_amf))
-                    model.center_instances_around_point(this->bed.build_volume().bed_center());
-                auto loaded_idxs = load_model_objects(model.objects, is_project_file);
+                if ((type_3mf && !is_project_file) || (type_any_amf && !type_zip_amf)) {
+                  loaded_model.center_instances_around_point(this->bed.build_volume().bed_center());
+                }
+                ModelObjectPtrs loaded_model_objects = loaded_model.object_ptrs();
+                auto loaded_idxs = load_model_objects(loaded_model_objects, is_project_file);
                 obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
             } else {
-                // This must be an .stl or .obj file, which may contain a maximum of one volume.
-                for (const ModelObject* model_object : model.objects) {
-                    new_model->add_object(*model_object);
+                assert(new_model);
+                if (new_model) {
+                    // This must be an .stl or .obj file, which may contain a maximum of one volume.
+                    for (const ModelObject *model_object : loaded_model.object_ptrs()) {
+                        new_model->add_object(*model_object);
+                    }
                 }
             }
 
-            if (is_project_file)
+            if (is_project_file) {
                 plater_after_load_auto_arrange.disable();
+            }
         }
     }
 
-    if (new_model != nullptr && new_model->objects.size() > 1) {
+    if (new_model && new_model->objects().size() > 1) {
         //wxMessageDialog msg_dlg(q, _L(
         MessageDialog msg_dlg(q, nozzle_dmrs->size() > 1 ? _L(
                 "Multiple objects were loaded for a multi-material printer.\n"
@@ -3029,7 +3140,8 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
             new_model->convert_multipart_object(nozzle_dmrs->size());
         }
 
-        auto loaded_idxs = load_model_objects(new_model->objects);
+        ModelObjectPtrs new_model_objects = new_model->object_ptrs();
+        auto loaded_idxs = load_model_objects(new_model_objects);
         obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
     }
 
@@ -3056,7 +3168,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
     }
         
     GLGizmoSimplify::add_simplify_suggestion_notification(
-        obj_idxs, model.objects, *notification_manager);
+        obj_idxs, model.object_ptrs(), *notification_manager);
 
     return obj_idxs;
 }
@@ -3072,7 +3184,7 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
 #endif /* AUTOPLACEMENT_ON_LOAD */
     bool scaled_down = false;
     std::vector<size_t> obj_idxs;
-    unsigned int obj_count = model.objects.size();
+    unsigned int obj_count = model.objects().size();
 
 #ifdef AUTOPLACEMENT_ON_LOAD
     ModelInstancePtrs new_instances;
@@ -3124,7 +3236,7 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
 
 #ifdef AUTOPLACEMENT_ON_LOAD
     // FIXME distance should be a config value /////////////////////////////////
-    coord_t min_obj_distance = scale_t(6);
+    coord_t min_obj_distance = scale_i(6);
     const auto *bed_shape_opt = config->opt<ConfigOptionPoints>("bed_shape");
     assert(bed_shape_opt);
     auto& bedpoints = bed_shape_opt->get_values();
@@ -3133,7 +3245,7 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
 
     std::pair<bool, GLCanvas3D::WipeTowerInfo> wti = view3D->get_canvas3d()->get_wipe_tower_info();
 
-    arr::find_new_position(model, new_instances, min_obj_distance, bed, wti);
+    arr::find_new_position(this->model, new_instances, min_obj_distance, bed, wti);
 
     // it remains to move the wipe tower:
     view3D->get_canvas3d()->arrange_wipe_tower(wti);
@@ -3174,23 +3286,23 @@ fs::path Plater::priv::get_export_file_path(GUI::FileType file_type)
     int obj_idx = selection.get_object_idx();
 
     fs::path output_file;
-    if (file_type == FT_3MF)
+    if (file_type == FT_3MF || file_type == FT_3MF_TRSF)
         // for 3mf take the path from the project filename, if any
         output_file = into_path(get_project_filename(".3mf"));
 
     if (output_file.empty())
     {
         // first try to get the file name from the current selection
-        if ((0 <= obj_idx) && (obj_idx < (int)this->model.objects.size()))
-            output_file = this->model.objects[obj_idx]->get_export_filename();
+        if ((0 <= obj_idx) && (obj_idx < (int)this->model.objects().size()))
+            output_file = this->model.objects()[obj_idx].get_export_filename();
 
         if (output_file.empty())
             // Find the file name of the first printable object.
             output_file = this->model.propose_export_file_name_and_path();
 
-        if (output_file.empty() && !model.objects.empty())
+        if (output_file.empty() && !model.objects().empty())
             // Find the file name of the first object.
-            output_file = this->model.objects[0]->get_export_filename();
+            output_file = this->model.objects()[0].get_export_filename();
 
         if (output_file.empty())
             // Use _L("Untitled") name
@@ -3199,27 +3311,37 @@ fs::path Plater::priv::get_export_file_path(GUI::FileType file_type)
     return output_file;
 }
 
-wxString Plater::priv::get_export_file(GUI::FileType file_type)
-{
+std::pair<wxString, int> Plater::priv::get_export_file(
+    GUI::FileType file_type,
+    wxFileDialogBase::ExtraControlCreatorFunction extra_option_factory,
+    std::function<void(wxWindow *)> extra_option_reader) {
+    return get_export_file(std::vector<GUI::FileType>{file_type}, extra_option_factory, extra_option_reader);
+}
+std::pair<wxString, int> Plater::priv::get_export_file(
+    std::vector<GUI::FileType> file_types,
+    wxFileDialogBase::ExtraControlCreatorFunction extra_option_factory,
+    std::function<void(wxWindow *)> extra_option_reader) {
     wxString wildcard;
-    switch (file_type) {
+    for (GUI::FileType file_type : file_types) {
+        if (!wildcard.empty()) {
+            wildcard += "|";
+        }
+        switch (file_type) {
         case FT_STL:
         case FT_AMF:
         case FT_3MF:
+        case FT_3MF_TRSF:
         case FT_GCODE:
         case FT_OBJ:
-        case FT_OBJECT:
-            wildcard = file_wildcards(file_type);
-        break;
-        default:
-            wildcard = file_wildcards(FT_MODEL);
-        break;
+        case FT_OBJECT: wildcard += file_wildcards(file_type); break;
+        default: wildcard += file_wildcards(FT_MODEL); break;
+        }
     }
 
-    fs::path output_file = get_export_file_path(file_type);
+    fs::path output_file = get_export_file_path(file_types.front());
 
     wxString dlg_title;
-    switch (file_type) {
+    switch (file_types.front()) {
         case FT_STL:
         {
             output_file.replace_extension("stl");
@@ -3234,6 +3356,7 @@ wxString Plater::priv::get_export_file(GUI::FileType file_type)
             break;
         }
         case FT_3MF:
+        case FT_3MF_TRSF:
         {
             output_file.replace_extension("3mf");
             dlg_title = _L("Save file as:");
@@ -3255,14 +3378,24 @@ wxString Plater::priv::get_export_file(GUI::FileType file_type)
         out_dir == temp_dir ? from_u8(wxGetApp().app_config->get("last_output_path"))  : (is_shapes_dir(out_dir) ? from_u8(wxGetApp().app_config->get_last_dir()) : from_path(output_file.parent_path())), from_path(output_file.filename()),
         wildcard, wxFD_SAVE |(get_app_config()->get_show_overwrite_dialog() ? wxFD_OVERWRITE_PROMPT : 0) );
 
+    if (extra_option_factory) {
+        dlg.SetExtraControlCreator(extra_option_factory);
+        wxGetApp().UpdateDarkUI(&dlg);
+    }
+
     if (dlg.ShowModal() != wxID_OK)
-        return wxEmptyString;
+        return {wxEmptyString, 0};
+
+    wxWindow* extra_option_result = nullptr;
+    if (extra_option_factory) {
+        extra_option_reader(dlg.GetExtraControl());
+    }
 
     wxString out_path = dlg.GetPath();
     fs::path path(into_path(out_path));
     wxGetApp().app_config->update_last_output_dir(path.parent_path().string());
 
-    return out_path;
+    return {out_path, dlg.GetCurrentlySelectedFilterIndex()};
 }
 
 const Selection& Plater::priv::get_selection() const
@@ -3278,7 +3411,7 @@ Selection& Plater::priv::get_selection()
 int Plater::priv::get_selected_object_idx() const
 {
     const int idx = get_selection().get_object_idx();
-    return (0 <= idx && idx < int(model.objects.size())) ? idx : -1;
+    return (0 <= idx && idx < int(model.objects().size())) ? idx : -1;
 }
 
 int Plater::priv::get_selected_instance_idx() const
@@ -3286,7 +3419,7 @@ int Plater::priv::get_selected_instance_idx() const
     const int obj_idx = get_selected_object_idx();
     if (obj_idx >= 0) {
         const int inst_idx = get_selection().get_instance_idx();
-        return (0 <= inst_idx && inst_idx < int(model.objects[obj_idx]->instances.size())) ? inst_idx : -1;
+        return (0 <= inst_idx && inst_idx < int(model.objects()[obj_idx].instances.size())) ? inst_idx : -1;
     }
     else
         return -1;
@@ -3296,10 +3429,10 @@ int Plater::priv::get_selected_volume_idx() const
 {
     auto& selection = get_selection();
     const int idx = selection.get_object_idx();
-    if (idx < 0 || int(model.objects.size()) <= idx)
+    if (idx < 0 || int(model.objects().size()) <= idx)
         return-1;
     const GLVolume* v = selection.get_first_volume();
-    if (model.objects[idx]->volumes.size() > 1)
+    if (model.objects()[idx].volumes.size() > 1)
         return v->volume_idx();
     return -1;
 }
@@ -3322,7 +3455,7 @@ void Plater::priv::object_list_changed()
     // XXX: is this right?
     const bool model_fits = view3D->get_canvas3d()->check_volumes_outside_state() == ModelInstancePVS_Inside;
 
-    sidebar->enable_buttons(!model.objects.empty() && !export_in_progress && model_fits);
+    sidebar->enable_buttons(!model.objects().empty() && !export_in_progress && model_fits);
 }
 
 void Plater::priv::select_all()
@@ -3366,7 +3499,7 @@ bool Plater::priv::delete_object_from_model(size_t obj_idx)
 {
     // check if object isn't cut
     // show warning message that "cut consistancy" will not be supported any more
-    ModelObject* obj = model.objects[obj_idx];
+    ModelObject *obj = &model.objects()[obj_idx];
     if (obj->is_cut()) {
         InfoDialog dialog(q, _L("Delete object which is a part of cut object"), 
                              _L("You try to delete an object which is a part of a cut object.") + "\n" + 
@@ -3431,6 +3564,7 @@ void Plater::priv::reset(std::string name)
 	clear_warnings();
 
     set_project_filename(name.empty() ? wxString(wxEmptyString) : _L(name));
+    project_file_path.clear();
 
     if (view3D->is_layers_editing_enabled())
         view3D->enable_layers_editing(false);
@@ -3470,7 +3604,7 @@ void Plater::priv::split_object()
     // we clone model object because split_object() adds the split volumes
     // into the same model object, thus causing duplicates when we call load_model_objects()
     Model new_model = model;
-    ModelObject* current_model_object = new_model.objects[obj_idx];
+    ModelObject *current_model_object = &new_model.objects()[obj_idx];
 
     // Before splitting object we have to remove all custom supports, seams, and multimaterial painting.
     wxGetApp().plater()->clear_before_change_mesh(obj_idx, _u8L("Custom supports, seams and multimaterial painting were "
@@ -3534,15 +3668,28 @@ void Plater::priv::update_print_volume_state()
     this->q->model().update_print_volume_state(this->bed.build_volume());
 }
 
-void Plater::priv::process_validation_warning(const std::vector<std::string>& warnings) const
+void Plater::priv::process_validation_feedback(const std::vector<std::string>& warnings, bool update_notifications) const
 {
-    if (warnings.empty())
-        notification_manager->close_notification_of_type(NotificationType::ValidateWarning);
+    bool has_generic_warning = false;
+    bool has_clearance_warning = false;
+    bool has_lift_min_warning = false;
 
-    for (std::string text :  warnings) {
+    for (size_t idx = 0; update_notifications && idx < warnings.size(); ++idx) {
+        std::string text = warnings[idx];
+        const bool clearance = text == "_COPIES_TOO_CLOSE";
+        const bool lift_min = text == "_LIFT_MIN_CLAMPED";
+        const NotificationType type = clearance ? NotificationType::SequentialClearanceWarning :
+            lift_min ? NotificationType::LiftMinClampedWarning : NotificationType::ValidateWarning;
+        has_clearance_warning |= clearance;
+        has_lift_min_warning |= lift_min;
+        has_generic_warning |= !clearance && !lift_min;
         std::string hypertext = "";
         std::function<bool(wxEvtHandler*)> action_fn = [](wxEvtHandler*){ return false; };
 
+        if (clearance)
+            text = _u8L("Some copies are closer than the extruder clearance; By object may print them together layer by layer.");
+        if (lift_min)
+            text = _u8L("Min height for travel exceeds Max print height and will be clamped to it.");
         if (text == "_SUPPORTS_OFF") {
             text = _u8L("An object has custom support enforcers which will not be used "
                         "because supports are disabled.")+"\n";
@@ -3562,25 +3709,37 @@ void Plater::priv::process_validation_warning(const std::vector<std::string>& wa
             text = _u8L("Bed temperatures for the used filaments differ significantly.");
 
         notification_manager->push_notification(
-            NotificationType::ValidateWarning,
+            type,
             NotificationManager::NotificationLevel::WarningNotificationLevel,
             _u8L("WARNING:") + "\n" + text, hypertext, action_fn
         );
     }
+    if (update_notifications && !has_generic_warning)
+        notification_manager->close_notification_of_type(NotificationType::ValidateWarning);
+    if (update_notifications && !has_clearance_warning)
+        notification_manager->close_notification_of_type(NotificationType::SequentialClearanceWarning);
+    if (update_notifications && !has_lift_min_warning)
+        notification_manager->close_notification_of_type(NotificationType::LiftMinClampedWarning);
+
+    if (printer_technology == ptFFF) {
+        GLCanvas3D* canvas = view3D->get_canvas3d();
+        canvas->reset_sequential_print_clearance();
+        if (!background_process.empty()) {
+            GLCanvas3D::ContoursList contours;
+            contours.contours = background_process.fff_print()->get_sequential_print_clearance_contours();
+            if (!contours.contours.empty())
+                canvas->set_sequential_print_clearance_contours(contours, true);
+        }
+    }
 }
 
 
-// Update background processing thread from the current config and Model.
-// Returns a bitmask of UpdateBackgroundProcessReturnState.
 unsigned int Plater::priv::update_background_process(bool force_validation, bool postpone_error_messages)
 {
     // bitmap of enum UpdateBackgroundProcessReturnState
     unsigned int return_state = 0;
 
-    // Get the config ready. The binary gcode flag depends on Preferences, which the backend has no access to.
     DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
-    if (full_config.has("binary_gcode")) // needed for SLA
-        full_config.set("binary_gcode", bool(full_config.opt_bool("binary_gcode") & wxGetApp().app_config->get_bool("use_binary_gcode_when_supported")));
 
     // If the update_background_process() was not called by the timer, kill the timer,
     // so the update_restart_background_process() will not be called again in vain.
@@ -3589,7 +3748,8 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
     update_print_volume_state();
     // Apply new config to the possibly running background task.
     bool               was_running = background_process.running();
-    Print::ApplyStatus invalidated = background_process.apply(q->model(), full_config, wxGetApp().preset_bundle->physical_printers.get_selected_printer_config());
+    const Print::ApplyStatus invalidated = background_process.apply(
+        q->model(), full_config, wxGetApp().preset_bundle->physical_printers.get_selected_printer_config());
 
     // Just redraw the 3D canvas without reloading the scene to consume the update of the layer height profile.
     if (view3D->is_layers_editing_enabled())
@@ -3625,51 +3785,25 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         std::vector<std::string> warnings;
         std::pair<PrintBase::PrintValidationError, std::string> err = this->background_process.validate(&warnings);
         this->get_current_canvas3D()->show_print_warning(false);
+        process_validation_feedback(warnings, true);
         if (err.first == PrintBase::PrintValidationError::pveNone) {
 			notification_manager->set_all_slicing_errors_gray(true);
             notification_manager->close_notification_of_type(NotificationType::ValidateError);
             if (invalidated != Print::APPLY_STATUS_UNCHANGED && background_processing_enabled())
                 return_state |= UPDATE_BACKGROUND_PROCESS_RESTART;
-
-            // Pass a warning from validation and either show a notification,
-            // or hide the old one.
-            process_validation_warning(warnings);
-            if (printer_technology == ptFFF) {
-                GLCanvas3D* canvas = view3D->get_canvas3d();
-                canvas->reset_sequential_print_clearance();
-                canvas->set_as_dirty();
-                canvas->request_extra_frame();
-            }
         }
         else {
             // The print is not valid.
             // Show error as notification.
             notification_manager->push_validate_error_notification(err.second);
             return_state |= UPDATE_BACKGROUND_PROCESS_INVALID;
-            if (printer_technology == ptFFF) {
-                GLCanvas3D* canvas = view3D->get_canvas3d();
-                if (canvas->is_sequential_print_clearance_empty() || canvas->is_sequential_print_clearance_evaluating()) {
-                    GLCanvas3D::ContoursList contours;
-                    contours.contours = background_process.fff_print()->get_sequential_print_clearance_contours();
-                    canvas->set_sequential_print_clearance_contours(contours, true);
-                }
-            }
         }
     }
     else {
         if (invalidated == Print::APPLY_STATUS_UNCHANGED && !background_process.empty()) {
-            if (printer_technology == ptFFF) {
-                // Object manipulation with gizmos may end up in a null transformation.
-                // In this case, we need to trigger the completion of the sequential print clearance contours evaluation 
-                GLCanvas3D* canvas = view3D->get_canvas3d();
-                if (canvas->is_sequential_print_clearance_evaluating()) {
-                    GLCanvas3D::ContoursList contours;
-                    contours.contours = background_process.fff_print()->get_sequential_print_clearance_contours();
-                    canvas->set_sequential_print_clearance_contours(contours, true);
-                }
-            }
             std::vector<std::string> warnings;
             std::pair<PrintBase::PrintValidationError, std::string> err = background_process.validate(&warnings);
+            process_validation_feedback(warnings, false);
             if (err.first != PrintBase::PrintValidationError::pveNone)
                 return return_state;
         }
@@ -3682,7 +3816,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
 	//actualizate warnings
 	if (invalidated != Print::APPLY_STATUS_UNCHANGED || background_process.empty()) {
         if (background_process.empty())
-            process_validation_warning(std::vector<std::string>());
+            process_validation_feedback(std::vector<std::string>(), true);
 		actualize_slicing_warnings(*this->background_process.current_print());
         actualize_object_warnings(*this->background_process.current_print());
 		show_warning_dialog = false;
@@ -3714,7 +3848,18 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             (return_state & UPDATE_BACKGROUND_PROCESS_REFRESH_SCENE) != 0 )
             notification_manager->set_slicing_progress_hidden();
 
-        sidebar->set_btn_label(ActionButtonType::abExport, _(label_btn_export));
+        if (printer_technology == ptFFF) {
+            Orchestrator::GCodeExporterSelection selection;
+            try {
+                selection = Orchestrator::instance().select_gcode_exporter(
+                    *background_process.fff_print(), background_process.fff_print()->full_print_config(), gcode_exporter_choice);
+            } catch (const std::exception &) {
+                // Keep the ordinary action on refusal; clicking export still shows the provider's error.
+            }
+            apply_gcode_export_action(selection);
+        }
+        sidebar->set_btn_label(ActionButtonType::abExport,
+            (gcode_export_action_label.empty() ? _(label_btn_export) : gcode_export_action_label) + dots);
         sidebar->set_btn_label(ActionButtonType::abSendGCode, _(label_btn_send));
         dirty_state.update_from_preview();
 
@@ -3747,10 +3892,12 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         } else if (get_app_config()->get("auto_switch_preview") == "platter" || main_frame->selected_tab() < MainFrame::ETabType::LastPlater) {
             if (this->preview->can_display_gcode())
                 main_frame->select_tab(MainFrame::ETabType::PlaterGcode, true);
-            else if (this->preview->can_display_volume() && background_process.running()) // don't switch to plater3D if you modify a gcode settign and you don't have background processing
+            else if (this->preview->can_display_volume() &&
+                    // don't switch to plater3D if you modify a gcode setting and you don't have background processing
+                    background_process.running())
                 main_frame->select_tab(MainFrame::ETabType::PlaterPreview, true);
-            else
-                main_frame->select_tab(MainFrame::ETabType::Plater3D, true);
+            //else
+            //    main_frame->select_tab(MainFrame::ETabType::Plater3D, true);
         }
     }
     return return_state;
@@ -3783,15 +3930,21 @@ bool Plater::priv::restart_background_process(unsigned int state)
     return false;
 }
 
-void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_removable_media, PrintHostJob upload_job)
+// Queue a moved upload job, copy FFF suggestion values and exporter ID (empty: the printer setting) without a destination, or schedule the supplied SLA path; validate and restart the current model, report refusals, and leave pending work unchanged when another job is queued.
+void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_removable_media, PrintHostJob upload_job,
+                                const std::string &fff_suggestion_directory,
+                                const std::string &fff_suggestion_filename_base,
+                                bool fff_ascii_fallback,
+                                const std::string &fff_exporter_id)
 {
-    wxCHECK_RET(!(output_path.empty() && upload_job.empty()), "export_gcode: output_path and upload_job empty");
+    wxCHECK_RET(!(output_path.empty() && upload_job.empty() && printer_technology != ptFFF),
+                "export_gcode: no SLA output path, FFF export, or upload job");
     
-    if (model.objects.empty())
+    if (model.objects().empty())
         return;
 
-    if (background_process.is_export_scheduled()) {
-        GUI::show_error(q, _L("Another export job is currently running."));
+    if (background_process.is_export_scheduled() || background_process.is_upload_scheduled()) {
+        GUI::show_error(q, _L("Another export or upload job is currently running."));
         return;
     }
 
@@ -3804,11 +3957,20 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
         return;
 
     show_warning_dialog = true;
-    if (! output_path.empty()) {
-        background_process.schedule_export(output_path.string(), output_path_on_removable_media);
+    if (!upload_job.empty()) {
+        background_process.schedule_upload(std::move(upload_job));
+    } else if (printer_technology == ptFFF) {
+        background_process.schedule_fff_export(fff_suggestion_directory,
+                                              fff_suggestion_filename_base,
+                                              fff_ascii_fallback,
+                                              fff_exporter_id);
+        exporting_status = ExportingStatus::EXPORTING_FFF;
+        notification_manager->new_export_began(false);
         notification_manager->push_delayed_notification(NotificationType::ExportOngoing, []() {return true; }, 1000, 0);
     } else {
-        background_process.schedule_upload(std::move(upload_job));
+        background_process.schedule_export(output_path.string());
+        notification_manager->new_export_began(output_path_on_removable_media);
+        notification_manager->push_delayed_notification(NotificationType::ExportOngoing, []() {return true; }, 1000, 0);
     }
 
     // If the SLA processing of just a single object's supports is running, restart slicing for the whole object.
@@ -3882,7 +4044,7 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
     Model new_model;
     try {
         new_model = Model::read_from_file(path, nullptr, nullptr, Model::LoadAttribute::AddDefaultInstances);
-        for (ModelObject* model_object : new_model.objects) {
+        for (ModelObject* model_object : new_model.object_ptrs()) {
             model_object->center_around_origin();
             model_object->ensure_on_bed();
         }
@@ -3894,7 +4056,7 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
         return false;
     }
 
-    if (new_model.objects.size() > 1 || new_model.objects.front()->volumes.size() > 1) {
+    if (new_model.objects().size() > 1 || new_model.objects().front().volumes.size() > 1) {
         MessageDialog dlg(q, _L("Unable to replace with more than one volume"), _L("Error during replace"), wxOK | wxOK_DEFAULT | wxICON_WARNING);
         dlg.ShowModal();
         return false;
@@ -3903,12 +4065,12 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
     if (!snapshot.empty())
         q->take_snapshot(snapshot);
 
-    ModelObject* old_model_object = model.objects[object_idx];
+    ModelObject *old_model_object = &model.objects()[object_idx];
     ModelVolume* old_volume = old_model_object->volumes[volume_idx];
 
     bool sinking = old_model_object->min_z() < SINKING_Z_THRESHOLD;
 
-    ModelObject* new_model_object = new_model.objects.front();
+    ModelObject* new_model_object = &new_model.objects().front();
     old_model_object->add_volume(*new_model_object->volumes.front());
     ModelVolume* new_volume = old_model_object->volumes.back();
     new_volume->set_new_unique_id();
@@ -3927,7 +4089,7 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
         // This function is called both from reload_from_disk and replace_with_stl.
         // We need to make sure that the painted data point to existing triangles.
         new_volume->supported_facets.assign(old_volume->supported_facets);
-        new_volume->seam_facets.assign(old_volume->seam_facets);
+        new_volume->assign_generic_facets_annotations(*old_volume);
         new_volume->mm_segmentation_facets.assign(old_volume->mm_segmentation_facets);
     }
     std::swap(old_model_object->volumes[volume_idx], old_model_object->volumes.back());
@@ -3964,7 +4126,7 @@ void Plater::priv::replace_with_stl()
 
     // collects paths of files to load
 
-    const ModelObject* object = model.objects[object_idx];
+    const ModelObject *object = &model.objects()[object_idx];
     const ModelVolume* volume = object->volumes[volume_idx];
 
     fs::path input_path;
@@ -3991,7 +4153,7 @@ void Plater::priv::replace_with_stl()
     update();
 
     // new GLVolumes have been created at this point, so update their printable state
-    for (size_t i = 0; i < model.objects.size(); ++i) {
+    for (size_t i = 0; i < model.objects().size(); ++i) {
         view3D->get_canvas3d()->update_instance_printable_state_for_object(i);
     }
 }
@@ -4003,8 +4165,8 @@ static std::vector<std::pair<int, int>> reloadable_volumes(const Model& model, c
     for (unsigned int idx : selected_volumes_idxs) {
         const GLVolume& v = *selection.get_volume(idx);
         const int o_idx = v.object_idx();
-        if (0 <= o_idx && o_idx < int(model.objects.size())) {
-            const ModelObject* obj = model.objects[o_idx];
+        if (0 <= o_idx && o_idx < int(model.objects().size())) {
+            const ModelObject *obj = &model.objects()[o_idx];
             const int v_idx = v.volume_idx();
             if (0 <= v_idx && v_idx < int(obj->volumes.size())) {
                 const ModelVolume* vol = obj->volumes[v_idx];
@@ -4038,7 +4200,7 @@ void Plater::priv::reload_from_disk()
     std::vector<fs::path> missing_input_paths;
     std::vector<std::pair<fs::path, fs::path>> replace_paths;
     for (auto [obj_idx, vol_idx] : selected_volumes) {
-        const ModelObject* object = model.objects[obj_idx];
+        const ModelObject *object = &model.objects()[obj_idx];
         const ModelVolume* volume = object->volumes[vol_idx];
         if (fs::exists(volume->source.input_file))
             input_paths.push_back(volume->source.input_file);
@@ -4130,7 +4292,7 @@ void Plater::priv::reload_from_disk()
         try
         {
             new_model = Model::read_from_file(path, nullptr, nullptr, Model::LoadAttribute::AddDefaultInstances);
-            for (ModelObject* model_object : new_model.objects) {
+            for (ModelObject* model_object : new_model.object_ptrs()) {
                 model_object->center_around_origin();
                 model_object->ensure_on_bed();
             }
@@ -4145,7 +4307,7 @@ void Plater::priv::reload_from_disk()
 
         // update the selected volumes whose source is the current file
         for (auto [obj_idx, vol_idx] : selected_volumes) {
-            ModelObject* old_model_object = model.objects[obj_idx];
+            ModelObject *old_model_object = &model.objects()[obj_idx];
             ModelVolume* old_volume = old_model_object->volumes[vol_idx];
 
             bool sinking = old_model_object->min_z() < SINKING_Z_THRESHOLD;
@@ -4157,8 +4319,8 @@ void Plater::priv::reload_from_disk()
                 int new_object_idx = -1;
                 bool match_found = false;
                 // take idxs from the matching volume
-                if (has_source && old_volume->source.object_idx < int(new_model.objects.size())) {
-                    const ModelObject* obj = new_model.objects[old_volume->source.object_idx];
+                if (has_source && old_volume->source.object_idx < int(new_model.objects().size())) {
+                    const ModelObject *obj = &new_model.objects()[old_volume->source.object_idx];
                     if (old_volume->source.volume_idx < int(obj->volumes.size())) {
                         if (obj->volumes[old_volume->source.volume_idx]->name == old_volume->name) {
                             new_volume_idx = old_volume->source.volume_idx;
@@ -4170,8 +4332,8 @@ void Plater::priv::reload_from_disk()
 
                 if (!match_found && has_name) {
                     // take idxs from the 1st matching volume
-                    for (size_t o = 0; o < new_model.objects.size(); ++o) {
-                        ModelObject* obj = new_model.objects[o];
+                    for (size_t o = 0; o < new_model.objects().size(); ++o) {
+                        ModelObject *obj = &new_model.objects()[o];
                         bool found = false;
                         for (size_t v = 0; v < obj->volumes.size(); ++v) {
                             if (obj->volumes[v]->name == old_volume->name) {
@@ -4186,11 +4348,11 @@ void Plater::priv::reload_from_disk()
                     }
                 }
 
-                if (new_object_idx < 0 || int(new_model.objects.size()) <= new_object_idx) {
+                if (new_object_idx < 0 || int(new_model.objects().size()) <= new_object_idx) {
                     fail_list.push_back(from_u8(has_source ? old_volume->source.input_file : old_volume->name));
                     continue;
                 }
-                ModelObject* new_model_object = new_model.objects[new_object_idx];
+                ModelObject *new_model_object = &new_model.objects()[new_object_idx];
                 if (new_volume_idx < 0 || int(new_model_object->volumes.size()) <= new_volume_idx) {
                     fail_list.push_back(from_u8(has_source ? old_volume->source.input_file : old_volume->name));
                     continue;
@@ -4233,7 +4395,7 @@ void Plater::priv::reload_from_disk()
 
     for (auto [src, dest] : replace_paths) {
         for (auto [obj_idx, vol_idx] : selected_volumes) {
-            if (boost::algorithm::iequals(model.objects[obj_idx]->volumes[vol_idx]->source.input_file, src.string()))
+            if (boost::algorithm::iequals(model.objects()[obj_idx].volumes[vol_idx]->source.input_file, src.string()))
                 replace_volume_with_stl(obj_idx, vol_idx, dest, "");
         }
     }
@@ -4252,14 +4414,14 @@ void Plater::priv::reload_from_disk()
     update();
 
     // new GLVolumes have been created at this point, so update their printable state
-    for (size_t i = 0; i < model.objects.size(); ++i) {
+    for (size_t i = 0; i < model.objects().size(); ++i) {
         view3D->get_canvas3d()->update_instance_printable_state_for_object(i);
     }
 }
 
 void Plater::priv::reload_all_from_disk()
 {
-    if (model.objects.empty())
+    if (model.objects().empty())
         return;
 
     Plater::TakeSnapshot snapshot(q, _L("Reload all from disk"));
@@ -4336,7 +4498,7 @@ void Plater::priv::set_current_panel(wxTitledPanel* panel)
             // FIXME: it may be better to have a single function making this check and let it be called wherever needed
             bool export_in_progress = this->background_process.is_export_scheduled();
             bool model_fits = view3D->get_canvas3d()->check_volumes_outside_state() != ModelInstancePVS_Partly_Outside;
-            if (!model.objects.empty() && !export_in_progress && model_fits) {
+            if (!model.objects().empty() && !export_in_progress && model_fits) {
                 //check if already slicing
                 bool already_running = this->background_process.state() == BackgroundSlicingProcess::State::STATE_RUNNING
                     || this->background_process.state() == BackgroundSlicingProcess::State::STATE_STARTED;
@@ -4380,15 +4542,22 @@ void Plater::priv::on_select_preset(wxCommandEvent &evt)
 
     auto idx = combo->get_extruder_idx();
 
-    //! Because of The MSW and GTK version of wxBitmapComboBox derived from wxComboBox,
-    //! but the OSX version derived from wxOwnerDrawnCombo.
-    //! So, to get selected string we do
-    //!     combo->GetString(combo->GetSelection())
-    //! instead of
-    //!     combo->GetStringSelection().ToUTF8().data());
-
-    std::string preset_name = wxGetApp().preset_bundle->get_preset_name_by_alias(preset_type, 
-        Preset::remove_suffix_modified(into_u8(combo->GetString(selection))), idx);
+    std::string preset_name;
+    if (preset_type == Preset::TYPE_FFF_FILAMENT) {
+        const std::string *name = combo->filament_preset_name(selection);
+        if (name == nullptr)
+            return;
+        preset_name = *name;
+    } else {
+        //! Because of The MSW and GTK version of wxBitmapComboBox derived from wxComboBox,
+        //! but the OSX version derived from wxOwnerDrawnCombo.
+        //! So, to get selected string we do
+        //!     combo->GetString(combo->GetSelection())
+        //! instead of
+        //!     combo->GetStringSelection().ToUTF8().data());
+        preset_name = wxGetApp().preset_bundle->get_preset_name_by_alias(preset_type,
+            Preset::remove_suffix_modified(into_u8(combo->GetString(selection))), idx);
+    }
 
     std::string last_selected_ph_printer_name = combo->get_selected_ph_printer_name();
 
@@ -4437,32 +4606,52 @@ void Plater::priv::on_select_preset(wxCommandEvent &evt)
 
 void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
 {
+    if (evt.source == nullptr)
+        return;
+
+    const bool worker_idle = m_worker.is_idle();
+    PrintStatus::PendingBatch batch =
+        evt.source->status().take_pending(evt.generation, worker_idle);
+    if (batch.empty())
+        return;
+
+    display_plugin_messages(false);
+
+    // Main progress provides the global pipeline context. Secondary progress
+    // then adds the current plugin's local detail beneath the same notification.
+    if (batch.main.has_value())
+        this->process_slicing_status(*batch.main);
+    if (batch.secondary.has_value())
+        this->process_slicing_status(*batch.secondary);
+    for (const PrintStatus::SlicingStatus &status : batch.control_events)
+        this->process_slicing_status(status);
+}
+
+void Plater::priv::process_slicing_status(const PrintStatus::SlicingStatus &status)
+{
     //update dirty flags
 
-    if (0 != (evt.status.flags & Slic3r::PrintBase::SlicingStatus::FlagBits::GCODE_ENDED)) {
+    if (0 != (status.flags & PrintStatus::SlicingStatus::FlagBits::GCODE_ENDED)) {
         assert(m_worker.is_idle());
-        notification_manager->set_slicing_progress_ended(Slic3r::GUI::I18N::translate_utf8(evt.status.main_text));
+        notification_manager->set_slicing_progress_ended(Slic3r::GUI::I18N::translate_utf8(status.main_text));
     } else {
-        if (evt.status.percent >= -1) {
-            if (!m_worker.is_idle()) {
-                // Avoid a race condition
-                return;
-            }
-
-            if (evt.status.args.empty()) {
-                notification_manager->set_slicing_progress_percentage(evt.status.main_text.empty() ? "" : Slic3r::GUI::I18N::translate_utf8(evt.status.main_text), evt.status.percent / 100.f, 0 == (evt.status.flags & PrintBase::SlicingStatus::FlagBits::SECONDARY_STATE));
+        if (status.percent >= -1) {
+            if (status.args.empty()) {
+                notification_manager->set_slicing_progress_percentage(status.main_text.empty() ? "" : Slic3r::GUI::I18N::translate_utf8(status.main_text), status.percent / 100.f, 0 == (status.flags & PrintStatus::SlicingStatus::FlagBits::SECONDARY_STATE));
             } else {
-                auto formatter = boost::format(Slic3r::GUI::I18N::translate_utf8(evt.status.main_text));
-                for (std::string& arg : evt.status.args)
+                boost::format formatter = boost::format(Slic3r::GUI::I18N::translate_utf8(status.main_text));
+                for (const std::string &arg : status.args)
                     formatter = formatter % Slic3r::GUI::I18N::translate_utf8(arg);
-                notification_manager->set_slicing_progress_percentage(formatter.str(), evt.status.percent / 100.f, 0 == (evt.status.flags & PrintBase::SlicingStatus::FlagBits::SECONDARY_STATE));
+                notification_manager->set_slicing_progress_percentage(formatter.str(), status.percent / 100.f, 0 == (status.flags & PrintStatus::SlicingStatus::FlagBits::SECONDARY_STATE));
             }
         }
     }
 
-    // Check template filaments and add warning
-    // This is more convinient to do here than in slicing backend, so it happens on "Slicing complete".
-    if (evt.status.percent >= 100 && this->printer_technology == ptFFF) {
+    // This preset check belongs to the slicing-completed control event. Local
+    // plugin progress also reaches 100%, often while the worker is still
+    // running, and must not repeatedly trigger this completion-only work.
+    if ((status.flags & PrintStatus::SlicingStatus::SLICING_ENDED) != 0 &&
+        this->printer_technology == ptFFF) {
         size_t templ_cnt = 0;
         const auto& preset_bundle = wxGetApp().preset_bundle;
         std::string names;
@@ -4493,7 +4682,7 @@ void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
         }
     }
 
-    if (evt.status.flags & (PrintBase::SlicingStatus::RELOAD_SCENE | PrintBase::SlicingStatus::RELOAD_SLA_SUPPORT_POINTS)) {
+    if (status.flags & (PrintStatus::SlicingStatus::RELOAD_SCENE | PrintStatus::SlicingStatus::RELOAD_SLA_SUPPORT_POINTS)) {
         switch (this->printer_technology) {
         case ptFFF:
             this->update_fff_scene();
@@ -4509,31 +4698,28 @@ void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
             break;
         default: break;
         }
-    } else if (evt.status.flags & PrintBase::SlicingStatus::RELOAD_SLA_PREVIEW) {
+    } else if (status.flags & PrintStatus::SlicingStatus::RELOAD_SLA_PREVIEW) {
         // Update the SLA preview. Only called if not RELOAD_SLA_SUPPORT_POINTS, as the block above will refresh the preview anyways.
         this->preview->reload_print();
     }
 
-    if ((evt.status.flags & PrintBase::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS) &&
-        static_cast<PrintStep>(evt.status.warning_step) == psAlertWhenSupportsNeeded &&
+    if ((status.flags & PrintStatus::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS) &&
+        static_cast<slicing_step_t>(status.warning_step) == STEP_ALERT_SUPPORTS_NEEDED &&
         !get_app_config()->get_bool("alert_when_supports_needed")) {
-        // This alerts are from psAlertWhenSupportsNeeded and the respective app settings is not Enabled, so discard the alerts.
-    } else if (evt.status.flags &
-               (PrintBase::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS | PrintBase::SlicingStatus::UPDATE_PRINT_OBJECT_STEP_WARNINGS)) {
+        // Ignore support alerts when their notification setting is disabled.
+        // No host emitter until the support-alert plugin exists; keep the filter for that plugin.
+    } else if (status.flags &
+               (PrintStatus::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS | PrintStatus::SlicingStatus::UPDATE_PRINT_OBJECT_STEP_WARNINGS)) {
         // Update notification center with warnings of object_id and its warning_step.
-        ObjectID object_id = evt.status.warning_object_id;
-        int warning_step = evt.status.warning_step;
+        ObjectID object_id = status.warning_object_id;
+        int warning_step = status.warning_step;
         PrintStateBase::StateWithWarnings state;
-        if (evt.status.flags & PrintBase::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS) {
+        if (status.flags & PrintStatus::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS) {
             if (this->printer_technology == ptFFF)
-                state = this->fff_print.step_state_with_warnings(static_cast<PrintStep>(warning_step));
+                state = this->fff_print.step_state_with_warnings(static_cast<slicing_step_t>(warning_step));
             else if (this->printer_technology == ptSLA)
                 state = this->sla_print.step_state_with_warnings(static_cast<SLAPrintStep>(warning_step));
-        } else if (this->printer_technology == ptFFF) {
-            const PrintObject *print_object = this->fff_print.get_object(object_id);
-            if (print_object)
-                state = print_object->step_state_with_warnings(static_cast<PrintObjectStep>(warning_step));
-        } else {
+        } else if (this->printer_technology == ptSLA) {
             const SLAPrintObject *print_object = this->sla_print.get_object(object_id);
             if (print_object)
                 state = print_object->step_state_with_warnings(static_cast<SLAPrintObjectStep>(warning_step));
@@ -4572,6 +4758,8 @@ void Plater::priv::on_export_began(wxCommandEvent& evt)
 }
 void Plater::priv::on_slicing_began()
 {
+	fff_print.status().reset_pending();
+	sla_print.status().reset_pending();
 	clear_warnings();
     notification_manager->close_notification_of_type(NotificationType::SignDetected);
     notification_manager->close_notification_of_type(NotificationType::ExportFinished);
@@ -4587,6 +4775,37 @@ void Plater::priv::add_warning(const Slic3r::PrintStateBase::Warning& warning, s
 	}
 	current_warnings.emplace_back(std::pair<Slic3r::PrintStateBase::Warning, size_t>(warning, oid));
 }
+
+void Plater::priv::display_plugin_messages(bool plugin_loading)
+{
+    if (!notification_manager)
+        return;
+
+    const std::vector<Orchestrator::PluginMessage> messages =
+        Orchestrator::instance().consume_plugin_messages();
+
+    for (const Orchestrator::PluginMessage &message : messages) {
+        // Plugin messages are intentionally shown as Plater notifications
+        // only. They are not copied into current_warnings, so they cannot
+        // reopen the modal slicing warnings dialog later.
+        std::string text = "Plugin";
+        if (!message.plugin_id.empty())
+            text += " '" + message.plugin_id + "'";
+        text += ": " + message.message;
+
+        const bool error = message.level == Orchestrator::PluginMessageLevel::Error;
+        if (plugin_loading)
+            notification_manager->push_notification(NotificationType::PluginLoadMessage,
+                error ? NotificationManager::NotificationLevel::ErrorNotificationLevel :
+                        NotificationManager::NotificationLevel::WarningNotificationLevel,
+                (error ? _u8L("ERROR:") : _u8L("WARNING:")) + "\n" + text);
+        else if (error)
+            notification_manager->push_slicing_error_notification(text);
+        else
+            notification_manager->push_slicing_warning_notification(text, false, 0, int(message.step));
+    }
+}
+
 void Plater::priv::actualize_slicing_warnings(const PrintBase &print)
 {
     std::vector<ObjectID> ids = print.print_object_ids();
@@ -4602,9 +4821,9 @@ void Plater::priv::actualize_slicing_warnings(const PrintBase &print)
 void Plater::priv::actualize_object_warnings(const PrintBase& print)
 {
     std::vector<ObjectID> ids;
-    for (const ModelObject* object : print.model().objects )
+    for (const ModelObject &object : print.model().objects())
     {
-        ids.push_back(object->id());
+        ids.push_back(object.id());
     }
     std::sort(ids.begin(), ids.end());
     notification_manager->remove_simplify_suggestion_of_released_objects(ids);
@@ -4641,12 +4860,23 @@ bool Plater::priv::warnings_dialog()
 	return res == wxID_OK;
 
 }
+// Stop the worker before inspecting Print state; copy the reported FFF result only with STEP_GCODE ready, report event errors/cancellation, refresh GUI state and notifications, and leave SLA/upload completion separate.
 void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
 {
     // Stop the background task, wait until the thread goes into the "Idle" state.
     // At this point of time the thread should be either finished or canceled,
     // so the following call just confirms, that the produced data were consumed.
     this->background_process.stop();
+    const bool fff_export_scheduled = exporting_status == ExportingStatus::EXPORTING_FFF;
+    const bool fff_export = fff_export_scheduled && fff_print.is_step_done(STEP_GCODE);
+    Print::ExportResult fff_export_result;
+    if (fff_export && evt.success())
+        fff_export_result = fff_print.export_result();
+    // Completion makes Print data safe to inspect. Wake the GUI once more if
+    // reload or warning events were deliberately retained while work was active.
+    fff_print.status().request_pending_delivery();
+    sla_print.status().request_pending_delivery();
+    display_plugin_messages(false);
 //    this->statusbar()->reset_cancel_callback();
 //    this->statusbar()->stop_busy();
     notification_manager->set_slicing_progress_export_possible();
@@ -4689,10 +4919,15 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     }
     if (evt.cancelled()) {
 //        this->statusbar()->set_status_text(_L("Cancelled"));
-        this->notification_manager->set_slicing_progress_canceled(_u8L("Slicing Cancelled."));
+        this->notification_manager->set_slicing_progress_canceled(
+            fff_export ? _u8L("Export cancelled") : _u8L("Slicing Cancelled."));
+        if (fff_export_scheduled) {
+            notification_manager->stop_delayed_notifications_of_type(NotificationType::ExportOngoing);
+            notification_manager->close_notification_of_type(NotificationType::ExportOngoing);
+        }
     }
 
-    this->sidebar->show_sliced_info_sizer(evt.success());
+    this->sidebar->show_sliced_info_sizer(evt.success() || (fff_export && evt.cancelled()));
 
     // This updates the "Slice now", "Export G-code", "Arrange" buttons status.
     // Namely, it refreshes the "Out of print bed" property of all the ModelObjects, and it enables
@@ -4713,24 +4948,56 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
         if (wxGetApp().get_mode() == comSimple && !get_app_config()->get_bool("objects_always_expert")) {
             sidebar->set_btn_label(ActionButtonType::abReslice, "Slice now");
         }
-        show_action_buttons(true);
+        // A cancelled FFF export leaves the slicing result valid (STEP_GCODE done), so keep the
+        // "Export G-code" buttons; any other cancellation, such as a cancelled slicing, goes back to "Slice".
+        show_action_buttons(!fff_export);
     } else {
         if (wxGetApp().get_mode() == comSimple && !get_app_config()->get_bool("objects_always_expert")) {
             show_action_buttons(false);
         }
+    }
+
+    if (fff_export_scheduled) {
+        notification_manager->stop_delayed_notifications_of_type(NotificationType::ExportOngoing);
+        notification_manager->close_notification_of_type(NotificationType::ExportOngoing);
+        if (fff_export && !evt.cancelled() && evt.success() && !has_error) {
+            if (!fff_export_result.local_path.empty()) {
+                const fs::path written_path(fff_export_result.local_path);
+                const std::string written_directory = written_path.parent_path().string();
+                const bool written_to_removable = wxGetApp().removable_drive_manager()->set_and_verify_last_save_path(
+                    fff_export_result.local_path);
+                wxGetApp().app_config->update_last_output_dir(written_directory, written_to_removable);
+                if (written_to_removable) {
+                    show_action_buttons(false);
+                    notification_manager->push_exporting_finished_notification(
+                        fff_export_result.local_path, written_directory,
+                        platform_flavor() != PlatformFlavor::LinuxOnChromium);
+                    wxGetApp().removable_drive_manager()->set_exporting_finished(true);
+                } else {
+                    notification_manager->push_exporting_finished_notification(
+                        fff_export_result.local_path, written_directory, false);
+                }
+            } else {
+                const std::string label = fff_export_result.label.empty() ? _u8L("Export finished.") : fff_export_result.label;
+                notification_manager->push_notification(NotificationType::CustomNotification,
+                    NotificationManager::NotificationLevel::RegularNotificationLevel, label);
+                notification_manager->set_slicing_progress_hidden();
+            }
+        }
+    } else {
         if (exporting_status != ExportingStatus::NOT_EXPORTING && !has_error) {
             notification_manager->stop_delayed_notifications_of_type(NotificationType::ExportOngoing);
             notification_manager->close_notification_of_type(NotificationType::ExportOngoing);
         }
-        // If writing to removable drive was scheduled, show notification with eject button
+        // SLA retains the path selected before its worker starts and removable-volume behavior.
         if (exporting_status == ExportingStatus::EXPORTING_TO_REMOVABLE && !has_error) {
             show_action_buttons(false);
             notification_manager->push_exporting_finished_notification(last_output_path, last_output_dir_path,
-                // Don't offer the "Eject" button on ChromeOS, the Linux side has no control over it.
                 platform_flavor() != PlatformFlavor::LinuxOnChromium);
             wxGetApp().removable_drive_manager()->set_exporting_finished(true);
-        } else if (exporting_status == ExportingStatus::EXPORTING_TO_LOCAL && !has_error)
+        } else if (exporting_status == ExportingStatus::EXPORTING_TO_LOCAL && !has_error) {
             notification_manager->push_exporting_finished_notification(last_output_path, last_output_dir_path, false);
+        }
     }
     exporting_status = ExportingStatus::NOT_EXPORTING;
 }
@@ -4812,7 +5079,7 @@ void Plater::priv::on_right_click(RBtnEvent& evt)
                 menu = printer_technology == ptSLA ? menus.sla_object_menu() : menus.object_menu();
             else if (is_part) {
                 const GLVolume* gl_volume = selection.get_first_volume();
-                const ModelVolume *model_volume = get_model_volume(*gl_volume, selection.get_model()->objects);
+                const ModelVolume *model_volume = get_model_volume(*gl_volume, selection.get_model()->object_ptrs());
                 menu = (model_volume != nullptr && model_volume->is_text()) ? menus.text_part_menu() :
                        (model_volume != nullptr && model_volume->is_svg()) ? menus.svg_part_menu() : 
                     menus.part_menu();
@@ -4838,8 +5105,18 @@ void Plater::priv::on_right_click(RBtnEvent& evt)
     }
 }
 
+// Decode borrowed event XY as global position or object-relative offset using Z=owner+1 (zero global); persist settings, refresh the owner's sidebar and towers, retain model ownership, and propagate config/UI failures.
 void Plater::priv::on_wipetower_moved(Vec3dEvent &evt)
 {
+    const int object_idx = int(evt.data(2)) - 1;
+    if (object_idx >= 0 && object_idx < int(model.objects().size())) {
+        ModelObject &object = model.objects()[object_idx];
+        object.config.set_deserialize_strict("wipe_tower_object_x", std::to_string(evt.data(0)));
+        object.config.set_deserialize_strict("wipe_tower_object_y", std::to_string(evt.data(1)));
+        wxGetApp().obj_list()->refresh_object_settings_item(object_idx);
+        q->changed_object(object);
+        return;
+    }
     DynamicPrintConfig cfg;
     cfg.opt<ConfigOptionFloat>("wipe_tower_x", true)->value = evt.data(0);
     cfg.opt<ConfigOptionFloat>("wipe_tower_y", true)->value = evt.data(1);
@@ -4921,6 +5198,15 @@ void Plater::priv::set_project_filename(const wxString& filename)
 
     if (!filename.empty() && !in_temp)
         wxGetApp().mainframe->add_to_recent_projects(filename);
+}
+
+void Plater::orient()
+{
+    auto &w = get_ui_job_worker();
+    if (w.is_idle()) {
+        p->take_snapshot(_u8L("Orient"));
+        replace_job(w, std::make_unique<OrientJob>());
+    }
 }
 
 void Plater::priv::init_notification_manager()
@@ -5086,7 +5372,7 @@ void Plater::priv::reset_gcode_toolpaths()
 bool Plater::priv::can_set_instance_to_object() const
 {
     const int obj_idx = get_selected_object_idx();
-    return 0 <= obj_idx && obj_idx < (int)model.objects.size() && model.objects[obj_idx]->instances.size() > 1;
+    return 0 <= obj_idx && obj_idx < (int)model.objects().size() && model.objects()[obj_idx].instances.size() > 1;
 }
 
 bool Plater::priv::can_split(bool to_objects) const
@@ -5107,7 +5393,7 @@ bool Plater::priv::layers_height_allowed() const
         return false;
 
     int obj_idx = get_selected_object_idx();
-    return 0 <= obj_idx && obj_idx < (int)model.objects.size() && model.objects[obj_idx]->max_z() > SINKING_Z_THRESHOLD &&
+    return 0 <= obj_idx && obj_idx < (int)model.objects().size() && model.objects()[obj_idx].max_z() > SINKING_Z_THRESHOLD &&
         config->opt_bool("variable_layer_height") && view3D->is_layers_editing_allowed();
 }
 
@@ -5142,7 +5428,7 @@ bool Plater::priv::can_reload_from_disk() const
     // collects paths of files to load
     std::vector<fs::path> paths;
     for (auto [obj_idx, vol_idx] : selected_volumes) {
-        paths.push_back(model.objects[obj_idx]->volumes[vol_idx]->source.input_file);
+        paths.push_back(model.objects()[obj_idx].volumes[vol_idx]->source.input_file);
     }
 
     std::sort(paths.begin(), paths.end());
@@ -5167,7 +5453,7 @@ bool Plater::priv::can_delete() const
 
 bool Plater::priv::can_delete_all() const
 {
-    return !model.objects.empty() && !sidebar->obj_list()->is_editing();
+    return !model.objects().empty() && !sidebar->obj_list()->is_editing();
 }
 
 bool Plater::priv::can_fix_through_winsdk() const
@@ -5182,14 +5468,14 @@ bool Plater::priv::can_fix_through_winsdk() const
     // Fixing only if the model is not manifold.
     if (vol_idxs.empty()) {
         for (auto obj_idx : obj_idxs)
-            if (model.objects[obj_idx]->get_repaired_errors_count() > 0)
+            if (model.objects()[obj_idx].get_repaired_errors_count() > 0)
                 return true;
         return false;
     }
 
     int obj_idx = obj_idxs.front();
     for (auto vol_idx : vol_idxs)
-        if (model.objects[obj_idx]->get_repaired_errors_count(vol_idx) > 0)
+        if (model.objects()[obj_idx].get_repaired_errors_count(vol_idx) > 0)
             return true;
     return false;
 #endif // FIX_THROUGH_WINSDK_ALWAYS
@@ -5200,7 +5486,7 @@ bool Plater::priv::can_simplify() const
     const int obj_idx = get_selected_object_idx();
     // is object for simplification selected
     // cut object can't be simplify
-    if (obj_idx < 0 || model.objects[obj_idx]->is_cut()) 
+    if (obj_idx < 0 || model.objects()[obj_idx].is_cut()) 
         return false;
 
     // is already opened?
@@ -5241,8 +5527,8 @@ bool Plater::priv::can_decrease_instances(int obj_idx /*= -1*/) const
         return false;
     }
 
-    return  obj_idx < (int)model.objects.size() && 
-            (model.objects[obj_idx]->instances.size() > 1) &&
+    return  obj_idx < (int)model.objects().size() && 
+            (model.objects()[obj_idx].instances.size() > 1) &&
             !sidebar->obj_list()->has_selected_cut_object();
 }
 
@@ -5258,7 +5544,13 @@ bool Plater::priv::can_split_to_volumes() const
 
 bool Plater::priv::can_arrange() const
 {
-    if (model.objects.empty() || !m_worker.is_idle()) return false;
+    if (model.objects().empty() || !m_worker.is_idle()) return false;
+    return q->canvas3D()->get_gizmos_manager().get_current_type() == GLGizmosManager::Undefined;
+}
+
+bool Plater::priv::can_orient() const
+{
+    if (model.objects().empty() || !m_worker.is_idle() || get_selection().is_empty() || get_selection().is_wipe_tower()) return false;
     return q->canvas3D()->get_gizmos_manager().get_current_type() == GLGizmosManager::Undefined;
 }
 
@@ -5267,6 +5559,25 @@ bool Plater::priv::can_layers_editing() const
     return layers_height_allowed();
 }
 
+// Translate the borrowed selection's owned UTF-8 label in its provider domain and cache suitability; update text and visibility immediately on change, without retaining plugin pointers or querying again. Empty labels use the ordinary export text.
+void Plater::priv::apply_gcode_export_action(const Orchestrator::GCodeExporterSelection &selection)
+{
+    wxString label;
+    if (!selection.action_label.empty()) {
+        const Plugin *plugin = Orchestrator::instance().get_plugin(selection.plugin_id);
+        if (plugin != nullptr)
+            label = I18N::translate_in_domain(selection.action_label, plugin->get_translation_domain());
+    }
+    if (label == gcode_export_action_label && selection.supports_removable_media == gcode_export_supports_removable_media)
+        return;
+    gcode_export_action_label = label;
+    gcode_export_supports_removable_media = selection.supports_removable_media;
+    sidebar->set_btn_label(ActionButtonType::abExport,
+        (label.empty() ? _(label_btn_export) : label) + dots);
+    show_action_buttons(ready_to_slice);
+}
+
+// Cache the caller's readiness and update GUI visibility from background-processing settings, host presence and removable-drive status; exporter suitability gates only FFF removable actions, without querying or changing the selected provider.
 void Plater::priv::show_action_buttons(const bool ready_to_slice_) const
 {
 	// Cache this value, so that the callbacks from the RemovableDriveManager may repeat that value when calling show_action_buttons().
@@ -5285,7 +5596,7 @@ void Plater::priv::show_action_buttons(const bool ready_to_slice_) const
 		if (sidebar->show_reslice(false) |
 			sidebar->show_export(true) |
 			sidebar->show_send(send_gcode_shown) |
-			sidebar->show_export_removable(removable_media_status.has_removable_drives))
+			sidebar->show_export_removable(removable_media_status.has_removable_drives && q->supports_removable_media_export()))
 //			sidebar->show_eject(removable_media_status.has_eject))
             sidebar->Layout();
     }
@@ -5297,7 +5608,7 @@ void Plater::priv::show_action_buttons(const bool ready_to_slice_) const
         if (sidebar->show_reslice(ready_to_slice) |
             sidebar->show_export(!ready_to_slice) |
             sidebar->show_send(send_gcode_shown && !ready_to_slice) |
-			sidebar->show_export_removable(!ready_to_slice && removable_media_status.has_removable_drives))
+			sidebar->show_export_removable(!ready_to_slice && removable_media_status.has_removable_drives && q->supports_removable_media_export()))
 //            sidebar->show_eject(!ready_to_slice && removable_media_status.has_eject))
             sidebar->Layout();
     }
@@ -5673,12 +5984,12 @@ void Plater::load_project()
 
     // Ask user for a project file name.
     wxString input_file;
-    wxGetApp().load_project(this, input_file);
+    bool unbake_trsf = wxGetApp().load_project(this, input_file);
     // And finally load the new project.
-    load_project(input_file);
+    load_project(input_file, unbake_trsf);
 }
 
-void Plater::load_project(const wxString& filename)
+void Plater::load_project(const wxString& filename, bool unbake_trsf)
 {
     if (filename.empty())
         return;
@@ -5688,9 +5999,10 @@ void Plater::load_project(const wxString& filename)
 
     p->reset();
 
-    if (! load_files({ into_path(filename) }, true, true, true, false).empty()) {
+    if (! load_files({ into_path(filename) }, LoadFileOption::LoadModel | LoadFileOption::LoadConfig | only_if(unbake_trsf, LoadFileOption::UnbakeTransformation)).empty()) {
         // At least one file was loaded.
         p->set_project_filename(filename);
+        p->project_file_path = filename;
         // Save the names of active presets and project specific config into ProjectDirtyStateManager.
         reset_project_dirty_initial_presets();
         // Make a copy of the active presets for detecting changes in preset values.
@@ -5728,8 +6040,72 @@ void Plater::add_model(bool imperial_units/* = false*/)
     }
 
     Plater::TakeSnapshot snapshot(this, snapshot_label);
-    if (! load_files(paths, true, false, true, imperial_units).empty())
+    if (!load_files(paths, LoadFileOption::LoadModel | only_if(imperial_units, LoadFileOption::ImperialUnits)).empty())
         wxGetApp().mainframe->update_title();
+}
+
+void Plater::load_model_hueforge(const std::string &path) {
+    boost::filesystem::path hfp_path(path);
+
+    if (path.empty()) {
+        wxString input_file;
+        wxGetApp().import_model_hueforge(this, input_file);
+        if (input_file.empty()) {
+            return;
+        }
+        hfp_path = boost::filesystem::path(input_file.ToStdString());
+    }
+
+    if (hfp_path.extension() == ".hfp") {
+        HFP hueforge;
+
+         bool hfp_loaded = hueforge.load_hfp(hfp_path.string());
+
+        if (hfp_loaded) {
+            // is the stl already loaded?
+            bool model_found = false;
+            std::vector<size_t> objs_idx;
+            boost::filesystem::path stl_path(hueforge.get_stl_path());
+            for (size_t object_idx = 0; !model_found && object_idx < this->model().objects().size(); object_idx++) {
+                if (this->model().objects()[object_idx].name == stl_path.filename()) {
+                    objs_idx = {object_idx};
+                    model_found = true;
+                }
+            }
+            if (!model_found) {
+                // not loaded, create new project and load it.
+                if (!this->new_project(hfp_path.stem().string()))
+                    return;
+
+                objs_idx = this->load_files(std::vector<std::string>{hueforge.get_stl_path()},
+                                                                LoadFileOption::LoadModel | LoadFileOption::DontUpdateDirs);
+            }
+            DynamicPrintConfig new_print_config = *wxGetApp().get_tab(Preset::TYPE_FFF_PRINT)->get_config();
+
+            hueforge.update_config(new_print_config);
+            hueforge.set_custom_gcode_z(p->model);
+
+            // update everything
+            wxGetApp().get_tab(Preset::TYPE_FFF_PRINT)->load_config(new_print_config);
+            this->on_config_change(new_print_config);
+            this->changed_objects(objs_idx);
+            ObjectList *obj = wxGetApp().obj_list();
+            obj->update_after_undo_redo();
+            wxGetApp().get_tab(Preset::TYPE_FFF_PRINT)->reload_config();
+        } else {
+            {
+                MessageDialog(this, _L("Loading of a hpf file failed."),
+                              wxString(GCODEVIEWER_APP_NAME) + " - " + _L("Error while loading .hfp file"),
+                              wxOK | wxICON_WARNING | wxCENTRE)
+                    .ShowModal();
+            }
+        }
+    } else {
+        MessageDialog(this, _L("Unknown file format. Input file must have .hfp extension."),
+                      wxString(GCODEVIEWER_APP_NAME) + " - " + _L("Error while loading .hfp file"),
+                      wxOK | wxICON_WARNING | wxCENTRE)
+            .ShowModal();
+    }
 }
 
 void Plater::import_zip_archive()
@@ -5759,7 +6135,7 @@ void Plater::extract_config_from_project()
     wxGetApp().load_project(this, input_file);
 
     if (! input_file.empty())
-        load_files({ into_path(input_file) }, false, true, true, false);
+        load_files({ into_path(input_file) }, LoadFileOption::LoadConfig);
 }
 
 void Plater::load_gcode()
@@ -6027,17 +6403,17 @@ void Plater::refresh_print()
     p->preview->refresh_print();
 }
 
-std::vector<size_t> Plater::load_files(const std::vector<fs::path>& input_files, bool load_model, bool load_config, bool update_dirs /*= true*/, bool imperial_units /*= false*/) { 
-    return p->load_files(input_files, load_model, load_config, update_dirs, imperial_units);
+std::vector<size_t> Plater::load_files(const std::vector<fs::path>& input_files, LoadFileOptions options) { 
+    return p->load_files(input_files, options);
 }
 // To be called when providing a list of files to the GUI slic3r on command line.
-std::vector<size_t> Plater::load_files(const std::vector<std::string>& input_files, bool load_model, bool load_config, bool update_dirs, bool imperial_units)
+std::vector<size_t> Plater::load_files(const std::vector<std::string>& input_files, LoadFileOptions options)
 {
     std::vector<fs::path> paths;
     paths.reserve(input_files.size());
     for (const std::string& path : input_files)
         paths.emplace_back(path);
-    return p->load_files(paths, load_model, load_config, update_dirs, imperial_units);
+    return p->load_files(paths, options);
 }
 
 
@@ -6335,7 +6711,7 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
     // 1 model (or more and other instances are not allowed), 0 projects - open geometry
     if (project_paths.empty() && (non_project_paths.size() == 1 || wxGetApp().app_config->get_bool("single_instance")))
     {
-        load_files(non_project_paths, true, false);
+        load_files(non_project_paths, LoadFileOption::LoadModel);
         boost::system::error_code ec;
         fs::remove(non_project_paths.front(), ec);
         if (ec)
@@ -6351,8 +6727,8 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
         switch (option)
         {
         case LoadProjectsDialog::LoadProjectOption::AllGeometry: {
-            load_files(project_paths, true, false);
-            load_files(non_project_paths, true, false);
+            load_files(project_paths, LoadFileOption::LoadModel);
+            load_files(non_project_paths, LoadFileOption::LoadModel);
             break;
         }
         case LoadProjectsDialog::LoadProjectOption::AllNewWindow: {
@@ -6373,8 +6749,8 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
             if (wxGetApp().can_load_project())
                 load_project(from_path(project_paths[pos]));
             project_paths.erase(project_paths.begin() + pos);
-            load_files(project_paths, true, false);
-            load_files(non_project_paths, true, false);
+            load_files(project_paths, LoadFileOption::LoadModel);
+            load_files(non_project_paths, LoadFileOption::LoadModel);
             break;
         }
         case LoadProjectsDialog::LoadProjectOption::OneConfig: {
@@ -6382,10 +6758,10 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
             assert(pos >= 0 && pos < project_paths.size());
             std::vector<fs::path> aux;
             aux.push_back(project_paths[pos]);
-            load_files(aux, false, true);
+            load_files(aux, LoadFileOption::LoadConfig);
             project_paths.erase(project_paths.begin() + pos);
-            load_files(project_paths, true, false);
-            load_files(non_project_paths, true, false);
+            load_files(project_paths, LoadFileOption::LoadModel);
+            load_files(non_project_paths, LoadFileOption::LoadModel);
             break;
         }
         case LoadProjectsDialog::LoadProjectOption::Unknown:
@@ -6398,13 +6774,17 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
     if (!delete_after)
         return true;
 #else 
-    // 1 project file and some models - behave like drag n drop of 3mf and then load models
+    // Handle the single project file as a drop, then import any accompanying models.
     if (project_paths.size() == 1)
     {
         wxArrayString aux;
         aux.Add(from_u8(project_paths.front().string()));
         bool loaded3mf = load_files(aux, true);
-        load_files(non_project_paths, /*load_model=*/true, /*load_config=*/false, /*update_dirs=*/true, /*imperial_unit=*/false);
+        // Without accompanying models, a snapshot would mark a newly opened project as modified.
+        if (!non_project_paths.empty()) {
+            Plater::TakeSnapshot snapshot(this, _L("Import Object"));
+            load_files(non_project_paths, LoadFileOption::LoadModel);
+        }
         boost::system::error_code ec;
         if (loaded3mf) {
             fs::remove(project_paths.front(), ec);
@@ -6422,8 +6802,9 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
     }
 
     // load all projects and all models as geometry
-    load_files(project_paths, true, false, true, false);
-    load_files(non_project_paths, true, false, true, false);
+    Plater::TakeSnapshot snapshot(this, _L("Import Object"));
+    load_files(project_paths, LoadFileOption::LoadModel);
+    load_files(non_project_paths, LoadFileOption::LoadModel);
 #endif // 0
    
 
@@ -6532,6 +6913,7 @@ bool Plater::load_files(const wxArrayString& filenames, bool delete_after_load/*
 {
     const std::regex pattern_drop(".*[.](stl|obj|amf|3mf|prusa|step|stp|zip)", std::regex::icase);
     const std::regex pattern_gcode_drop(".*[.](gcode|g|bgcode|bgc)", std::regex::icase);
+    const std::regex pattern_hfp(".*[.](hfp)", std::regex::icase);
 
     std::vector<fs::path> paths;
 
@@ -6559,7 +6941,7 @@ bool Plater::load_files(const wxArrayString& filenames, bool delete_after_load/*
     // editor section
     for (const auto& filename : filenames) {
         fs::path path(into_path(filename));
-        if (std::regex_match(path.string(), pattern_drop))
+        if (std::regex_match(path.string(), pattern_drop) || std::regex_match(path.string(), pattern_hfp))
             paths.push_back(std::move(path));
         else if (std::regex_match(path.string(), pattern_gcode_drop))
             start_new_gcodeviewer(&filename);
@@ -6610,12 +6992,12 @@ bool Plater::load_files(const wxArrayString& filenames, bool delete_after_load/*
                 break;
             }
             case ProjectDropDialog::LoadType::LoadGeometry: {
-//                Plater::TakeSnapshot snapshot(this, _L("Import Object"));
-                load_files({ *it }, true, false, true, false);
+                Plater::TakeSnapshot snapshot(this, _L("Import Object"));
+                load_files({ *it }, LoadFileOption::LoadModel);
                 break;
             }
             case ProjectDropDialog::LoadType::LoadConfig: {
-                load_files({ *it }, false, true, true, false);
+                load_files({ *it },  LoadFileOption::LoadConfig);
                 break;
             }
             case ProjectDropDialog::LoadType::OpenWindow: {
@@ -6632,7 +7014,6 @@ bool Plater::load_files(const wxArrayString& filenames, bool delete_after_load/*
             return true;
         } else if (boost::algorithm::iends_with(filename, ".zip")) {
             return preview_zip_archive(*it);
-            
         }
     }
 
@@ -6654,7 +7035,24 @@ bool Plater::load_files(const wxArrayString& filenames, bool delete_after_load/*
         }
     }
     Plater::TakeSnapshot snapshot(this, snapshot_label);
-    load_files(paths, true, true, true, false);
+    
+    // don't load hfp project as stl
+    std::vector<fs::path> model_modifiers;
+    for (auto it = paths.begin(); it != paths.end();) {
+        if ((*it).extension() == ".hfp") {
+            model_modifiers.push_back(*it);
+            it = paths.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    load_files(paths, LoadFileOption::LoadModel | LoadFileOption::LoadConfig);
+
+    // load hfp project (modify stl just loaded ?)
+    for (const fs::path &path : model_modifiers) {
+        this->load_model_hueforge(path.string());
+    }
 
     return true;
 }
@@ -6680,7 +7078,6 @@ Preview::ForceState Plater::get_force_preview() {
     return p->preview->get_force_state();
 }
 
-
 bool Plater::is_preview_shown() const { return p->is_preview_shown(); }
 bool Plater::is_preview_loaded() const { return p->is_preview_loaded(); }
 bool Plater::is_view3D_shown() const { return p->is_view3D_shown(); }
@@ -6704,7 +7101,7 @@ void Plater::reset() { p->reset(); }
 void Plater::reset_with_confirm()
 {
     if (get_app_config()->get_bool("default_action_delete_all")) {
-        if (!p->model.objects.empty()) {
+        if (!p->model.objects().empty()) {
             MessageDialog /*wxMessageDialog*/ dialog(static_cast<wxWindow*>(this), _L("All objects will be removed, continue?"), wxString(SLIC3R_APP_NAME) + " - " + _L("Delete all"), wxYES_NO | wxCANCEL | wxYES_DEFAULT | wxCENTRE);
             dialog.SetButtonLabel(wxID_NO, _L("Erase all objects"));
             dialog.SetButtonLabel(wxID_YES, _L("New Project"), true);
@@ -6757,7 +7154,7 @@ void Plater::increase_instances(size_t num, int obj_idx, int inst_idx)
     }
     assert(obj_idx >= 0);
 
-    ModelObject* model_object = p->model.objects[obj_idx];
+    ModelObject *model_object = &p->model.objects()[obj_idx];
 
     if (inst_idx < 0 && get_selected_object_idx() >= 0) {
         inst_idx = get_selection().get_instance_idx();
@@ -6806,7 +7203,7 @@ void Plater::decrease_instances(size_t num, int obj_idx/* = -1*/)
         return;
     }
 
-    ModelObject* model_object = p->model.objects[obj_idx];
+    ModelObject *model_object = &p->model.objects()[obj_idx];
     if (model_object->instances.size() > num) {
         for (size_t i = 0; i < num; ++ i)
             model_object->delete_last_instance();
@@ -6851,7 +7248,7 @@ void Plater::set_number_of_copies()
     if (obj_idxs.empty())
         return;
 
-    const size_t init_cnt = obj_idxs.size() == 1 ? p->model.objects[*obj_idxs.begin()]->instances.size() : 1;
+    const size_t init_cnt = obj_idxs.size() == 1 ? p->model.objects()[*obj_idxs.begin()].instances.size() : 1;
     const int num = GetNumberFromUser( " ", _L("Enter the number of copies:"),
                                     _L("Copies of the selected object"), init_cnt, 0, 1000, this );
     if (num < 0)
@@ -6862,7 +7259,7 @@ void Plater::set_number_of_copies()
     Selection::ObjectIdxsToInstanceIdxsMap content = p->get_selection().get_content();
 
     for (const auto& obj_idx : obj_idxs) {
-        ModelObject* model_object = p->model.objects[obj_idx];
+        ModelObject *model_object = &p->model.objects()[obj_idx];
         const int diff = num - (int)model_object->instances.size();
         if (diff > 0) {
             if (auto obj_it = content.find(int(obj_idx)); obj_it != content.end())
@@ -6903,7 +7300,7 @@ void Plater::fill_bed_with_instances()
 
             int object_idx = pos.obj_idx;
 
-            if (object_idx < 0 || object_idx >= int(model().objects.size()))
+            if (object_idx < 0 || object_idx >= int(model().objects().size()))
                 return;
 
             update(static_cast<unsigned int>(UpdateParams::FORCE_FULL_SCREEN_REFRESH));
@@ -6952,14 +7349,14 @@ void Plater::convert_unit(ConversionType conv_type)
 
     ModelObjectPtrs objects;
     for (int obj_idx : obj_idxs) {
-        ModelObject *object = p->model.objects[obj_idx];
+        ModelObject *object = &p->model.objects()[obj_idx];
         object->convert_units(objects, conv_type, volume_idxs);
         remove(obj_idx);
     }
     p->load_model_objects(objects);
     
     Selection& selection = p->view3D->get_canvas3d()->get_selection();
-    size_t last_obj_idx = p->model.objects.size() - 1;
+    size_t last_obj_idx = p->model.objects().size() - 1;
 
     if (volume_idxs.empty()) {
         for (size_t i = 0; i < objects.size(); ++i)
@@ -6989,11 +7386,11 @@ void Plater::apply_cut_object_to_model(size_t obj_idx, const ModelObjectPtrs& ne
     update();
     // Update InfoItems in ObjectList after update() to use of a correct value of the GLCanvas3D::is_sinking(),
     // which is updated after a view3D->reload_scene(false, flags & (unsigned int)UpdateParams::FORCE_FULL_SCREEN_REFRESH) call
-    for (size_t idx = 0; idx < p->model.objects.size(); idx++)
+    for (size_t idx = 0; idx < p->model.objects().size(); idx++)
         wxGetApp().obj_list()->update_info_items(idx);
 
     Selection& selection = p->get_selection();
-    size_t last_id = p->model.objects.size() - 1;
+    size_t last_id = p->model.objects().size() - 1;
     for (size_t i = 0; i < new_objects.size(); ++i)
         selection.add_object((unsigned int)(last_id - i), i == 0);
 
@@ -7004,74 +7401,22 @@ void Plater::apply_cut_object_to_model(size_t obj_idx, const ModelObjectPtrs& ne
 
 
 
-static wxString check_binary_vs_ascii_gcode_extension(PrinterTechnology pt, const std::string& ext, bool binary_output)
+// Return false for an empty plate, a gizmo in editing mode (which tells the user why) or an earlier processing error.
+bool Plater::priv::can_start_export()
 {
-    wxString err_out;
-    if (pt == ptFFF) {
-        const bool binary_extension = (ext == ".bgcode" || ext == ".bgc");
-        const bool ascii_extension = (ext == ".gcode" || ext == ".g" || ext == ".gco");
-        if (binary_output && ascii_extension) {
-            // TRN The placeholder %1% is the file extension the user has selected.
-            err_out = format_wxstr(_L("Cannot save binary G-code with %1% extension.\n\n"
-                "Use a different extension or disable <a href=%2%>binary G-code export</a> "
-                "in Printer Settings."), ext, "binary_gcode;printer");
-        }
-        if (!binary_output && binary_extension) {
-            // TRN The placeholder %1% is the file extension the user has selected.
-            err_out = format_wxstr(_L("Cannot save ASCII G-code with %1% extension.\n\n"
-                "Use a different extension or enable <a href=%2%>binary G-code export</a> "
-                "in Printer Settings."), ext, "binary_gcode;printer");
-        }
-    }
-    return err_out;
+    if (model.objects().empty())
+        return false;
+
+    if (q->canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+        return false;
+
+    return !process_completed_with_error;
 }
 
-
-
-// This function should be deleted when binary G-codes become more common. The dialog is there to make the
-// transition period easier for the users, because bgcode files are not recognized by older firmwares
-// without any error message.
-static void alert_when_exporting_binary_gcode(bool binary_output, const std::string& printer_notes)
-{
-    if (binary_output
-     && (boost::algorithm::contains(printer_notes, "PRINTER_MODEL_XL")
-      || boost::algorithm::contains(printer_notes, "PRINTER_MODEL_MINI")
-      || boost::algorithm::contains(printer_notes, "PRINTER_MODEL_MK4")
-      || boost::algorithm::contains(printer_notes, "PRINTER_MODEL_MK3.9")))
-    {
-        AppConfig* app_config = get_app_config();
-        wxWindow* parent = wxGetApp().mainframe;
-        const std::string option_key = "dont_warn_about_firmware_version_when_exporting_binary_gcode";
-
-        if (app_config->get(option_key) != "1") {
-            const wxString url = "https://prusa.io/binary-gcode";
-            HtmlCapableRichMessageDialog dialog(parent,
-                format_wxstr(_L("You are exporting binary G-code for a Prusa printer. "
-                                "Binary G-code enables significantly faster uploads. "
-                                "Ensure that your printer is running firmware version 5.1.0 or newer, as older versions do not support binary G-codes.\n\n"
-                                "To learn more about binary G-code, visit <a href=%1%>%1%</a>."),
-                             url),
-                _L("Warning"), wxOK,
-                [&url](const std::string&) { wxGetApp().open_browser_with_warning_dialog(url); });
-            dialog.ShowCheckBox(_L("Don't show again"));
-            if (dialog.ShowModal() == wxID_OK && dialog.IsCheckBoxChecked())
-                app_config->set(option_key, "1");
-        }
-    }
-}
-
-
-
+// On the GUI thread, apply configuration and query FFF compatibility before scheduling; the selection result is discarded. The exporter is the session choice of the export button menu, or the printer setting when none was made, for both the query and the scheduled export. Use prefer_removable for the suggested folder, keep the SLA save dialog, and show failures without scheduling an incompatible export.
 void Plater::export_gcode(bool prefer_removable)
 {
-    if (p->model.objects.empty())
-        return;
-
-    if (canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
-        return;
-
-
-    if (p->process_completed_with_error)
+    if (!p->can_start_export())
         return;
 
     //check if the material is okay
@@ -7094,16 +7439,32 @@ void Plater::export_gcode(bool prefer_removable)
             return;
     }
 
-    // If possible, remove accents from accented latin characters.
-    // This function is useful for generating file names to be processed by legacy firmwares.
     fs::path default_output_file;
+    AppConfig &appconfig = *wxGetApp().app_config;
+    RemovableDriveManager &removable_drive_manager = *wxGetApp().removable_drive_manager();
     try {
         // Update the background processing, so that the placeholder parser will get the correct values for the ouput file template.
         // Also if there is something wrong with the current configuration, a pop-up dialog will be shown and the export will not be performed.
         unsigned int state = this->p->update_restart_background_process(false, false);
         if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
             return;
-        default_output_file = this->p->background_process.output_filepath_for_project(into_path(get_project_filename(".3mf")));
+        const fs::path project_path = into_path(get_project_filename(".3mf"));
+        if (printer_technology() == ptFFF) {
+            // Reject incompatible exporters before scheduling work or announcing an export; the outer handler shows a non-critical error.
+            Orchestrator::instance().select_gcode_exporter(fff_print(), fff_print().full_print_config(), p->gcode_exporter_choice);
+            default_output_file = this->p->background_process.output_filepath_for_project(project_path, ".gcode");
+            std::string suggestion_directory = default_output_file.parent_path().string();
+            std::string suggestion_filename_base = project_path.empty() ? std::string() : project_path.stem().string();
+            std::string start_dir = appconfig.get_last_output_dir(suggestion_directory, prefer_removable);
+            if (prefer_removable) {
+                start_dir = removable_drive_manager.get_removable_drive_path(start_dir);
+                if (start_dir.empty())
+                    start_dir = appconfig.get_last_output_dir(suggestion_directory, false);
+            }
+            p->export_gcode(fs::path(), false, PrintHostJob(), start_dir, suggestion_filename_base, true, p->gcode_exporter_choice);
+            return;
+        }
+        default_output_file = this->p->background_process.output_filepath_for_project(project_path);
     } catch (const Slic3r::PlaceholderParserError &ex) {
         // Show the error with monospaced font.
         show_error(this, ex.what(), true);
@@ -7113,8 +7474,6 @@ void Plater::export_gcode(bool prefer_removable)
         return;
     }
     default_output_file = fs::path(Slic3r::fold_utf8_to_ascii(default_output_file.string()));
-    AppConfig 				&appconfig 				 = *wxGetApp().app_config;
-    RemovableDriveManager 	&removable_drive_manager = *wxGetApp().removable_drive_manager();
     // Get a last save path, either to removable media or to an internal media.
     std::string      		 start_dir 				 = appconfig.get_last_output_dir(default_output_file.parent_path().string(), prefer_removable);
 	if (prefer_removable) {
@@ -7128,52 +7487,31 @@ void Plater::export_gcode(bool prefer_removable)
     fs::path output_path;
     {
         std::string ext = default_output_file.extension().string();
-        wxFileDialog dlg(this, (printer_technology() == ptFFF) ? _L("Save G-code file as:") : _L("Save SL1 / SL1S file as:"),
+        wxFileDialog dlg(this, _L("Save SL1 / SL1S file as:"),
             start_dir,
             from_path(default_output_file.filename()),
-            printer_technology() == ptFFF ? GUI::file_wildcards(FT_GCODE, ext) :
-                                            GUI::sla_wildcards(p->sla_print.printer_config().output_format.value, ext),
+            GUI::sla_wildcards(p->sla_print.printer_config().output_format.value, ext),
             wxFD_SAVE | (wxGetApp().app_config->get_show_overwrite_dialog() ? wxFD_OVERWRITE_PROMPT : 0)
         );
         if (dlg.ShowModal() == wxID_OK) {
             output_path = into_path(dlg.GetPath());
 
-            auto check_for_error = [this](const boost::filesystem::path& path, wxString& err_out) -> bool {
-                const std::string filename = path.filename().string();
-                const std::string ext      = boost::algorithm::to_lower_copy(path.extension().string());
-                if (has_illegal_filename_characters(filename)) {
-                    err_out = _L("The provided file name is not valid.") + "\n" +
-                              _L("The following characters are not allowed by a FAT file system:") + " <>:/\\|?*\"";
-                    return true;
-                }
-                if (this->printer_technology() == ptFFF) {
-                    bool supports_binary = wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_bool("binary_gcode");
-                    bool uses_binary = wxGetApp().app_config->get_bool("use_binary_gcode_when_supported");
-                    err_out = check_binary_vs_ascii_gcode_extension(printer_technology(), ext, supports_binary && uses_binary);
-                }
-                return !err_out.IsEmpty();
-            };
-
             wxString error_str;
-            if (check_for_error(output_path, error_str)) {
+            if (has_illegal_filename_characters(output_path.filename().string())) {
+                error_str = _L("The provided file name is not valid.") + "\n" +
+                            _L("The following characters are not allowed by a FAT file system:") + " <>:/\\|?*\"";
                 ErrorDialog(this, error_str, [this](const std::string& key) -> void { sidebar().jump_to_option(key); }).ShowModal();
                 output_path.clear();
-            } else if (printer_technology() == ptFFF) {
-                bool supports_binary = wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_bool("binary_gcode");
-                bool uses_binary     = wxGetApp().app_config->get_bool("use_binary_gcode_when_supported");
-                alert_when_exporting_binary_gcode(supports_binary && uses_binary,
-                                                  wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_string("printer_notes"));
             }
         }
     }
 
     if (! output_path.empty()) {
 		bool path_on_removable_media = removable_drive_manager.set_and_verify_last_save_path(output_path.string());
-        p->notification_manager->new_export_began(path_on_removable_media);
-        p->exporting_status = path_on_removable_media ? ExportingStatus::EXPORTING_TO_REMOVABLE : ExportingStatus::EXPORTING_TO_LOCAL;
-        p->last_output_path = output_path.string();
-        p->last_output_dir_path = output_path.parent_path().string();
-        p->export_gcode(output_path, path_on_removable_media, PrintHostJob());
+	        p->exporting_status = path_on_removable_media ? ExportingStatus::EXPORTING_TO_REMOVABLE : ExportingStatus::EXPORTING_TO_LOCAL;
+	        p->last_output_path = output_path.string();
+	        p->last_output_dir_path = output_path.parent_path().string();
+	        p->export_gcode(output_path, path_on_removable_media, PrintHostJob());
         // Storing a path to AppConfig either as path to removable media or a path to internal media.
         // is_path_on_removable_drive() is called with the "true" parameter to update its internal database as the user may have shuffled the external drives
         // while the dialog was open.
@@ -7193,6 +7531,7 @@ public:
     bool only_selection() { return m_sel_only->GetValue(); }
     bool with_modifers() { return m_with_modifiers->GetValue(); }
     bool with_config() { return m_with_config->GetValue(); }
+    bool with_bake_transformation() { return m_bake_tranformation->GetValue(); }
 private:
 #ifndef __linux__
     void OnUpdateLabelUI(wxUpdateUIEvent& event)
@@ -7202,9 +7541,26 @@ private:
 
 
         const int filter = dialog->GetCurrentlySelectedFilterIndex();
-
-        m_with_modifiers->Enable(filter > 0);
-        m_with_config->Enable(filter == 1);
+        //0:stl
+        //1:obj
+        //2:3mf
+        //3:amf
+        m_with_modifiers->Enable(filter > 1);
+        if (m_with_config->IsEnabled()) {
+            saved_with_config = m_with_config->GetValue();
+            saved_m_bake_tranformation = m_bake_tranformation->GetValue();
+            if (filter != 2) {
+                saved_with_config = false;
+                saved_m_bake_tranformation = true;
+                m_with_config->Enable(false);
+                m_bake_tranformation->Enable(false);
+            }
+        } else if(filter == 2) {
+            m_with_config->SetValue(saved_with_config);
+            m_bake_tranformation->SetValue(saved_m_bake_tranformation);
+            m_with_config->Enable(true);
+            m_bake_tranformation->Enable(true);
+        }
     }
 #endif
 
@@ -7212,6 +7568,9 @@ private:
     wxCheckBox* m_sel_only;
     wxCheckBox* m_with_modifiers;
     wxCheckBox* m_with_config;
+    bool saved_with_config = true;
+    wxCheckBox* m_bake_tranformation;
+    bool saved_m_bake_tranformation = false;
 };
 
 OptionForExportPlatter::OptionForExportPlatter(wxWindow* parent)
@@ -7221,17 +7580,20 @@ OptionForExportPlatter::OptionForExportPlatter(wxWindow* parent)
     m_sel_only = new wxCheckBox(this, -1, _L("Only selected objects"));
     m_with_modifiers = new wxCheckBox(this, -1, _L("Include modifiers"));
     m_with_config = new wxCheckBox(this, -1, _L("Include presets"));
+    m_bake_tranformation = new wxCheckBox(this, -1, _L("Merge transformation"));
 
     m_with_supports->SetToolTip("Only for sla printers");
     m_sel_only->SetToolTip("Only when an object is selected");
     m_with_modifiers->SetToolTip("Only for 3mf and amf");
     m_with_config->SetToolTip("Only for 3mf");
+    m_bake_tranformation->SetToolTip("Store the transformed mesh (translation, rotation, scale), instead of keeping the transformation separately. Needed to export for PrusaSlicer. Only for 3mf");
 
     m_with_supports->Enable(OptionForExportPlatter_can_support);
     m_sel_only->Enable(OptionForExportPlatter_can_select);
 #ifndef __linux__
     m_with_modifiers->Enable(false);
     m_with_config->Enable(false);
+    m_bake_tranformation->Enable(true);
 
     this->Bind(wxEVT_UPDATE_UI, &OptionForExportPlatter::OnUpdateLabelUI, this);
 #endif
@@ -7240,6 +7602,8 @@ OptionForExportPlatter::OptionForExportPlatter(wxWindow* parent)
     sizerTop->Add(m_with_supports, wxSizerFlags().Centre().Border());
     sizerTop->AddSpacer(10);
     sizerTop->Add(m_sel_only, wxSizerFlags().Centre().Border());
+    sizerTop->AddSpacer(10);
+    sizerTop->Add(m_bake_tranformation, wxSizerFlags().Centre().Border());
     wxBoxSizer* sizerBot = new wxBoxSizer(wxHORIZONTAL);
     sizerBot->Add(m_with_config, wxSizerFlags().Centre().Border());
     sizerBot->AddSpacer(10);
@@ -7253,15 +7617,16 @@ OptionForExportPlatter::OptionForExportPlatter(wxWindow* parent)
 
 std::string Plater::get_export_path()
 {
-    if (p->model.objects.empty()) { return ""; }
-    wxString path = p->get_export_file(FT_OBJECT); // FT_OBJECT = FT_STL & FT_OBJ
+    if (p->model.objects().empty()) { return ""; }
+    wxString path = p->get_export_file(FT_OBJECT).first; // FT_OBJECT = FT_STL & FT_OBJ
     if (path.empty()) { return ""; }
     return into_u8(path);
 }
 
+//TOOO: use the updated omre powerful get_export_file
 void Plater::export_platter()
 {
-    if (p->model.objects.empty()) { return; }
+    if (p->model.objects().empty()) { return; }
 
     wxString wildcard = file_wildcards(FT_STL) + "|" + file_wildcards(FT_OBJ) + "|" + file_wildcards(FT_3MF) + "|" + file_wildcards(FT_AMF);
 
@@ -7309,7 +7674,7 @@ void Plater::export_platter()
             for (unsigned int vol_idx : selection.get_volume_idxs()) {
                 objects_idxes.insert(selection.get_volume(vol_idx)->object_idx());
             }
-            for (size_t idx = model_to_save.objects.size() - 1; idx < model_to_save.objects.size(); idx--) {
+            for (size_t idx = model_to_save.objects().size() - 1; idx < model_to_save.objects().size(); idx--) {
                 if (objects_idxes.find(idx) == objects_idxes.end()) {
                     model_to_save.delete_object(idx);
                 }
@@ -7338,7 +7703,7 @@ void Plater::export_platter()
                 }
             }
         }
-        DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config_secure();
+        DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
         if (dlg.GetFilterIndex() == 1) {
 
             //thumbnail
@@ -7355,6 +7720,7 @@ void Plater::export_platter()
                 !show_support_on_thumbnails, // parts_only
                 show_bed_on_thumbnails, // show_bed
                 true }; // transparent_background
+            apply_thumbnail_colors(thumbnail_params, *printer_config);
             //p->generate_thumbnail(thumbnail_data, THUMBNAIL_SIZE_3MF.first, THUMBNAIL_SIZE_3MF.second, thumbnail_params, Camera::EType::Ortho);
             const GLVolumeCollection& collection = p->view3D->get_canvas3d()->get_volumes();
             p->view3D->get_canvas3d()->render_thumbnail(thumbnail_data, THUMBNAIL_SIZE_3MF.first, THUMBNAIL_SIZE_3MF.second, thumbnail_params, collection, Camera::EType::Ortho);
@@ -7368,6 +7734,9 @@ void Plater::export_platter()
                 .set_thumbnail_data(&thumbnail_data)
                 .set_export_config(extra_options->with_config())
                 .set_export_modifiers(extra_options->with_modifers())
+                .set_bake_transformation_in_mesh(extra_options->with_bake_transformation())
+                // The metadata of the profiles goes with the configuration, only when it is exported.
+                .set_profile_sections(extra_options->with_config() ? wxGetApp().preset_bundle->project_profile_sections() : std::string())
             );
         } else if (dlg.GetFilterIndex() == 2) {
             //store amf
@@ -7378,6 +7747,7 @@ void Plater::export_platter()
                 .set_fullpath_sources(wxGetApp().app_config->get("export_sources_full_pathnames") == "1")
                 .set_export_config(true) // no effect extra_options->with_config())
                 .set_export_modifiers(extra_options->with_modifers())
+                .set_profile_sections(wxGetApp().preset_bundle->project_profile_sections())
             );
         }
     }
@@ -7385,7 +7755,7 @@ void Plater::export_platter()
 
 void Plater::export_stl_obj(std::string path_u8, bool extended, bool selection_only)
 {
-    if (p->model.objects.empty()) { return; }
+    if (p->model.objects().empty()) { return; }
 
     wxBusyCursor wait;
 
@@ -7520,7 +7890,7 @@ void Plater::export_stl_obj(std::string path_u8, bool extended, bool selection_o
 
     TriangleMesh mesh;
     if (selection_only) {
-        const ModelObject* model_object = p->model.objects[obj_idx];
+        const ModelObject *model_object = &p->model.objects()[obj_idx];
         if (selection.get_mode() == Selection::Instance)
             mesh = mesh_to_export(*model_object, (selection.is_single_full_object() && model_object->instances.size() > 1) ? -1 : selection.get_instance_idx());
         else {
@@ -7533,7 +7903,7 @@ void Plater::export_stl_obj(std::string path_u8, bool extended, bool selection_o
             mesh.translate(-model_object->origin_translation.cast<float>());
     }
     else {
-        for (const ModelObject* o : p->model.objects) {
+        for (const ModelObject* o : p->model.object_ptrs()) {
             mesh.merge(mesh_to_export(*o, -1));
         }
     }
@@ -7547,15 +7917,15 @@ void Plater::export_stl_obj(std::string path_u8, bool extended, bool selection_o
 
 void Plater::export_amf()
 {
-    if (p->model.objects.empty()) { return; }
+    if (p->model.objects().empty()) { return; }
 
-    wxString path = p->get_export_file(FT_AMF);
+    wxString path = p->get_export_file(FT_AMF).first;
     if (path.empty()) { return; }
     std::string path_u8 = into_u8(path);
 
     wxBusyCursor wait;
     bool export_config = true;
-    DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config_secure();
+    DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config();
     bool full_pathnames = wxGetApp().app_config->get_bool("export_sources_full_pathnames");
     if (Slic3r::store_amf(path_u8, &p->model, export_config ? &cfg : nullptr, OptionStoreAmf{}.set_fullpath_sources(full_pathnames))) {
         // Success
@@ -7621,14 +7991,13 @@ void publish(Model &model) {
     // SVG file publishing
     bool exist_new = false;
     SvgFiles svgfiles;
-    for (ModelObject *object: model.objects){
+    for (ModelObject *object: model.object_ptrs()){
         for (ModelVolume *volume : object->volumes) {
             if (!volume->emboss_shape.has_value())
                 continue;
             if (volume->text_configuration.has_value())
                 continue; // text dosen't have svg path
 
-            assert(volume->emboss_shape->svg_file.has_value());
             if (!volume->emboss_shape->svg_file.has_value())
                 continue;
 
@@ -7645,10 +8014,12 @@ void publish(Model &model) {
                                 "If you hit 'NO', all SVGs in the project will not be editable any more."),
                              _L("Private protection"), wxYES_NO | wxICON_QUESTION);
         if (dialog.ShowModal() == wxID_NO){
-            for (ModelObject *object : model.objects) 
+            for (ModelObject *object : model.object_ptrs()) 
                 for (ModelVolume *volume : object->volumes)
                     if (volume->emboss_shape.has_value())
                         volume->emboss_shape.reset();
+            // svgfiles points into the emboss shapes just cleared; do not read it again.
+            return;
         }
     }
 
@@ -7667,23 +8038,31 @@ void publish(Model &model) {
         svgfile->path_in_3mf = create_unique_3mf_filepath(filename, svgfiles);        
     }
 }
-}
+} // namespace
+
 
 bool Plater::export_3mf(const boost::filesystem::path& output_path)
 {
-    if (p->model.objects.empty()) {
+    if (p->model.objects().empty()) {
         MessageDialog dialog(nullptr, _L("The platter is empty.\nDo you want to save the project?"), _L("Save project"), wxYES_NO);
         if (dialog.ShowModal() != wxID_YES)
             return false;
     }
 
     wxString path;
+    bool merge_transformation = p->model.baked_transformation;
     if (output_path.empty()) {
-        path = p->get_export_file(FT_3MF);
-        if (path.empty()) { return false; }
-    }
-    else
+        std::pair<wxString, int> result = p->get_export_file(merge_transformation ?
+                                                                 std::vector<GUI::FileType>{FT_3MF, FT_3MF_TRSF} :
+                                                                 std::vector<GUI::FileType>{FT_3MF_TRSF, FT_3MF});
+        path = result.first;
+        merge_transformation = result.second == (merge_transformation ? 0 : 1);
+        if (path.empty()) {
+            return false;
+        }
+    } else {
         path = from_path(output_path);
+    }
 
     if (!path.Lower().EndsWith(".3mf"))
         return false;
@@ -7692,7 +8071,7 @@ bool Plater::export_3mf(const boost::filesystem::path& output_path)
     // modify model
     publish(p->model);
 
-    DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config_secure();
+    DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config();
     const std::string path_u8 = into_u8(path);
     wxBusyCursor wait;
     bool full_pathnames = wxGetApp().app_config->get_bool("export_sources_full_pathnames");
@@ -7710,11 +8089,17 @@ bool Plater::export_3mf(const boost::filesystem::path& output_path)
         !show_support_on_thumbnails, // parts_only
         show_bed_on_thumbnails, // show_bed
         true}; // transparent_background
+    apply_thumbnail_colors(thumbnail_params, *printer_config);
     p->generate_thumbnail(thumbnail_data, THUMBNAIL_SIZE_3MF.first, THUMBNAIL_SIZE_3MF.second, thumbnail_params, Camera::EType::Ortho);
     bool ret = false;
     try
     {
-        ret = Slic3r::store_3mf(path_u8.c_str(), &p->model, &cfg, OptionStore3mf{}.set_fullpath_sources(full_pathnames).set_thumbnail_data(&thumbnail_data));
+        ret = Slic3r::store_3mf(path_u8.c_str(), &p->model, &cfg,
+                                OptionStore3mf{}
+                                    .set_fullpath_sources(full_pathnames)
+                                    .set_thumbnail_data(&thumbnail_data)
+                                    .set_bake_transformation_in_mesh(merge_transformation)
+                                    .set_profile_sections(wxGetApp().preset_bundle->project_profile_sections()));
     }
     catch (boost::filesystem::filesystem_error& e)
     {
@@ -7727,6 +8112,7 @@ bool Plater::export_3mf(const boost::filesystem::path& output_path)
 //        p->statusbar()->set_status_text(format_wxstr(_L("3MF file exported to %s"), path));
         BOOST_LOG_TRIVIAL(info) << "3MF file exported to " << path;
         p->set_project_filename(path);
+        p->project_file_path = path;
     }
     else {
         // Failure
@@ -7762,7 +8148,7 @@ void Plater::export_toolpaths_to_obj() const
     if ((printer_technology() != ptFFF) || !is_preview_loaded())
         return;
 
-    wxString path = p->get_export_file(FT_OBJ);
+    wxString path = p->get_export_file(FT_OBJ).first;
     if (path.empty()) 
         return;
     
@@ -7791,9 +8177,9 @@ void Plater::reslice()
     }
 
     if (printer_technology() == ptSLA) {
-        for (auto& object : model().objects)
-            if (object->sla_points_status == sla::PointsStatus::NoPoints)
-                object->sla_points_status = sla::PointsStatus::Generating;
+        for (ModelObject &object : model().objects())
+            if (object.sla_points_status == sla::PointsStatus::NoPoints)
+                object.sla_points_status = sla::PointsStatus::Generating;
     }
 
     //FIXME Don't reslice if export of G-code or sending to OctoPrint is running.
@@ -7843,7 +8229,7 @@ void Plater::reslice_until_step_inner(int step, const ModelObject &object, bool 
         // Nothing to do on empty input or invalid configuration.
         return;
 
-    // Limit calculation to the single object only.
+    // FFF ignores these task bounds while STEP_SUPPORT_SPOT remains unimplemented.
     PrintBase::TaskParams task;
     task.single_model_object = object.id();
     // If the background processing is not enabled, calculate supports just for the single instance.
@@ -7857,9 +8243,9 @@ void Plater::reslice_until_step_inner(int step, const ModelObject &object, bool 
     this->p->restart_background_process(state | priv::UPDATE_BACKGROUND_PROCESS_FORCE_RESTART);
 }
 
-void Plater::reslice_FFF_until_step(PrintObjectStep step, const ModelObject &object, bool postpone_error_messages)
+void Plater::reslice_FFF_until_step(slicing_step_t step, const ModelObject &object, bool postpone_error_messages)
 {
-    this->reslice_until_step_inner(PrintObjectStep(step), object, postpone_error_messages);
+    this->reslice_until_step_inner(step, object, postpone_error_messages);
 }
 
 void Plater::reslice_SLA_until_step(SLAPrintObjectStep step, const ModelObject &object, bool postpone_error_messages)
@@ -7867,11 +8253,84 @@ void Plater::reslice_SLA_until_step(SLAPrintObjectStep step, const ModelObject &
     this->reslice_until_step_inner(SLAPrintObjectStep(step), object, postpone_error_messages);
 }
 
+// Forget the session G-code exporter choice, so that the printer's gcode_exporter_plugin setting applies again.
+void Plater::reset_gcode_exporter_choice()
+{
+    p->gcode_exporter_choice.clear();
+}
+
+// Right click on "Export G-code": apply the configuration like an export does, keep the G-code exporters whose QUERY accepts the
+// current Print, and let the user pick one of them in a menu when at least two are compatible; a pick becomes the session
+// choice (the setting is not modified), applies its already queried action information, and starts the export. Picking the exporter of the setting clears the choice, so that
+// later edits of the setting are still followed. An exporter whose QUERY fails is treated as incompatible and left out.
+void Plater::show_gcode_exporter_menu()
+{
+    if (printer_technology() != ptFFF || !p->can_start_export())
+        return;
+
+    Orchestrator &orchestrator = Orchestrator::instance();
+    std::vector<Plugin *> compatible;
+    std::vector<Orchestrator::GCodeExporterSelection> selections;
+    try {
+        if (p->update_restart_background_process(false, false) & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
+            return;
+        for (Plugin *plugin : orchestrator.get_active_plugins_for_step(STEP_EXPORT)) {
+            if (plugin->get_exclusive_group() != k_gcode_exporter_option_key)
+                continue;
+            try {
+                const Orchestrator::GCodeExporterSelection selection =
+                    orchestrator.select_gcode_exporter(fff_print(), fff_print().full_print_config(), plugin->get_id());
+                compatible.push_back(plugin);
+                selections.push_back(selection);
+            } catch (const std::exception &) {
+                // Incompatible with this Print (or unusable): not offered.
+            }
+        }
+    } catch (const Slic3r::PlaceholderParserError &ex) {
+        show_error(this, ex.what(), true);
+        return;
+    } catch (const std::exception &ex) {
+        show_error(this, ex.what(), false);
+        return;
+    }
+    if (compatible.size() < 2)
+        return;
+
+    const ConfigOption *setting = fff_print().full_print_config().option(k_gcode_exporter_option_key);
+    const std::string setting_id = setting == nullptr ? std::string(k_default_gcode_exporter_id) : setting->serialize();
+    const std::string current_id = p->gcode_exporter_choice.empty() ? setting_id : p->gcode_exporter_choice;
+
+    // The menu callbacks run before PopupMenu() returns; the export starts afterwards, outside the tracking of the menu.
+    std::string picked_id;
+    wxMenu menu;
+    menu.Append(wxID_ANY, _L("Export with:"))->Enable(false);
+    for (const Plugin *plugin : compatible) {
+        const std::string id = plugin->get_id();
+        wxMenuItem *item = append_menu_radio_item(&menu, wxID_ANY,
+            I18N::translate_in_domain(plugin->get_name(), plugin->get_translation_domain()), "",
+            [&picked_id, id](wxCommandEvent &) { picked_id = id; }, &menu);
+        item->Check(id == current_id);
+    }
+    this->PopupMenu(&menu);
+    if (picked_id.empty())
+        return;
+
+    p->gcode_exporter_choice = picked_id == setting_id ? std::string() : picked_id;
+    for (const Orchestrator::GCodeExporterSelection &selection : selections) {
+        if (selection.plugin_id == picked_id) {
+            p->apply_gcode_export_action(selection);
+            break;
+        }
+    }
+    this->export_gcode(false);
+}
+
+// With a selected physical printer and nonempty plate, query FFF compatibility, validate the dialog's complete destination name and queue the upload, transferring its job to the background process; SLA keeps its raster flow and dialog/export errors stay visible without queueing a refused job.
 void Plater::send_gcode()
 {
     // if physical_printer is selected, send gcode for this printer
     DynamicPrintConfig* physical_printer_config = wxGetApp().preset_bundle->physical_printers.get_selected_printer_config();
-    if (! physical_printer_config || p->model.objects.empty())
+    if (! physical_printer_config || p->model.objects().empty())
         return;
 
     PrintHostJob upload_job(physical_printer_config);
@@ -7880,13 +8339,21 @@ void Plater::send_gcode()
 
     // Obtain default output path
     fs::path default_output_file;
+    Orchestrator::GCodeExporterSelection exporter_selection;
     try {
         // Update the background processing, so that the placeholder parser will get the correct values for the ouput file template.
         // Also if there is something wrong with the current configuration, a pop-up dialog will be shown and the export will not be performed.
         unsigned int state = this->p->update_restart_background_process(false, false);
         if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
             return;
-        default_output_file = this->p->background_process.output_filepath_for_project(into_path(get_project_filename(".3mf")));
+        const fs::path project_path = into_path(get_project_filename(".3mf"));
+        if (printer_technology() == ptFFF) {
+            exporter_selection = Orchestrator::instance().select_gcode_exporter(fff_print(), fff_print().full_print_config());
+            default_output_file = this->p->background_process.output_filepath_for_project(
+                project_path, exporter_selection.extension);
+        } else {
+            default_output_file = this->p->background_process.output_filepath_for_project(project_path);
+        }
     } catch (const Slic3r::PlaceholderParserError& ex) {
         // Show the error with monospaced font.
         show_error(this, ex.what(), true);
@@ -7918,24 +8385,9 @@ void Plater::send_gcode()
 
     PrintHostSendDialog dlg(default_output_file, upload_job.printhost->get_post_upload_actions(), groups, storage_paths, storage_names);
     if (dlg.ShowModal() == wxID_OK) {
-
-        if (printer_technology() == ptFFF) {
-            const std::string ext = boost::algorithm::to_lower_copy(dlg.filename().extension().string());
-            const bool        binary_output = wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_bool("binary_gcode") &&
-                                       wxGetApp().app_config->get_bool("use_binary_gcode_when_supported");
-            const wxString error_str = check_binary_vs_ascii_gcode_extension(printer_technology(), ext, binary_output);
-            if (! error_str.IsEmpty()) {
-                ErrorDialog(this, error_str, std::function<void(const std::string&)>([](const std::string& key) -> void { wxGetApp().sidebar().jump_to_option(key); })).ShowModal();
-                return;
-            }
-
-            bool supports_binary = wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_bool("binary_gcode");
-            bool uses_binary = wxGetApp().app_config->get_bool("use_binary_gcode_when_supported");
-            alert_when_exporting_binary_gcode(supports_binary && uses_binary,
-                wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_string("printer_notes"));
-        }
-
         upload_job.upload_data.upload_path = dlg.filename();
+        if (printer_technology() == ptFFF && upload_job.upload_data.upload_path.extension().empty())
+            upload_job.upload_data.upload_path += exporter_selection.extension;
         upload_job.upload_data.post_action = dlg.post_action();
         upload_job.upload_data.group       = dlg.group();
         upload_job.upload_data.storage     = dlg.storage();
@@ -8039,7 +8491,9 @@ void Plater::on_extruders_change(size_t num_extruders)
     while ( i < num_extruders )
     {
         PlaterPresetComboBox* choice/*{ nullptr }*/;
-        sidebar().init_filament_combo(&choice, i);
+        if (i > size_t((std::numeric_limits<extruder_index_t>::max)()))
+            throw std::out_of_range("Filament combo extruder does not fit in extruder_index_t.");
+        sidebar().init_filament_combo(&choice, static_cast<extruder_index_t>(i));
         choices.push_back(choice);
 
         // initialize selection
@@ -8291,6 +8745,11 @@ wxString Plater::get_project_filename(const wxString& extension) const
     return p->get_project_filename(extension);
 }
 
+wxString Plater::get_project_file_path() const
+{
+    return p->project_file_path;
+}
+
 void Plater::set_project_filename(const wxString& filename)
 {
     p->set_project_filename(filename);
@@ -8410,6 +8869,11 @@ void Plater::reset_canvas_volumes()
     p->reset_canvas_volumes();
 }
 
+bool Plater::close_export_inputs_dialog(std::function<void()> after, bool forced, bool closing)
+{
+    return p->background_process.close_inputs_dialog(std::move(after), forced, closing);
+}
+
 PrinterTechnology Plater::printer_technology() const
 {
     return p->printer_technology;
@@ -8417,6 +8881,7 @@ PrinterTechnology Plater::printer_technology() const
 
 const DynamicPrintConfig * Plater::config() const { return p->config; }
 
+// Select FFF or SLA for the background process, reset cached action text and removable suitability, and immediately refresh action visibility using cached readiness; return the background process's technology-change result without retaining caller data.
 bool Plater::set_printer_technology(PrinterTechnology printer_technology)
 {
     p->printer_technology = printer_technology;
@@ -8428,12 +8893,15 @@ bool Plater::set_printer_technology(PrinterTechnology printer_technology)
     //p->background_process.apply(Model)!
 
     if (printer_technology == ptSLA) {
-        for (ModelObject* model_object : p->model.objects) {
+        for (ModelObject* model_object : p->model.object_ptrs()) {
             model_object->ensure_on_bed();
         }
     }
 
     p->label_btn_export = printer_technology == ptFFF ? L("Export G-code") : L("Export");
+    p->gcode_export_action_label.clear();
+    p->gcode_export_supports_removable_media = true;
+    show_action_buttons();
     p->label_btn_send   = printer_technology == ptFFF ? L("Send G-code")   : L("Send to printer");
 
     if (wxGetApp().mainframe != nullptr)
@@ -8449,15 +8917,15 @@ bool Plater::set_printer_technology(PrinterTechnology printer_technology)
 
 void Plater::clear_before_change_mesh(int obj_idx, const std::string &notification_msg)
 {
-    ModelObject* mo = model().objects[obj_idx];
+    ModelObject *mo = &model().objects()[obj_idx];
 
     // If there are custom supports/seams/mmu segmentation, remove them. Fixed mesh
     // may be different and they would make no sense.
     bool paint_removed = false;
     for (ModelVolume* mv : mo->volumes) {
-        paint_removed |= ! mv->supported_facets.empty() || ! mv->seam_facets.empty() || ! mv->mm_segmentation_facets.empty();
+        paint_removed |= ! mv->supported_facets.empty() || mv->is_seam_painted() || ! mv->mm_segmentation_facets.empty();
         mv->supported_facets.reset();
-        mv->seam_facets.reset();
+        mv->reset_facets_annotation("builtin:seam");
         mv->mm_segmentation_facets.reset();
     }
     if (paint_removed) {
@@ -8485,7 +8953,7 @@ void Plater::clear_before_change_mesh(int obj_idx, const std::string &notificati
 
 void Plater::changed_mesh(int obj_idx)
 {
-    ModelObject* mo = model().objects[obj_idx];
+    ModelObject *mo = &model().objects()[obj_idx];
     if (p->printer_technology == ptSLA)
         sla::reproject_points_and_holes(mo);
     update();
@@ -8518,10 +8986,33 @@ void Plater::changed_object(int obj_idx)
 {
     if (obj_idx < 0)
         return;
-    ModelObject *object = p->model.objects[obj_idx];
+    ModelObject *object = &p->model.objects()[obj_idx];
     if (object == nullptr)
         return;
     changed_object(*object);
+}
+
+void Plater::changed_all_objects() {
+    for (ModelObject *object : p->model.object_ptrs()) {
+        if (object->min_z() >= SINKING_Z_THRESHOLD) {
+            // re - align to Z = 0
+            object->ensure_on_bed();
+        }
+    }
+    if (this->p->printer_technology == ptSLA) {
+        // Update the SLAPrint from the current Model, so that the reload_scene()
+        // pulls the correct data, update the 3D scene.
+        this->p->update_restart_background_process(true, false);
+    }
+    else {
+        p->view3D->reload_scene(false);
+        for (size_t obj_idx = 0; obj_idx < p->model.objects().size(); obj_idx++) {
+            p->view3D->get_canvas3d()->update_instance_printable_state_for_object(obj_idx);
+        }
+    }
+
+    // update print
+    this->p->schedule_background_process();
 }
 
 void Plater::changed_objects(const std::vector<size_t>& object_idxs)
@@ -8530,10 +9021,10 @@ void Plater::changed_objects(const std::vector<size_t>& object_idxs)
         return;
 
     for (size_t obj_idx : object_idxs) {
-        if (obj_idx < p->model.objects.size()) {
-            if (p->model.objects[obj_idx]->min_z() >= SINKING_Z_THRESHOLD)
+        if (obj_idx < p->model.objects().size()) {
+            if (p->model.objects()[obj_idx].min_z() >= SINKING_Z_THRESHOLD)
                 // re - align to Z = 0
-                p->model.objects[obj_idx]->ensure_on_bed();
+                p->model.objects()[obj_idx].ensure_on_bed();
         }
     }
     if (this->p->printer_technology == ptSLA) {
@@ -8577,6 +9068,12 @@ void Plater::split_volume()         { p->split_volume(); }
 void Plater::update_menus()         { p->menus.update(); }
 void Plater::show_action_buttons(const bool ready_to_slice) const   { p->show_action_buttons(ready_to_slice); }
 void Plater::show_action_buttons() const                            { p->show_action_buttons(p->ready_to_slice); }
+
+// Read cached FFF suitability without querying or touching worker data; SLA preserves its existing removable-media action.
+bool Plater::supports_removable_media_export() const
+{
+    return p->printer_technology != ptFFF || p->gcode_export_supports_removable_media;
+}
 
 void Plater::copy_selection_to_clipboard()
 {
@@ -8760,6 +9257,11 @@ void Plater::init_notification_manager()
     p->init_notification_manager();
 }
 
+void Plater::display_plugin_load_messages()
+{
+    p->display_plugin_messages(true);
+}
+
 bool Plater::can_delete() const { return p->can_delete(); }
 bool Plater::can_delete_all() const { return p->can_delete_all(); }
 bool Plater::can_increase_instances() const { return p->can_increase_instances(); }
@@ -8770,6 +9272,7 @@ bool Plater::can_simplify() const { return p->can_simplify(); }
 bool Plater::can_split_to_objects() const { return p->can_split_to_objects(); }
 bool Plater::can_split_to_volumes() const { return p->can_split_to_volumes(); }
 bool Plater::can_arrange() const { return p->can_arrange(); }
+bool Plater::can_orient() const { return p->can_orient(); }
 bool Plater::can_layers_editing() const { return p->can_layers_editing(); }
 bool Plater::can_paste_from_clipboard() const
 {
@@ -8886,7 +9389,7 @@ SuppressBackgroundProcessingUpdate::~SuppressBackgroundProcessingUpdate()
 PlaterAfterLoadAutoArrange::PlaterAfterLoadAutoArrange()
 {
     Plater* plater = wxGetApp().plater();
-    m_enabled = plater->model().objects.empty() &&
+    m_enabled = plater->model().objects().empty() &&
                 plater->printer_technology() == ptFFF &&
                 is_XL_printer(plater->fff_print().config());
 }

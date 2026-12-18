@@ -1,11 +1,18 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../Print.hpp"
-#include "../PrintConfig.hpp"
-#include "../Slicing.hpp"
+
 #include "SupportParameters.hpp"
+#include "libslic3r/PrintRegion.hpp"
+
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Slicing.hpp"
 
 namespace Slic3r::FFFSupport {
 
@@ -51,26 +58,40 @@ SupportParameters::SupportParameters(const PrintObject &object)
     this->support_material_interface_flow    = Slic3r::support_material_interface_flow(&object, float(slicing_params.layer_height));
     this->raft_flow                          = Slic3r::raft_flow(&object, float(slicing_params.base_raft_layer_height));
     this->raft_interface_flow                = Slic3r::raft_interface_flow(&object, float(slicing_params.interface_raft_layer_height));
-    this->raft_bridge_flow_ratio             = this->default_region_config.bridge_flow_ratio.get_abs_value(1.);
+    this->raft_bridge_flow_ratio             = this->default_region_config.bridge_flow_ratio.get_effective_value(1.);
 
-    this->resolution                         = scale_t(object.print()->config().resolution_internal);
+    this->resolution                         = scale_i(object.print()->config().resolution_internal);
 
     // Calculate a minimum support layer height as a minimum over all extruders, but not smaller than 10um.
-    this->support_layer_height_min                       = 1000000.;
+    this->_support_layer_height_min                      = std::numeric_limits<coord_t>::max();
     const ConfigOptionFloatsOrPercents &min_layer_height = print_config.min_layer_height;
     const ConfigOptionFloats           &nozzle_diameter  = print_config.nozzle_diameter;
     for (int extr_id = 0; extr_id < min_layer_height.size(); ++extr_id) {
-        double min_from_extr = min_layer_height.get_abs_value(extr_id, nozzle_diameter.get_at(extr_id));
+        coord_t min_from_extr = scale_to_layer_coord(min_layer_height.get_effective_value(nozzle_diameter.get_at(extr_id), extr_id));
         if (min_from_extr > 0)
-            this->support_layer_height_min = std::min(this->support_layer_height_min, min_from_extr);
+            this->_support_layer_height_min = std::min(this->_support_layer_height_min, min_from_extr);
     }
-    for (const Layer *layer : object.layers()) {
-        if (layer->height > 0)
-            this->support_layer_height_min = std::min(this->support_layer_height_min, layer->height);
+    for (const Layer &layer : object.layers()) {
+        if (layer.scaled_height() > 0)
+            this->_support_layer_height_min = std::min(this->_support_layer_height_min, layer.scaled_height());
     }
-    if (support_layer_height_min >= 1000000.) {
+    if (this->_support_layer_height_min == std::numeric_limits<coord_t>::max()) {
+        double max = unscaled(this->_support_layer_height_min);
+        double best = unscaled(this->_support_layer_height_min);
+        double min = 0;
         for (int extr_id = 0; extr_id < min_layer_height.size(); ++extr_id) {
-            support_layer_height_min = std::max(0.01, std::min(support_layer_height_min, nozzle_diameter.get_at(extr_id) / 10));
+            max = std::min(max, nozzle_diameter.get_at(extr_id) * 0.95);
+            best = std::min(best, nozzle_diameter.get_at(extr_id) * 0.75);
+            min = std::max(min, nozzle_diameter.get_at(extr_id) / 10);
+        }
+        if (best == this->_support_layer_height_min) {
+            best = 0.2;
+            assert(false);
+        }
+        if (min > best) {
+            this->_support_layer_height_min = scale_to_layer_coord(std::min(min, max));
+        } else {
+            this->_support_layer_height_min = scale_to_layer_coord(best);
         }
     }
     if (object_config.support_material_interface_layers.value == 0) {
@@ -86,9 +107,9 @@ SupportParameters::SupportParameters(const PrintObject &object)
     for (size_t region_id = 0; region_id < object.num_printing_regions(); ++ region_id) {
         const PrintRegion &region = object.printing_region(region_id);
         external_perimeter_width = std::max(external_perimeter_width, coordf_t(region.flow(object, frExternalPerimeter, slicing_params.layer_height, 2 /*not first layer, even layer*/).width()));
-        bridge_flow_ratio += region.config().bridge_flow_ratio.get_abs_value(1.);
+        bridge_flow_ratio += region.config().bridge_flow_ratio.get_effective_value(1.);
     }
-    this->gap_xy = object_config.support_material_xy_spacing.get_abs_value(external_perimeter_width);
+    this->_gap_xy = scale_to_layer_coord(object_config.support_material_xy_spacing.get_effective_value(external_perimeter_width));
     bridge_flow_ratio /= object.num_printing_regions();
 
     this->support_material_bottom_interface_flow = slicing_params.soluble_interface ?
@@ -98,7 +119,7 @@ SupportParameters::SupportParameters(const PrintObject &object)
     this->can_merge_support_regions = object_config.support_material_extruder.value == object_config.support_material_interface_extruder.value;
     if (!this->can_merge_support_regions && (object_config.support_material_extruder.value == 0 || object_config.support_material_interface_extruder.value == 0)) {
         // One of the support extruders is of "don't care" type.
-        std::set<uint16_t> object_extruders = object.object_extruders();
+        std::set<extruder_index_t> object_extruders = object.object_extruders();
         if (object_extruders.size() == 1 &&
             *object_extruders.begin() == std::max<unsigned int>(object_config.support_material_extruder.value, object_config.support_material_interface_extruder.value))
             // Object is printed with the same extruder as the support.
@@ -125,6 +146,7 @@ SupportParameters::SupportParameters(const PrintObject &object)
     this->raft_interface_fill_pattern = this->raft_interface_density > 0.95 ? ipRectilinear : ipSupportBase;
     this->contact_top_fill_pattern    = object_config.support_material_top_interface_pattern;
     this->contact_bottom_fill_pattern = object_config.support_material_bottom_interface_pattern;
+    this->bottom_interface_expansion = boost::any_cast<FloatOrPercent>(object_config.support_material_bottom_interface_expansion.get_any());
     if (this->contact_top_fill_pattern == ipAuto) {
         if (slicing_params.soluble_interface)
             this->contact_top_fill_pattern = ipConcentric;
@@ -181,7 +203,7 @@ SupportParameters::SupportParameters(const PrintObject &object)
         assert(slicing_params.raft_layers() == 0);
     }
 
-    this->tree_branch_diameter_double_wall_area_scaled = 0.25 * sqr(scaled<double>(object_config.support_tree_branch_diameter_double_wall.value)) * M_PI;
+    this->tree_branch_diameter_double_wall_area_scaled = 0.25 * sqr(scale_d(object_config.support_tree_branch_diameter_double_wall.value)) * M_PI;
 }
 
 } // namespace Slic3r

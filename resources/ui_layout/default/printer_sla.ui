@@ -30,7 +30,7 @@ group:Corrections
 		setting:label$Z:relative_correction_z
 	end_line
 	setting:absolute_correction
-	setting:first_layer_size_compensation
+	setting:sla_first_layer_size_compensation
 	setting:elephant_foot_min_width
 	setting:gamma_correction
 group:Exposure
@@ -49,8 +49,8 @@ group:Thumbnails
 		setting:id$0:label$Small:thumbnails
 		setting:id$1:label$Big:thumbnails
 	end_line
-	line:Color override
-		setting:label$:sidetext_width$1:thumbnails_custom_color
+	line:Thumbnail colors
+		setting:label$:thumbnail_color_mode
 		setting:label$:label_width$1:thumbnails_color
 	end_line
 	line:Options

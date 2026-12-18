@@ -1,21 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Filip Sykala @Jony01, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2019 Sijmen Schoon
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_Utils_hpp_
 #define slic3r_Utils_hpp_
 
-#include <locale>
-#include <utility>
-#include <functional>
-#include <type_traits>
-#include <system_error>
 #include <cmath>
+#include <functional>
+#include <iterator>
+#include <locale>
+#include <memory>
+#include <optional>
+#include <system_error>
+#include <type_traits>
+#include <utility>
 
 #include <boost/filesystem.hpp>
-#include <boost/system/error_code.hpp>
 #include <boost/filesystem/path.hpp>
+#include <boost/system/error_code.hpp>
 
 #include "libslic3r.h"
 
@@ -42,6 +47,17 @@ void set_var_dir(const std::string &path);
 const std::string& var_dir();
 // Return a full resource path for a file_name.
 std::string var(const std::string &file_name);
+
+// Set the path of the binary that execute this code
+void set_binary_file(const boost::filesystem::path &path);
+// Return a full path to the binary directory.
+const boost::filesystem::path& binary_file();
+
+// Set the path of the installation of this binary.
+// appimage execute from temporary location, this ensure that even in appimage the instalaltion directory is unique for an installation.
+void set_install_path(const boost::filesystem::path &path);
+// Return a full path to the installation path-key
+const boost::filesystem::path& install_path();
 
 // Set a path with various static definition data (for example the initial config bundles).
 void set_resources_dir(const std::string &path);
@@ -70,6 +86,7 @@ const std::string& custom_gcodes_dir();
 void set_data_dir(const std::string &path);
 // Return a full path to the GUI resource files.
 const std::string& data_dir();
+bool has_data_dir();
 
 // Format an output path for debugging purposes.
 // Writes out the output path prefix to the console for the first time the function is called,
@@ -393,7 +410,7 @@ inline std::string get_time_dhm(float time_in_secs)
 
 } // namespace Slic3r
 
-#if WIN32
+#ifdef _WIN32
     #define SLIC3R_STDVEC_MEMSIZE(NAME, TYPE) NAME.capacity() * ((sizeof(TYPE) + __alignof(TYPE) - 1) / __alignof(TYPE)) * __alignof(TYPE)
     //FIXME this is an inprecise hack. Add the hash table size and possibly some estimate of the linked list at each of the used bin.
     #define SLIC3R_STDUNORDEREDSET_MEMSIZE(NAME, TYPE) NAME.size() * ((sizeof(TYPE) + __alignof(TYPE) - 1) / __alignof(TYPE)) * __alignof(TYPE)

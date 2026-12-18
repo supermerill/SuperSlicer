@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2019 Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) Slic3r 2013 - 2015 Alessandro Ranellucci @alranel
 ///|/ Copyright (c) 2014 Petr Ledvina @ledvinap
@@ -7,12 +8,32 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "BoundingBox.hpp"
 #include "Surface.hpp"
+
+#include "BoundingBox.hpp"
 #include "SVG.hpp"
 
+#include <atomic>
+
 namespace Slic3r {
+
+// Return an owned SVG color string using contact/support precedence and saturation-scaled channels; allocation failures propagate.
+const std::string surface_type_to_color_name(SurfaceType surface_type, float saturation);
+// Write the supported type legend at the borrowed position into the borrowed SVG; drawing/allocation failures propagate.
+void export_surface_type_legend_to_svg(SVG &svg, const Point &pos);
+// Return owned names of the set position, density and modifier bits joined by "||", or "none"; allocation failures propagate.
+std::string surfaceType_to_string(SurfaceType st);
+
+uint64_t Surface::next_runtime_id()
+{
+    // The id only has to be unique inside this process. It is assigned from
+    // host code, so one atomic counter is enough even when surface plugins build
+    // or move collections from several worker threads.
+    static std::atomic<uint64_t> next_id { 1 };
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+}
 
 bool Surface::has(SurfaceType type) const {
     return (this->surface_type & type) == type;
@@ -68,6 +89,18 @@ Surface::has_mod_overBridge() const
     return has(stModOverBridge);
 }
 
+// True when the surface belongs to a support auxiliary layer.
+bool Surface::has_mod_support() const
+{
+    return has(stModSupport);
+}
+
+// True when the surface is a dense area of a support contact layer.
+bool Surface::has_mod_contact() const
+{
+    return has(stModContact);
+}
+
 BoundingBox get_extents(const Surface &surface)
 {
     return get_extents(surface.expolygon.contour);
@@ -118,6 +151,9 @@ void ensure_valid(Surfaces &surfaces, coord_t resolution /*= SCALED_EPSILON*/)
 
 const std::string surface_type_to_color_name(const SurfaceType surface_type, float saturation)
 {
+    // The all-bits-set value is the diagnostic invalid sentinel, not a support type.
+    if (surface_type != SurfaceType(-1) && (surface_type & stModContact) != 0) return (std::string("rgb(")+std::to_string(int(saturation*255))+","+std::to_string(int(saturation*64))+",0)"); // dark orange
+    if (surface_type != SurfaceType(-1) && (surface_type & stModSupport) != 0) return (std::string("rgb(")+std::to_string(int(saturation*255))+","+std::to_string(int(saturation*128))+",0)"); // orange
     if ((surface_type & stPosTop) != 0) return (std::string("rgb(")+std::to_string(int(saturation*255))+",0,0)"); // "red";
     if (surface_type == (stPosBottom | stDensSolid | stModBridge)) return (std::string("rgb(0,0,")+std::to_string(int(saturation*255))+")"); // "blue";
     if ((surface_type & stPosBottom) != 0) return (std::string("rgb(0,")+std::to_string(int(saturation*255))+",0)"); // "green";
@@ -133,16 +169,16 @@ const std::string surface_type_to_color_name(const SurfaceType surface_type, flo
 
 Point export_surface_type_legend_to_svg_box_size()
 {
-    return Point(scale_(1.+10.*8.), scale_(3.)); 
+    return Point(scale_i(1.+10.*8.), scale_i(3.)); 
 }
 
 void export_surface_type_legend_to_svg(SVG &svg, const Point &pos)
 {
     // 1st row
-    coord_t pos_x0 = pos(0) + scale_(1.);
+    coord_t pos_x0 = pos(0) + scale_i(1.);
     coord_t pos_x = pos_x0;
-    coord_t pos_y = pos(1) + scale_(1.5);
-    coord_t step_x = scale_(10.);
+    coord_t pos_y = pos(1) + scale_i(1.5);
+    coord_t step_x = scale_i(10.);
     svg.draw_legend(Point(pos_x, pos_y), "perimeter"      , surface_type_to_color_name(stPosPerimeter));
     pos_x += step_x;
     svg.draw_legend(Point(pos_x, pos_y), "top"            , surface_type_to_color_name(stPosTop));
@@ -152,9 +188,13 @@ void export_surface_type_legend_to_svg(SVG &svg, const Point &pos)
     svg.draw_legend(Point(pos_x, pos_y), "bottom bridge"  , surface_type_to_color_name(stPosBottom | stModBridge));
     pos_x += step_x;
     svg.draw_legend(Point(pos_x, pos_y), "invalid"        , surface_type_to_color_name(SurfaceType(-1)));
+    pos_x += step_x;
+    svg.draw_legend(Point(pos_x, pos_y), "support"        , surface_type_to_color_name(stModSupport));
+    pos_x += step_x;
+    svg.draw_legend(Point(pos_x, pos_y), "support contact", surface_type_to_color_name(stModSupport | stModContact));
     // 2nd row
     pos_x = pos_x0;
-    pos_y = pos(1)+scale_(2.8);
+    pos_y = pos(1) + scale_i(2.8);
     svg.draw_legend(Point(pos_x, pos_y), "internal"       , surface_type_to_color_name(stPosInternal | stDensSparse));
     pos_x += step_x;
     svg.draw_legend(Point(pos_x, pos_y), "dense bridge", surface_type_to_color_name(stPosInternal | stDensSparse | stModBridge));
@@ -226,6 +266,16 @@ std::string surfaceType_to_string(SurfaceType st)
         if (!str.empty())
             str += "||";
         str += "modOverBridge";
+    }
+    if ((st & stModSupport) != 0) {
+        if (!str.empty())
+            str += "||";
+        str += "modSupport";
+    }
+    if ((st & stModContact) != 0) {
+        if (!str.empty())
+            str += "||";
+        str += "modContact";
     }
     return str.empty() ? "none" : str;
 }

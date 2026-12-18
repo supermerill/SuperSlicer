@@ -1,19 +1,34 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "CalibrationBridgeDialog.hpp"
+
 #include "I18N.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
-#include "libslic3r/AppConfig.hpp"
+#include "libslic3r/Config/AppConfig.hpp"
 //#include "Jobs/ArrangeJob2.hpp"
 #include "GLCanvas3D.hpp"
 #include "GUI.hpp"
 #include "GUI_ObjectList.hpp"
+#include "Jobs/Worker.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
+#include "Widgets/ComboBox.hpp"
 #include <wx/scrolwin.h>
 #include <wx/display.h>
 #include <wx/file.h>
 #include <wx/wupdlock.h>
 #include "wxExtensions.hpp"
+/*
+Provides bridge calibration samples to the plater. The selected setting controls
+the sample variation; their print configuration completes objects individually.
+    CalibrationBridgeDialog::create_geometry() -> prepare sample objects and settings
+        set_deserialize_strict() -> select By object; set_key_value() -> use a zero height step
+*/
 
 #if ENABLE_SCROLLABLE
 static wxSize get_screen_size(wxWindow* window)
@@ -56,6 +71,8 @@ void CalibrationBridgeDialog::create_buttons(wxStdDialogButtonSizer* buttons) {
 }
 
 void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool add) {
+    if (!require_plan_builder(true))
+        return;
     Plater* plat = this->main_frame->plater();
     Model& model = plat->model();
     if (!plat->new_project(L("Bridge calibration")))
@@ -82,7 +99,7 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
     std::vector<std::string> items;
     for (size_t i = 0; i < nb_items; i++)
         items.emplace_back((boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "bridge_flow" / "bridge_test.amf").string());
-    std::vector<size_t> objs_idx = plat->load_files(items, true, false, false, false);
+    std::vector<size_t> objs_idx = plat->load_files(items, LoadFileOption::LoadModel | LoadFileOption::DontUpdateDirs);
 
     assert(objs_idx.size() == nb_items);
     const DynamicPrintConfig* print_config = this->gui_app->get_tab(Preset::TYPE_FFF_PRINT)->get_config();
@@ -103,7 +120,7 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
     //do scaling
     if (z_scale < 0.9 || 1.2 < z_scale) {
         for (size_t i = 0; i < nb_items; i++)
-            model.objects[objs_idx[i]]->scale(1, 1, z_scale);
+            model.objects()[objs_idx[i]].scale(1, 1, z_scale);
     } else {
         z_scale = 1;
     }
@@ -112,7 +129,7 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
     double init_z_rotate_angle = Geometry::deg2rad(plat->config()->opt_float("init_z_rotate"));
     Matrix3d rot_matrix = Eigen::Quaterniond(Eigen::AngleAxisd(init_z_rotate_angle, Vec3d{0,0,1})).toRotationMatrix();
     auto     translate_from_rotation = [&rot_matrix, &model, &objs_idx](int idx, Vec3d &&translation) {
-            ModelVolume *vol = model.objects[objs_idx[idx]]->volumes[model.objects[objs_idx[idx]]->volumes.size()-1];
+            ModelVolume *vol = model.objects()[objs_idx[idx]].volumes[model.objects()[objs_idx[idx]].volumes.size()-1];
             Geometry::Transformation trsf = vol->get_transformation();
             trsf.set_offset(rot_matrix * translation - translation + trsf.get_offset());
             vol->set_transformation(trsf);
@@ -125,7 +142,7 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
     for (size_t i = 0; i < nb_items; i++) {
         int step_num = (start + (add ? 1 : -1) * i * step);
         if (step_num < 180 && step_num > 20 && step_num%5 == 0) {
-            add_part(model.objects[objs_idx[i]], (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "bridge_flow" / ("f" + std::to_string(step_num) + ".amf")).string(), Vec3d{ -10, 0, zshift + 4.6 * z_scale }, Vec3d{ 1,1,z_scale });
+            add_part(&model.objects()[objs_idx[i]], (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "bridge_flow" / ("f" + std::to_string(step_num) + ".amf")).string(), Vec3d{ -10, 0, zshift + 4.6 * z_scale }, Vec3d{ 1,1,z_scale });
             translate_from_rotation(i, Vec3d{ -10, 0, zshift + 4.6 * z_scale });
         }
     }
@@ -135,7 +152,8 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
 
     /// --- main config, please modify object config when possible ---
     DynamicPrintConfig new_print_config = *print_config; //make a copy
-    new_print_config.set_key_value("complete_objects", new ConfigOptionBool(true));
+    new_print_config.set_deserialize_strict("print_plan_builder", "ordering.plan_builder.by_object");
+    new_print_config.set_key_value("complete_objects_step", new ConfigOptionFloat(0.));
     //if skirt, use only one
     if (print_config->option<ConfigOptionInt>("skirts")->get_int() > 0 && print_config->option<ConfigOptionInt>("skirt_height")->get_int() > 0) {
         new_print_config.set_key_value("complete_objects_one_skirt", new ConfigOptionBool(true));
@@ -143,16 +161,17 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
 
     /// --- custom config ---
     for (size_t i = 0; i < nb_items; i++) {
-        model.objects[objs_idx[i]]->config.set_key_value("brim_width", new ConfigOptionFloat(brim_width));
-        model.objects[objs_idx[i]]->config.set_key_value("brim_ears", new ConfigOptionBool(false));
-        model.objects[objs_idx[i]]->config.set_key_value("perimeters", new ConfigOptionInt(2));
-        model.objects[objs_idx[i]]->config.set_key_value("bottom_solid_layers", new ConfigOptionInt(2));
-        model.objects[objs_idx[i]]->config.set_key_value("gap_fill_enabled", new ConfigOptionBool(false));
-        model.objects[objs_idx[i]]->config.set_key_value(setting_to_test, new ConfigOptionPercent(start + (add ? 1 : -1) * i * step));
-        model.objects[objs_idx[i]]->config.set_key_value("layer_height", new ConfigOptionFloat(nozzle_diameter / 2));
-        model.objects[objs_idx[i]]->config.set_key_value("no_perimeter_unsupported_algo", new ConfigOptionEnum<NoPerimeterUnsupportedAlgo>(npuaBridges));
-        //model.objects[objs_idx[i]]->config.set_key_value("top_fill_pattern", new ConfigOptionEnum<InfillPattern>(ipSmooth)); /not needed
-        model.objects[objs_idx[i]]->config.set_key_value("ironing", new ConfigOptionBool(false)); // not needed, and it slow down things.
+        model.objects()[objs_idx[i]].config.set_key_value("brim_width", new ConfigOptionFloat(brim_width));
+        if (PrintConfigDef::instance().get("brim_ears") != nullptr)
+            model.objects()[objs_idx[i]].config.set_key_value("brim_ears", new ConfigOptionBool(false));
+        model.objects()[objs_idx[i]].config.set_key_value("perimeters", new ConfigOptionInt(2));
+        model.objects()[objs_idx[i]].config.set_key_value("bottom_solid_layers", new ConfigOptionInt(2));
+        model.objects()[objs_idx[i]].config.set_key_value("gap_fill_enabled", new ConfigOptionBool(false));
+        model.objects()[objs_idx[i]].config.set_key_value(setting_to_test, new ConfigOptionPercent(start + (add ? 1 : -1) * i * step));
+        model.objects()[objs_idx[i]].config.set_key_value("layer_height", new ConfigOptionFloat(nozzle_diameter / 2));
+        model.objects()[objs_idx[i]].config.set_key_value("no_perimeter_unsupported_algo", new ConfigOptionEnum<NoPerimeterUnsupportedAlgo>(npuaBridges));
+        //model.objects()[objs_idx[i]].config.set_key_value("top_fill_pattern", new ConfigOptionEnum<InfillPattern>(ipSmooth)); /not needed
+        model.objects()[objs_idx[i]].config.set_key_value("ironing", new ConfigOptionBool(false)); // not needed, and it slow down things.
     }
     /// if first ayer height is excactly at the wrong value, the text isn't drawed. Fix that by switching the first layer height just a little bit.
     double first_layer_height = full_print_config.get_computed_value("first_layer_height", 0);
@@ -166,10 +185,10 @@ void CalibrationBridgeDialog::create_geometry(std::string setting_to_test, bool 
             max_height = 0.75 * nozzle_diameter;
         if (max_height > first_layer_height + z_step)
             for (size_t i = 0; i < nb_items; i++)
-                model.objects[objs_idx[i]]->config.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(first_layer_height + z_step, false));
+                model.objects()[objs_idx[i]].config.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(first_layer_height + z_step, false));
         else
             for (size_t i = 0; i < nb_items; i++)
-                model.objects[objs_idx[i]]->config.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(first_layer_height - z_step, false));
+                model.objects()[objs_idx[i]].config.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(first_layer_height - z_step, false));
     }
 
     //update plater

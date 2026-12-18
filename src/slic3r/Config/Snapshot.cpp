@@ -1,41 +1,59 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2022 Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "Snapshot.hpp"
 
 #include <time.h>
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/log/trivial.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <boost/property_tree/ini_parser.hpp>
 #include <boost/property_tree/ptree_fwd.hpp>
-#include <boost/filesystem/operations.hpp>
-#include <boost/log/trivial.hpp>
-
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/format.hpp"
-#include "libslic3r/libslic3r.h"
-#include "libslic3r/Time.hpp"
-#include "libslic3r/Config.hpp"
-#include "libslic3r/FileParserError.hpp"
-#include "libslic3r/Utils.hpp"
-
-#include "../GUI/GUI.hpp"
-#include "../GUI/GUI_App.hpp"
-#include "../GUI/I18N.hpp"
-#include "../GUI/MainFrame.hpp"
-#include "../GUI/MsgDialog.hpp"
 
 #include <wx/richmsgdlg.h>
 
+#include "libslic3r/Config/ConfigOption.hpp"
+#include "libslic3r/FileParserError.hpp"
+#include "libslic3r/format.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Plugins/PluginActivationConfig.hpp"
+#include "libslic3r/Time.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "slic3r/GUI/GUI.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/MsgDialog.hpp"
 #define SLIC3R_SNAPSHOTS_DIR "snapshots"
 #define SLIC3R_SNAPSHOT_FILE "snapshot.ini"
 
 namespace Slic3r { 
 namespace GUI {
 namespace Config {
+
+static void copy_config_dir_single_level(const boost::filesystem::path &path_src,
+                                         const boost::filesystem::path &path_dst);
+static void copy_directory_recursively(const boost::filesystem::path &path_src,
+                                       const boost::filesystem::path &path_dst);
+static void copy_file_if_exists(const boost::filesystem::path &path_src,
+                                const boost::filesystem::path &path_dst);
+static bool files_equal(const boost::filesystem::path &path1, const boost::filesystem::path &path2);
+static bool optional_files_equal(const boost::filesystem::path &path1,
+                                 const boost::filesystem::path &path2);
+static bool ini_directories_equal(const boost::filesystem::path &path1,
+                                  const boost::filesystem::path &path2);
+static bool directories_equal_recursively(const boost::filesystem::path &path1,
+                                          const boost::filesystem::path &path2);
+static void delete_existing_ini_files(const boost::filesystem::path &path);
 
 void Snapshot::clear()
 {
@@ -251,7 +269,7 @@ void Snapshot::export_vendor_configs(AppConfig &config) const
     config.set_vendors(std::move(vendors));
 }
 
-static constexpr auto snapshot_subdirs = { "print", "sla_print", "filament", "sla_material", "printer", "physical_printer", "vendor" };
+static constexpr auto snapshot_ini_subdirs = { "print", "sla_print", "filament", "sla_material", "printer", "physical_printer" };
 
 // Perform a deep compare of the active print / sla_print / filament / sla_material / printer / physical_printer / vendor directories.
 // Return true if the content of the current print / sla_print / filament / sla_material / printer / physical_printer / vendor directories
@@ -261,6 +279,7 @@ bool Snapshot::equal_to_active(const AppConfig &app_config) const
     // 1) Check, whether this snapshot contains the same set of active vendors, printer models and variants
     // as app_config.
     {
+        std::lock_guard<std::recursive_mutex> lk(app_config.config_lock);
         std::set<std::string> matched;
         for (const VendorConfig &vc : this->vendor_configs) {
             auto it_vendor_models_variants = app_config.vendors().find(vc.name);
@@ -276,51 +295,23 @@ bool Snapshot::equal_to_active(const AppConfig &app_config) const
                 return false;
     }
 
-    // 2) Check, whether this snapshot references the same set of ini files as the current state.
+    // Ordinary preset directories contain only top-level INI files, so their
+    // historical comparison remains sufficient.
     boost::filesystem::path data_dir     = boost::filesystem::path(Slic3r::data_dir());
     boost::filesystem::path snapshot_dir = boost::filesystem::path(Slic3r::data_dir()) / SLIC3R_SNAPSHOTS_DIR / this->id;
-    for (const char *subdir : snapshot_subdirs) {
-        boost::filesystem::path path1 = data_dir / subdir;
-        boost::filesystem::path path2 = snapshot_dir / subdir;
-        std::vector<std::string> files1, files2;
-        if (boost::filesystem::is_directory(path1))
-            for (auto &dir_entry : boost::filesystem::directory_iterator(path1))
-                if (Slic3r::is_ini_file(dir_entry))
-                    files1.emplace_back(dir_entry.path().filename().string());
-        if (boost::filesystem::is_directory(path2))
-            for (auto &dir_entry : boost::filesystem::directory_iterator(path2))
-                if (Slic3r::is_ini_file(dir_entry))
-                    files2.emplace_back(dir_entry.path().filename().string());
-        std::sort(files1.begin(), files1.end());
-        std::sort(files2.begin(), files2.end());
-        if (files1 != files2)
+    for (const char *subdir : snapshot_ini_subdirs)
+        if (!ini_directories_equal(data_dir / subdir, snapshot_dir / subdir))
             return false;
-        for (const std::string &filename : files1) {
-            FILE *f1 = boost::nowide::fopen((path1 / filename).string().c_str(), "rb");
-            FILE *f2 = boost::nowide::fopen((path2 / filename).string().c_str(), "rb");
-            bool same = true;
-            if (f1 && f2) {
-                char buf1[4096];
-                char buf2[4096];
-                do {
-                    size_t r1 = fread(buf1, 1, 4096, f1);
-                    size_t r2 = fread(buf2, 1, 4096, f2);
-                    if (r1 != r2 || memcmp(buf1, buf2, r1)) {
-                        same = false;
-                        break;
-                    }
-                } while (! feof(f1) || ! feof(f2));
-            } else
-                same = false;
-            if (f1)
-                fclose(f1);
-            if (f2)
-                fclose(f2);
-            if (! same)
-                return false;
-        }
-    }
-    return true;
+
+    // Vendor profiles own nested images and other package resources, so their
+    // complete directory trees participate in snapshot equality.
+    if (!directories_equal_recursively(data_dir / "vendor", snapshot_dir / "vendor"))
+        return false;
+
+    // Skip activation comparison when the snapshot has no directory for this target.
+    const boost::filesystem::path saved = plugin_activation_config_path(snapshot_dir);
+    return !boost::filesystem::is_directory(saved.parent_path()) ||
+           optional_files_equal(plugin_activation_config_path(data_dir), saved);
 }
 
 size_t SnapshotDB::load_db()
@@ -385,6 +376,133 @@ static void copy_config_dir_single_level(const boost::filesystem::path &path_src
                 throw Slic3r::RuntimeError(format("Failed copying \"%1%\" to \"%2%\": %3%", path_src.string(), path_dst.string(), error_message));
 }
 
+// Copy the complete vendor tree into or out of a snapshot. Relative paths are
+// preserved so profile images and any future package resources are restored
+// together with their owning INI.
+static void copy_directory_recursively(const boost::filesystem::path &path_src,
+                                       const boost::filesystem::path &path_dst)
+{
+    if (!boost::filesystem::is_directory(path_src))
+        return;
+
+    boost::filesystem::create_directories(path_dst);
+    for (boost::filesystem::recursive_directory_iterator it(path_src), end; it != end; ++it) {
+        const boost::filesystem::path relative = it->path().lexically_relative(path_src);
+        const boost::filesystem::path destination = path_dst / relative;
+        if (boost::filesystem::is_directory(it->status())) {
+            boost::filesystem::create_directories(destination);
+        } else if (boost::filesystem::is_regular_file(it->status())) {
+            boost::filesystem::create_directories(destination.parent_path());
+            boost::filesystem::copy_file(it->path(), destination,
+                                         boost::filesystem::copy_options::overwrite_existing);
+        } else if (boost::filesystem::is_symlink(it->symlink_status())) {
+            boost::filesystem::create_directories(destination.parent_path());
+            boost::filesystem::copy_symlink(it->path(), destination);
+        } else {
+            throw Slic3r::RuntimeError("Unsupported file in vendor directory: " + it->path().string());
+        }
+    }
+}
+
+// Copy one optional configuration file without walking its parent directory.
+// This keeps large plugin packages outside snapshots while preserving their
+// small activation manifest.
+static void copy_file_if_exists(const boost::filesystem::path &path_src,
+                                const boost::filesystem::path &path_dst)
+{
+    if (!boost::filesystem::is_regular_file(path_src))
+        return;
+
+    boost::filesystem::create_directories(path_dst.parent_path());
+    boost::filesystem::copy_file(path_src, path_dst, boost::filesystem::copy_options::overwrite_existing);
+}
+
+// Compare file contents without loading complete vendor resources into memory.
+static bool files_equal(const boost::filesystem::path &path1, const boost::filesystem::path &path2)
+{
+    FILE *file1 = boost::nowide::fopen(path1.string().c_str(), "rb");
+    FILE *file2 = boost::nowide::fopen(path2.string().c_str(), "rb");
+    bool same = file1 != nullptr && file2 != nullptr;
+    char buffer1[4096];
+    char buffer2[4096];
+    while (same) {
+        const size_t read1 = fread(buffer1, 1, sizeof(buffer1), file1);
+        const size_t read2 = fread(buffer2, 1, sizeof(buffer2), file2);
+        if (read1 != read2 || memcmp(buffer1, buffer2, read1) != 0)
+            same = false;
+        if (read1 == 0 || read2 == 0)
+            break;
+    }
+    if (file1 != nullptr)
+        fclose(file1);
+    if (file2 != nullptr)
+        fclose(file2);
+    return same;
+}
+
+// Missing optional files are part of snapshot state: two absent files match,
+// while presence on only one side means the active configuration changed.
+static bool optional_files_equal(const boost::filesystem::path &path1,
+                                 const boost::filesystem::path &path2)
+{
+    const bool exists1 = boost::filesystem::is_regular_file(path1);
+    const bool exists2 = boost::filesystem::is_regular_file(path2);
+    if (exists1 != exists2)
+        return false;
+    return !exists1 || files_equal(path1, path2);
+}
+
+// Ordinary preset directories store their INI files directly at the root, so
+// comparing their names and bytes fully describes their snapshot state.
+static bool ini_directories_equal(const boost::filesystem::path &path1,
+                                  const boost::filesystem::path &path2)
+{
+    std::vector<std::string> files1;
+    std::vector<std::string> files2;
+    if (boost::filesystem::is_directory(path1))
+        for (const boost::filesystem::directory_entry &entry : boost::filesystem::directory_iterator(path1))
+            if (Slic3r::is_ini_file(entry))
+                files1.emplace_back(entry.path().filename().string());
+    if (boost::filesystem::is_directory(path2))
+        for (const boost::filesystem::directory_entry &entry : boost::filesystem::directory_iterator(path2))
+            if (Slic3r::is_ini_file(entry))
+                files2.emplace_back(entry.path().filename().string());
+    std::sort(files1.begin(), files1.end());
+    std::sort(files2.begin(), files2.end());
+    if (files1 != files2)
+        return false;
+    for (const std::string &filename : files1)
+        if (!files_equal(path1 / filename, path2 / filename))
+            return false;
+    return true;
+}
+
+// Vendor snapshots compare every regular file by relative path and bytes.
+// Directory timestamps are intentionally ignored because restoration changes
+// them without changing the package content.
+static bool directories_equal_recursively(const boost::filesystem::path &path1,
+                                          const boost::filesystem::path &path2)
+{
+    std::vector<std::string> files1;
+    std::vector<std::string> files2;
+    if (boost::filesystem::is_directory(path1))
+        for (boost::filesystem::recursive_directory_iterator it(path1), end; it != end; ++it)
+            if (boost::filesystem::is_regular_file(it->status()))
+                files1.emplace_back(it->path().lexically_relative(path1).generic_string());
+    if (boost::filesystem::is_directory(path2))
+        for (boost::filesystem::recursive_directory_iterator it(path2), end; it != end; ++it)
+            if (boost::filesystem::is_regular_file(it->status()))
+                files2.emplace_back(it->path().lexically_relative(path2).generic_string());
+    std::sort(files1.begin(), files1.end());
+    std::sort(files2.begin(), files2.end());
+    if (files1 != files2)
+        return false;
+    for (const std::string &filename : files1)
+        if (!files_equal(path1 / filename, path2 / filename))
+            return false;
+    return true;
+}
+
 static void delete_existing_ini_files(const boost::filesystem::path &path)
 {
     if (! boost::filesystem::is_directory(path))
@@ -394,87 +512,122 @@ static void delete_existing_ini_files(const boost::filesystem::path &path)
 		    boost::filesystem::remove(dir_entry.path());
 }
 
-const Snapshot&	SnapshotDB::take_snapshot(const AppConfig &app_config, Snapshot::Reason reason, const std::string &comment)
+Snapshot SnapshotDB::capture_snapshot_state(const AppConfig &app_config,
+                                            Snapshot::Reason reason,
+                                            const std::string &comment) const
 {
-	boost::filesystem::path data_dir        = boost::filesystem::path(Slic3r::data_dir());
-	boost::filesystem::path snapshot_db_dir = SnapshotDB::create_db_dir();
+    Snapshot snapshot;
 
-	// 1) Prepare the snapshot structure.
-	Snapshot snapshot;
-	// Snapshot header.
-	snapshot.time_captured 			 = Slic3r::Utils::get_current_time_utc();
-	snapshot.id 					 = Slic3r::Utils::iso_utc_timestamp(snapshot.time_captured);
-	snapshot.slic3r_version_captured = Slic3r::SEMVER;
-	snapshot.comment 				 = comment;
-	snapshot.reason 				 = reason;
-	// Active presets at the time of the snapshot.
-    snapshot.print                   = app_config.get("presets", "print");
-    snapshot.sla_print               = app_config.get("presets", "sla_print");
+    // Copy the scalar selections while the caller is on the AppConfig owner
+    // thread. No recursive filesystem work is performed in this phase.
+    snapshot.time_captured = Slic3r::Utils::get_current_time_utc();
+    snapshot.id = Slic3r::Utils::iso_utc_timestamp(snapshot.time_captured);
+    snapshot.slic3r_version_captured = Slic3r::SEMVER;
+    snapshot.comment = comment;
+    snapshot.reason = reason;
+    snapshot.print = app_config.get("presets", "print");
+    snapshot.sla_print = app_config.get("presets", "sla_print");
     snapshot.filaments.emplace_back(app_config.get("presets", "filament"));
-    snapshot.sla_material            = app_config.get("presets", "sla_material");
-    snapshot.printer                 = app_config.get("presets", "printer");
-    snapshot.physical_printer        = app_config.get("presets", "physical_printer");
-    for (unsigned i = 1; i < 1000; ++ i) {
+    snapshot.sla_material = app_config.get("presets", "sla_material");
+    snapshot.printer = app_config.get("presets", "printer");
+    snapshot.physical_printer = app_config.get("presets", "physical_printer");
+    for (unsigned index = 1; index < 1000; ++index) {
         char name[64];
-        sprintf(name, "filament_%u", i);
-        if (! app_config.has("presets", name))
+        sprintf(name, "filament_%u", index);
+        if (!app_config.has("presets", name))
             break;
         snapshot.filaments.emplace_back(app_config.get("presets", name));
     }
-    // Vendor specific config bundles and installed printers.
+
+    // Vendor selections are copied as values. Their bundle and index versions
+    // are resolved later by materialize_snapshot() on the worker.
+    std::lock_guard<std::recursive_mutex> lock(app_config.config_lock);
     for (const auto &vendor : app_config.vendors()) {
-        Snapshot::VendorConfig cfg;
-        cfg.name = vendor.first;
-        cfg.models_variants_installed = vendor.second;
-        for (auto it = cfg.models_variants_installed.begin(); it != cfg.models_variants_installed.end();)
-            if (it->second.empty())
-                cfg.models_variants_installed.erase(it ++);
+        Snapshot::VendorConfig config;
+        config.name = vendor.first;
+        config.models_variants_installed = vendor.second;
+        for (auto model = config.models_variants_installed.begin();
+             model != config.models_variants_installed.end();) {
+            if (model->second.empty())
+                model = config.models_variants_installed.erase(model);
             else
-                ++ it;
-        // Read the active config bundle, parse the config version.
-        PresetBundle bundle;
-        bundle.load_configbundle((data_dir / "vendor" / (cfg.name + ".ini")).string(), PresetBundle::LoadConfigBundleAttribute::LoadVendorOnly, ForwardCompatibilitySubstitutionRule::EnableSilent);
-        for (const auto &vp : bundle.vendors)
-            if (vp.second.id == cfg.name)
-                cfg.version.config_version = vp.second.config_version;
-        // Fill-in the min/max slic3r version from the config index, if possible.
-        try {
-            // Load the config index for the vendor.
-            Index index;
-            index.load(data_dir / "vendor" / (cfg.name + ".idx"));
-            auto it = index.find(cfg.version.config_version);
-            if (it != index.end()) {
-                cfg.version.min_slic3r_version = it->min_slic3r_version;
-                cfg.version.max_slic3r_version = it->max_slic3r_version;
-            }
-        } catch (const std::runtime_error & /* err */) {
+                ++model;
         }
-        snapshot.vendor_configs.emplace_back(std::move(cfg));
+        snapshot.vendor_configs.emplace_back(std::move(config));
+    }
+    return snapshot;
+}
+
+Snapshot SnapshotDB::materialize_snapshot(Snapshot snapshot) const
+{
+    const boost::filesystem::path data_directory(Slic3r::data_dir());
+    const boost::filesystem::path snapshot_directory = create_db_dir() / snapshot.id;
+
+    // Resolve bundle versions from the same live files that are about to be
+    // copied, so snapshot metadata and its vendor tree describe one state.
+    for (Snapshot::VendorConfig &config : snapshot.vendor_configs) {
+        PresetBundle bundle;
+        bundle.load_configbundle(
+            (data_directory / "vendor" / (config.name + ".ini")).string(),
+            PresetBundle::LoadConfigBundleAttribute::LoadVendorOnly,
+            ForwardCompatibilitySubstitutionRule::EnableSilent);
+        for (const auto &vendor : bundle.vendors)
+            if (vendor.second.id == config.name)
+                config.version.config_version = vendor.second.config_version;
+
+        try {
+            Index index;
+            index.load(data_directory / "vendor" / (config.name + ".idx"));
+            const Index::const_iterator version = index.find(config.version.config_version);
+            if (version != index.end()) {
+                config.version.min_slic3r_version = version->min_slic3r_version;
+                config.version.max_slic3r_version = version->max_slic3r_version;
+            }
+        } catch (const std::runtime_error &) {
+            // An optional index only enriches compatibility metadata. The
+            // vendor bundle itself remains sufficient for rollback.
+        }
     }
 
-	boost::filesystem::path snapshot_dir = snapshot_db_dir / snapshot.id;
-
     try {
-	    boost::filesystem::create_directory(snapshot_dir);
+        boost::filesystem::create_directory(snapshot_directory);
 
-        // Backup the presets.
-        for (const char *subdir : snapshot_subdirs)
-    	    copy_config_dir_single_level(data_dir / subdir, snapshot_dir / subdir);
-        snapshot.save_ini((snapshot_dir / "snapshot.ini").string());
-        assert(m_snapshots.empty() || m_snapshots.back().time_captured <= snapshot.time_captured);
-        m_snapshots.emplace_back(std::move(snapshot));
+        // Flat preset directories remain compact, while vendor resources and
+        // plugin activation state require their exact relative locations.
+        for (const char *subdirectory : snapshot_ini_subdirs)
+            copy_config_dir_single_level(
+                data_directory / subdirectory, snapshot_directory / subdirectory);
+        copy_directory_recursively(data_directory / "vendor", snapshot_directory / "vendor");
+        // In a new snapshot, an empty target directory records that activated.ini was absent.
+        const boost::filesystem::path saved = plugin_activation_config_path(snapshot_directory);
+        boost::filesystem::create_directories(saved.parent_path());
+        copy_file_if_exists(plugin_activation_config_path(data_directory), saved);
+        snapshot.save_ini((snapshot_directory / "snapshot.ini").string());
     } catch (...) {
-        if (boost::filesystem::is_directory(snapshot_dir)) {
-            try {
-                // Clean up partially copied snapshot.
-                boost::filesystem::remove_all(snapshot_dir);
-            } catch (...) {
-                BOOST_LOG_TRIVIAL(error) << "Failed taking snapshot and failed removing the snapshot directory " << snapshot_dir;
-            }
+        try {
+            if (boost::filesystem::is_directory(snapshot_directory))
+                boost::filesystem::remove_all(snapshot_directory);
+        } catch (...) {
+            BOOST_LOG_TRIVIAL(error) << "Failed removing incomplete snapshot " << snapshot_directory;
         }
         throw;
     }
+    return snapshot;
+}
+
+const Snapshot &SnapshotDB::register_snapshot(Snapshot snapshot)
+{
+    assert(m_snapshots.empty() || m_snapshots.back().time_captured <= snapshot.time_captured);
+    m_snapshots.emplace_back(std::move(snapshot));
     return m_snapshots.back();
+}
+
+const Snapshot& SnapshotDB::take_snapshot(const AppConfig &app_config,
+                                          Snapshot::Reason reason,
+                                          const std::string &comment)
+{
+    Snapshot snapshot = capture_snapshot_state(app_config, reason, comment);
+    return register_snapshot(materialize_snapshot(std::move(snapshot)));
 }
 
 const Snapshot& SnapshotDB::restore_snapshot(const std::string &id, AppConfig &app_config)
@@ -487,23 +640,58 @@ const Snapshot& SnapshotDB::restore_snapshot(const std::string &id, AppConfig &a
 	throw Slic3r::RuntimeError(std::string("Snapshot with id " + id + " was not found."));
 }
 
-void SnapshotDB::restore_snapshot(const Snapshot &snapshot, AppConfig &app_config)
+std::optional<Snapshot> SnapshotDB::snapshot_copy(const std::string &id) const
+{
+    for (const Snapshot &snapshot : m_snapshots)
+        if (snapshot.id == id)
+            return snapshot;
+    return std::nullopt;
+}
+
+void SnapshotDB::restore_snapshot_files(const Snapshot &snapshot) const
 {
 	boost::filesystem::path data_dir        = boost::filesystem::path(Slic3r::data_dir());
 	boost::filesystem::path snapshot_db_dir = SnapshotDB::create_db_dir();
     boost::filesystem::path snapshot_dir 	= snapshot_db_dir / snapshot.id;
-    // Remove existing ini files and restore the ini files from the snapshot.
-    for (const char *subdir : snapshot_subdirs) {
+    // Restore ordinary preset directories using their historical flat format.
+    for (const char *subdir : snapshot_ini_subdirs) {
         boost::filesystem::path src = snapshot_dir / subdir;
         boost::filesystem::path dst = data_dir / subdir;
 		delete_existing_ini_files(dst);
         if (boost::filesystem::is_directory(src))
     	    copy_config_dir_single_level(src, dst);
     }
+
+    const boost::filesystem::path vendor_src = snapshot_dir / "vendor";
+    const boost::filesystem::path vendor_dst = data_dir / "vendor";
+    // The snapshot owns the complete vendor state. Removing the live tree
+    // first also removes files introduced by a failed installation.
+    boost::filesystem::remove_all(vendor_dst);
+    copy_directory_recursively(vendor_src, vendor_dst);
+
+    // A missing target directory leaves the current activation unchanged.
+    // Restore only the activation manifest. Installed plugin directories stay
+    // untouched because changing loaded binaries during a process is unsafe.
+    const boost::filesystem::path saved = plugin_activation_config_path(snapshot_dir);
+    if (boost::filesystem::is_directory(saved.parent_path())) {
+        const boost::filesystem::path current = plugin_activation_config_path(data_dir);
+        boost::filesystem::remove(current);
+        copy_file_if_exists(saved, current);
+    }
+}
+
+void SnapshotDB::apply_snapshot_configuration(const Snapshot &snapshot, AppConfig &app_config) const
+{
     // Update AppConfig with the selections of the print / sla_print / filament / sla_material / printer profiles
     // and about the installed printer types and variants.
     snapshot.export_selections(app_config);
     snapshot.export_vendor_configs(app_config);
+}
+
+void SnapshotDB::restore_snapshot(const Snapshot &snapshot, AppConfig &app_config)
+{
+    restore_snapshot_files(snapshot);
+    apply_snapshot_configuration(snapshot, app_config);
 }
 
 bool SnapshotDB::is_on_snapshot(AppConfig &app_config) const

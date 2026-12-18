@@ -1,19 +1,23 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GLGizmoBase_hpp_
 #define slic3r_GLGizmoBase_hpp_
 
-#include "libslic3r/Point.hpp"
-#include "libslic3r/Color.hpp"
-
-#include "slic3r/GUI/GLModel.hpp"
-#include "slic3r/GUI/MeshUtils.hpp"
-#include "slic3r/GUI/SceneRaycaster.hpp"
+#include <array>
+#include <cassert>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include <cereal/archives/binary.hpp>
 
+#include "libslic3r/Color.hpp"
+#include "libslic3r/Point.hpp"
 class wxWindow;
 class wxMouseEvent;
 
@@ -35,6 +39,8 @@ class ImGuiWrapper;
 class GLCanvas3D;
 enum class CommonGizmosDataID;
 class CommonGizmosDataPool;
+struct PickingModel;
+class SceneRaycasterItem;
 
 class GLGizmoBase
 {
@@ -119,6 +125,7 @@ protected:
     EState m_state;
     int m_shortcut_key;
     std::string m_icon_filename;
+    std::string m_icon_svg_data;
     unsigned int m_sprite_id;
     int m_hover_id{ -1 };
     bool m_dragging{ false };
@@ -146,14 +153,18 @@ public:
     int get_shortcut_key() const { return m_shortcut_key; }
 
     const std::string& get_icon_filename() const { return m_icon_filename; }
+    const std::string& get_icon_svg_data() const { return m_icon_svg_data; }
+    void set_icon_svg_data(const std::string &svg_data) { m_icon_svg_data = svg_data; }
 
     bool is_activable() const { return on_is_activable(); }
     bool is_selectable() const { return on_is_selectable(); }
+    bool is_actionable() const { return on_is_actionable(); }
     CommonGizmosDataID get_requirements() const { return on_get_requirements(); }
     virtual bool wants_enter_leave_snapshots() const { return false; }
     virtual std::string get_gizmo_entering_text() const { assert(false); return ""; }
     virtual std::string get_gizmo_leaving_text() const { assert(false); return ""; }
     virtual std::string get_action_snapshot_name() const;
+    virtual void trigger_action() {}
     void set_common_data_pool(CommonGizmosDataPool* ptr) { m_c = ptr; }
 
     unsigned int get_sprite_id() const { return m_sprite_id; }
@@ -203,6 +214,7 @@ protected:
     virtual void on_set_hover_id() {}
     virtual bool on_is_activable() const { return true; }
     virtual bool on_is_selectable() const { return true; }
+    virtual bool on_is_actionable() const { return false; }
     virtual CommonGizmosDataID on_get_requirements() const { return CommonGizmosDataID(0); }
     virtual void on_enable_grabber(unsigned int id) {}
     virtual void on_disable_grabber(unsigned int id) {}

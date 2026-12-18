@@ -2,9 +2,11 @@
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav
 ///|/
 ///|/ PrusaSlicer & SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
 #include "GCodeFormatter.hpp"
+
 #include <boost/spirit/include/karma.hpp>
 
 namespace Slic3r {
@@ -40,7 +42,7 @@ bool GCodeFormatter::emit_z(const double pt_z, std::string &old_z)
 }
 
 // return the de that isn't emmited as it's truncated
-double GCodeFormatter::emit_e(const std::string_view axis, double v)
+void GCodeFormatter::emit_e(const std::string_view axis, double v)
 {
     if (!axis.empty()) {
         // not gcfNoExtrusion
@@ -48,10 +50,11 @@ double GCodeFormatter::emit_e(const std::string_view axis, double v)
 #ifdef _DEBUG
         double written_e = atof(std::string(start_digit, this->ptr_err.ptr).c_str());
         assert(std::abs(v - written_e) < 0.000002);  // shoulde be already taken into account by m_tool->extrude
-        return v - written_e;
+        double delta_return = v - written_e;
+        if((delta_return < 0.00000001) & (delta_return > -0.00000001)) delta_return = 0;
+        assert(delta_return == 0 ); // should be already taken into account by tool->extrude
 #endif
     }
-    return 0;
 }
 
 char* GCodeFormatter::emit_axis(const char axis, const double value, size_t digits) {

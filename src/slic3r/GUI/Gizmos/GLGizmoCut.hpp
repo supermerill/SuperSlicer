@@ -1,19 +1,23 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GLGizmoCut_hpp_
 #define slic3r_GLGizmoCut_hpp_
 
-#include "GLGizmoBase.hpp"
-#include "slic3r/GUI/GLSelectionRectangle.hpp"
-#include "slic3r/GUI/GLModel.hpp"
-#include "slic3r/GUI/I18N.hpp"
-#include "libslic3r/TriangleMesh.hpp"
-#include "libslic3r/Model.hpp"
 #include "libslic3r/CutUtils.hpp"
-#include "imgui/imgui.h"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 
+#include "GLGizmoBase.hpp"
+#include "imgui/imgui.h"
+#include "slic3r/GUI/GLModel.hpp"
+#include "slic3r/GUI/GLSelectionRectangle.hpp"
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/MeshUtils.hpp"
 namespace Slic3r {
 
 enum class CutConnectorType : int;
@@ -180,7 +184,7 @@ class GLGizmoCut3D : public GLGizmoBase
         void render(const Vec3d* normal, GLModel& sphere_model);
         void toggle_selection(const Vec2d& mouse_pos);
         void turn_over_selection();
-        ModelObject* model_object() { return m_model.objects.front(); }
+        ModelObject* model_object() { return &m_model.objects().front(); }
         bool valid() const { return m_valid; }
         bool is_one_object() const;
         const std::vector<Part>& parts() const { return m_parts; }

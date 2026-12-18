@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, David Kocík @kocikdav, Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Filip Sykala @Jony01, Vojtěch Král @vojtechkral
 ///|/
 ///|/ ported from lib/Slic3r/GUI/Plater.pm:
@@ -13,32 +14,50 @@
 ///|/ Copyright (c) 2012 Sam Wong
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/*
+Plater connects model editing, slicing and export to the main GUI controls.
+It owns the editable scene and its UI configuration, schedules work through
+BackgroundSlicingProcess, and applies returned progress and preview results.
+The worker owns execution; the canvas and sidebar display its results rather
+than generating a second set of slicing geometry.
+
+An export action chooses how already-generated commands are delivered. Keep
+that action distinct from starting or invalidating slicing, so cancelling a
+destination dialog does not discard a usable preview or the user's scene.
+
+Plater coordinates model editing and background slicing/export. Sidebar
+controls display measured print totals, times and object/wipe-tower length
+and cost shares without owning core results. Export actions use cached provider
+text and removable-media suitability, leaving publication to the provider.
+*/
 #ifndef slic3r_Plater_hpp_
 #define slic3r_Plater_hpp_
 
+#include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
+
 #include <boost/filesystem/path.hpp>
 
 #include <wx/panel.h>
 
-#include "Selection.hpp"
-
 #include "libslic3r/enum_bitmask.hpp"
-#include "libslic3r/Preset.hpp"
-#include "libslic3r/BoundingBox.hpp"
-#include "libslic3r/GCode/GCodeProcessor.hpp"
-#include "Jobs/Job.hpp"
-#include "Jobs/Worker.hpp"
-#include "Search.hpp"
-#include "GUI_Preview.hpp"
-#include "ProjectDirtyStateManager.hpp"
-#include "wxExtensions.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_slicing_step.h"
+#include "libslic3r/Config/Preset.hpp"
 
+#include "GUI_Preview.hpp"
+#include "Search.hpp"
+#include "wxExtensions.hpp"
 class wxButton;
 class ScalableButton;
 class wxScrolledWindow;
+class wxArrayString;
 class wxString;
 
 namespace Slic3r {
@@ -50,7 +69,6 @@ class ModelInstance;
 class PrintBase;
 class Print;
 class SLAPrint;
-enum PrintObjectStep : uint8_t;
 enum SLAPrintObjectStep : uint8_t;
 enum class ConversionType : int;
 
@@ -61,6 +79,17 @@ namespace UndoRedo {
     enum class SnapshotType : unsigned char;
     struct Snapshot;
 }
+
+// for Plater::load_files
+enum class LoadFileOption : int {
+    LoadModel,
+    LoadConfig,
+    DontUpdateDirs,
+    ImperialUnits,
+    UnbakeTransformation
+};
+using LoadFileOptions = enum_bitmask<LoadFileOption>;
+ENABLE_ENUM_BITMASK_OPERATORS(LoadFileOption);
 
 namespace GUI {
 
@@ -73,9 +102,12 @@ class ObjectList;
 class GLCanvas3D;
 class Mouse3DController;
 class NotificationManager;
+class ProjectDirtyStateManager;
+class Selection;
 struct Camera;
 class GLToolbar;
 class PlaterPresetComboBox;
+class Worker;
 
 using t_optgroups = std::vector <std::shared_ptr<ConfigOptionsGroup>>;
 
@@ -94,7 +126,7 @@ public:
     ~Sidebar();
 
     void init_freq_params();
-    void init_filament_combo(PlaterPresetComboBox **combo, const int extr_idx);
+    void init_filament_combo(PlaterPresetComboBox **combo, extruder_index_t extr_idx);
     void remove_unused_filament_combos(const size_t current_extruder_count);
     void update_all_preset_comboboxes();
     void update_presets(Slic3r::Preset::Type preset_type);
@@ -122,6 +154,8 @@ public:
     void                    update_objects_list_extruder_column(size_t extruders_count);
     void                    show_info_sizer();
     void                    show_sliced_info_sizer(const bool show);
+    // Refresh measured sliced-print totals, times and visibility in the sidebar.
+    // Refresh measured print totals and object/wipe-tower details in the sidebar.
     void                    update_sliced_info_sizer();
     void                    enable_buttons(bool enable);
     void                    set_btn_label(const ActionButtonType btn_type, const wxString& label) const;
@@ -150,6 +184,7 @@ private:
     struct priv;
     std::unique_ptr<priv> p;
 };
+
 
 class Plater: public wxPanel
 {
@@ -188,8 +223,10 @@ public:
 
     bool new_project(std::string project_name = "");
     void load_project();
-    void load_project(const wxString& filename);
+    // Replace the plate with the project file's objects and settings. Record its path if objects loaded.
+    void load_project(const wxString& filename, bool unbake_trsf = false);
     void add_model(bool imperial_units = false);
+    void load_model_hueforge(const std::string& path = "");
     void import_zip_archive();
     void import_sl1_archive();
     void extract_config_from_project();
@@ -203,8 +240,8 @@ public:
     //std::vector<size_t> load_files(const std::vector<boost::filesystem::path>& input_files, bool load_model = true, bool load_config = true, bool update_dirs = true, bool imperial_units = false);
     // To be called when providing a list of files to the GUI slic3r on command line.
     //std::vector<size_t> load_files(const std::vector<std::string>& input_files, bool load_model = true, bool load_config = true, bool update_dirs = true, bool imperial_units = false);
-    std::vector<size_t> load_files(const std::vector<boost::filesystem::path>& input_files, bool load_model, bool load_config, bool update_dirs, bool imperial_units);
-    std::vector<size_t> load_files(const std::vector<std::string>& input_files,             bool load_model, bool load_config, bool update_dirs, bool imperial_units);
+    std::vector<size_t> load_files(const std::vector<boost::filesystem::path> &input_files, LoadFileOptions options);
+    std::vector<size_t> load_files(const std::vector<std::string> &input_files, LoadFileOptions options);
     // to be called on drag and drop
     bool load_files(const wxArrayString& filenames, bool delete_after_load = false);
     void notify_about_installed_presets();
@@ -297,10 +334,19 @@ public:
     void apply_cut_object_to_model(size_t init_obj_idx, const ModelObjectPtrs& cut_objects);
 
     std::string get_export_path();
+    // Schedule FFF export with a deferred destination or show the SLA save dialog, preferring removable media when requested.
     void export_gcode(bool prefer_removable);
+    // Open the compatible-exporter menu; a pick becomes the session choice, applies its queried action information and exports.
+    void show_gcode_exporter_menu();
+    // Forget the session exporter choice: the printer's gcode_exporter_plugin setting applies again.
+    void reset_gcode_exporter_choice();
     void export_platter();
     void export_stl_obj(std::string path, bool extended = false, bool selection_only = false);
     void export_amf();
+    // Save the plate as a 3MF and record its path on success. Ask for a path if none is given.
+    // Return false if no path is chosen, the user declines to save an empty plate, or the write fails.
+    // Also return false if the path does not end in .3mf, ignoring case.
+    // May ask whether to keep SVG sources and modify the model before writing.
     bool export_3mf(const boost::filesystem::path& output_path = boost::filesystem::path());
     void reload_from_disk();
     void replace_with_stl();
@@ -308,7 +354,7 @@ public:
     bool has_toolpaths_to_export() const;
     void export_toolpaths_to_obj() const;
     void reslice();
-    void reslice_FFF_until_step(PrintObjectStep step, const ModelObject &object, bool postpone_error_messages = false);
+    void reslice_FFF_until_step(slicing_step_t step, const ModelObject &object, bool postpone_error_messages = false);
     void reslice_SLA_until_step(SLAPrintObjectStep step, const ModelObject &object, bool postpone_error_messages = false);
 
     void clear_before_change_mesh(int obj_idx, const std::string &notification_msg);
@@ -317,6 +363,7 @@ public:
     void changed_object(ModelObject &object);
     void changed_object(int obj_idx);
     void changed_objects(const std::vector<size_t>& object_idxs);
+    void changed_all_objects();
     void schedule_background_process(bool schedule = true);
     bool is_background_process_update_scheduled() const;
     void suppress_background_process(const bool stop_background_process) ;
@@ -356,8 +403,13 @@ public:
     void update_menus();
     void show_action_buttons(const bool is_ready_to_slice) const;
     void show_action_buttons() const;
+    // Return whether the current exporter allows the removable-media action; SLA is always allowed.
+    bool supports_removable_media_export() const;
 
     wxString get_project_filename(const wxString& extension = wxEmptyString) const;
+    // Return the path recorded by a successful project open or save since the last reset,
+    // or an empty string if no path was recorded.
+    wxString get_project_file_path() const;
     void set_project_filename(const wxString& filename);
 
     bool is_export_gcode_scheduled() const;
@@ -368,16 +420,22 @@ public:
     GLCanvas3D* canvas3D();
     const GLCanvas3D * canvas3D() const;
     GLCanvas3D* get_current_canvas3D();
-    
+
     void arrange();
+    void orient();
     void arrange(Worker &w, bool selected);
 
     void set_current_canvas_as_dirty();
     void unbind_canvas_event_handlers();
     void reset_canvas_volumes();
+    // Ask the dialog of the export inputs, if the background export is showing one, to cancel. Returns false when there is
+    // none. Otherwise `after` is called (later, on the UI thread) once the dialog has returned: a window that owns the
+    // dialog must not be destroyed before. `closing` marks the closing of the application, `forced` one that cannot be refused (see BackgroundSlicingProcess::close_inputs_dialog).
+    bool close_export_inputs_dialog(std::function<void()> after, bool forced = false, bool closing = false);
 
     PrinterTechnology   printer_technology() const;
     const DynamicPrintConfig * config() const;
+    // Select the printer technology, reset cached export action information and update technology-specific UI.
     bool                set_printer_technology(PrinterTechnology printer_technology);
 
     void copy_selection_to_clipboard();
@@ -397,6 +455,7 @@ public:
     bool can_split_to_objects() const;
     bool can_split_to_volumes() const;
     bool can_arrange() const;
+    bool can_orient() const;
     bool can_layers_editing() const;
     bool can_paste_from_clipboard() const;
     bool can_copy_to_clipboard() const;
@@ -451,6 +510,9 @@ public:
     const NotificationManager * get_notification_manager() const;
 
     void init_notification_manager();
+    // Show the plugin messages queued while plugins were loading, once the main window is ready.
+    // They stay until closed, unlike the slicing notifications of later plugin messages.
+    void display_plugin_load_messages();
 
     void bring_instance_forward();
     

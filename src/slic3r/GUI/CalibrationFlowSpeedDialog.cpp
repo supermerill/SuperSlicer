@@ -1,23 +1,39 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "CalibrationFlowSpeedDialog.hpp"
-#include "I18N.hpp"
-#include "libslic3r/AppConfig.hpp"
-#include "libslic3r/LocalesUtils.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/Utils.hpp"
-#include "Jobs/ArrangeJob.hpp"
-#include "GLCanvas3D.hpp"
-#include "GUI.hpp"
-#include "GUI_ObjectList.hpp"
-#include "Plater.hpp"
-#include "Tab.hpp"
-#include <wx/scrolwin.h>
-#include <wx/display.h>
-#include <wx/file.h>
-#include "wxExtensions.hpp"
-#include "MsgDialog.hpp"
 
 #include <string>
 
+#include <wx/display.h>
+#include <wx/file.h>
+#include <wx/scrolwin.h>
+
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "GLCanvas3D.hpp"
+#include "GUI.hpp"
+#include "GUI_ObjectList.hpp"
+#include "I18N.hpp"
+#include "Jobs/ArrangeJob.hpp"
+#include "Jobs/Worker.hpp"
+#include "MsgDialog.hpp"
+#include "Plater.hpp"
+#include "Tab.hpp"
+#include "Widgets/ComboBox.hpp"
+#include "wxExtensions.hpp"
+/*
+Provides flow and speed calibration samples to the plater. Numeric ranges drive
+the sample settings; each object is configured to finish before the next starts.
+    CalibrationFlowSpeedDialog::create_geometry() -> prepare sample objects and settings
+        set_deserialize_strict() -> select By object; set_key_value() -> use a zero height step
+*/
 #if ENABLE_SCROLLABLE
 static wxSize get_screen_size(wxWindow* window)
 {
@@ -61,7 +77,7 @@ void CalibrationFlowSpeedDialog::create_buttons(wxStdDialogButtonSizer* buttons)
     if (max_vol_flow > 0) {
         float layer_height = print_config->option("layer_height")->get_float();
         float nz = printer_config->option("nozzle_diameter")->get_float(0);
-        layer_height = std::max(layer_height, float(print_config->get_abs_value("first_layer_height", nz)));
+        layer_height = std::max(layer_height, float(print_config->option("first_layer_height")->get_effective_value(nz)));
         float filament_max_overlap = filament_config->option("filament_max_overlap")->get_float();
         Flow  flow                 = Flow::new_from_config(FlowRole::frSolidInfill, *print_config, nz, layer_height,
                                           filament_max_overlap / 100.f, false);
@@ -190,7 +206,7 @@ std::tuple<float, float, Flow> CalibrationFlowSpeedDialog::get_cube_size(float o
     float max_height = print_config->option("extruder_clearance_height")->get_float();
     // multiple of layer height
     float layer_height = print_config->option("layer_height")->get_float();
-    layer_height = std::max(layer_height, float(print_config->get_abs_value("first_layer_height", nz)));
+    layer_height = std::max(layer_height, float(print_config->option("first_layer_height")->get_effective_value(nz)));
     max_height = int(max_height / layer_height) * layer_height;
 
     //compute flow
@@ -312,6 +328,8 @@ void CalibrationFlowSpeedDialog::create_geometry(
     float min_overlap, //0-100 %
     float max_overlap //0-100 %
     ) {
+    if (!require_plan_builder(true))
+        return;
 
     Plater* plat = this->main_frame->plater();
     Model& model = plat->model();
@@ -364,7 +382,8 @@ void CalibrationFlowSpeedDialog::create_geometry(
 
     /// --- main config, please modify object config when possible ---
     DynamicPrintConfig new_print_config = *print_config; //make a copy
-    new_print_config.set_key_value("complete_objects", new ConfigOptionBool(true));
+    new_print_config.set_deserialize_strict("print_plan_builder", "ordering.plan_builder.by_object");
+    new_print_config.set_key_value("complete_objects_step", new ConfigOptionFloat(0.));
     //if skirt, use only one
     //if (print_config->option<ConfigOptionInt>("skirts")->get_int() > 0 && print_config->option<ConfigOptionInt>("skirt_height")->get_int() > 0) {
     //    new_print_config.set_key_value("complete_objects_one_skirt", new ConfigOptionBool(true));
@@ -381,7 +400,7 @@ void CalibrationFlowSpeedDialog::create_geometry(
     /// --- custom config ---
     float nz = printer_config->option("nozzle_diameter")->get_float(0);
     float layer_height = print_config->option("layer_height")->get_float();
-    layer_height = std::max(layer_height, float(print_config->get_abs_value("first_layer_height", nz)));
+    layer_height = std::max(layer_height, float(print_config->option("first_layer_height")->get_effective_value(nz)));
     const float extrusion_mult = filament_config->option("extrusion_multiplier")->get_float(0);
     assert(objs_flow.size() == objs.size());
     assert(nb_steps == objs.size());
@@ -416,15 +435,16 @@ void CalibrationFlowSpeedDialog::create_geometry(
         objs[i]->config.set_key_value("first_layer_size_compensation", new ConfigOptionFloat(0));
 
         // no brim (but a skirt for primming)
-        objs[i]->config.set_key_value("brim_ears", new ConfigOptionBool(false));
+        if (PrintConfigDef::instance().get("brim_ears") != nullptr)
+            objs[i]->config.set_key_value("brim_ears", new ConfigOptionBool(false));
         objs[i]->config.set_key_value("brim_width", new ConfigOptionFloat(0));
 
         objs[i]->config.set_key_value("enforce_full_fill_volume", new ConfigOptionBool(true));
         objs[i]->config.set_key_value("solid_infill_every_layers", new ConfigOptionInt(1));
         objs[i]->config.set_key_value("layer_height", new ConfigOptionFloat(layer_height));
         objs[i]->config.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(layer_height, false));
-        objs[i]->config.set_key_value("solid_fill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
-        objs[i]->config.set_key_value("top_fill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
+        objs[i]->config.set_deserialize_strict("solid_fill_pattern", "rectilinear");
+        objs[i]->config.set_deserialize_strict("top_fill_pattern", "rectilinear");
         objs[i]->config.set_key_value("perimeter_generator", new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Classic));
         //disable ironing post-process
         objs[i]->config.set_key_value("ironing", new ConfigOptionBool(false));

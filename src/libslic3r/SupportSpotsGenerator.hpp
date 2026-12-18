@@ -1,19 +1,40 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Pavel Mikuš @Godrak
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef SRC_LIBSLIC3R_SUPPORTABLEISSUESSEARCH_HPP_
 #define SRC_LIBSLIC3R_SUPPORTABLEISSUESSEARCH_HPP_
 
-#include "Layer.hpp"
-#include "Line.hpp"
-#include "PrintBase.hpp"
-#include "PrintConfig.hpp"
-#include <boost/log/trivial.hpp>
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include <boost/log/trivial.hpp>
+
+#include "DataTreeFwd.hpp"
+#include "ExPolygon.hpp"
+#include "ExtrusionRole.hpp"
+#include "Config/FFFPrintConfig.hpp"
+#include "Line.hpp"
+
+/* Analyze support needs and stability from borrowed layer extrusion trees.
+   ObjectPart integrates stored planar paths using their effective inherited
+   widths. ExtrusionLine retains the role resolved during analysis, so later
+   external-perimeter tests need not query a source ancestor. The original tree
+   must outlive borrowed origin pointers and must not change during analysis.
+   Generated support points, line projections and integral accumulators are owned
+   results; malformed or unsupported geometry is handled by each analysis rule.
+*/
+
 namespace Slic3r {
+
+class ExtrusionEntity;
+class PrintTryCancel;
 
 namespace SupportSpotsGenerator {
 
@@ -182,15 +203,18 @@ class ExtrusionLine
 {
 public:
     ExtrusionLine();
-    ExtrusionLine(const Vec2f &a, const Vec2f &b, float len, const ExtrusionEntity *origin_entity);
+    // Keep the role resolved for this analysis, even when the source inherits attributes.
+    ExtrusionLine(const Vec2f &a, const Vec2f &b, float len, const ExtrusionEntity *origin_entity, ExtrusionRole origin_role);
     ExtrusionLine(const Vec2f &a, const Vec2f &b);
 
+    // Classify the resolved analysis role without querying a source ancestor.
     bool is_external_perimeter() const;
 
     Vec2f                  a;
     Vec2f                  b;
     float                  len;
     const ExtrusionEntity *origin_entity;
+    ExtrusionRole          origin_role = ExtrusionRole::None;
 
     std::optional<SupportSpotsGenerator::SupportPointCause> support_point_generated = {};
     float form_quality            = 1.0f;
@@ -225,8 +249,9 @@ public:
     float sticking_second_moment_of_area_covariance_accumulator{};
     bool  connected_to_bed = false;
 
+    // Integrate stored paths with their effective widths; roots are borrowed and unchanged.
     ObjectPart(
-        const std::vector<const ExtrusionEntityCollection*>& extrusion_collections,
+        const std::vector<const ExtrusionEntity*>& extrusion_collections,
         const bool connected_to_bed,
         const coordf_t print_head_z,
         const coordf_t layer_height,
@@ -256,8 +281,8 @@ using PartialObjects = std::vector<PartialObject>;
 // Both support points and partial objects are sorted from the lowest z to the highest
 std::tuple<SupportPoints, PartialObjects> full_search(const PrintObject *po, const PrintTryCancel& cancel_func, const Params &params);
 
-void estimate_supports_malformations(std::vector<SupportLayer *> &layers, float supports_flow_width, const Params &params);
-void estimate_malformations(std::vector<Layer *> &layers, const Params &params);
+void estimate_supports_malformations(LayerUPtrs &layers, float supports_flow_width, const Params &params);
+void estimate_malformations(LayerUPtrs &layers, const Params &params);
 
 
 // NOTE: the boolean marks if the issue is critical or not for now.

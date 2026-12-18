@@ -1,29 +1,30 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "MeshUtils.hpp"
 
-#include "libslic3r/Tesselate.hpp"
-#include "libslic3r/TriangleMesh.hpp"
-#include "libslic3r/TriangleMeshSlicer.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/CSGMesh/SliceCSGMesh.hpp"
-
-#include "slic3r/GUI/GUI_App.hpp"
-#include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/Camera.hpp"
-#include "slic3r/GUI/CameraUtils.hpp"
-
+#include <cstdint>
 
 #include <GL/glew.h>
 
 #include <igl/unproject.h>
 
-#include <cstdint>
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/CSGMesh/SliceCSGMesh.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
 
-
+#include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/CameraUtils.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/Plater.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -191,8 +192,8 @@ std::vector<Vec3d> MeshClipper::point_per_contour() const
         Vec2d p;
         size_t i = 1;
         while (i < isl.expoly.contour.size()) {
-            const Vec2d& a = unscale(isl.expoly.contour.points[i-1]);
-            const Vec2d& b = unscale(isl.expoly.contour.points[i]);
+            const Vec2d& a = unscale_p(isl.expoly.contour.points[i-1]);
+            const Vec2d& b = unscale_p(isl.expoly.contour.points[i]);
             Vec2d n = (b-a).normalized();
             std::swap(n.x(), n.y());
             n.x() = -1 * n.x();
@@ -211,7 +212,7 @@ std::vector<Vec3d> MeshClipper::point_per_contour() const
         }
         // If the above failed, just return the centroid, regardless of whether
         // it is inside the contour or in a hole (we must return something).
-        Vec2d c = done ? p : unscale(isl.expoly.contour.centroid());
+        Vec2d c = done ? p : unscale_p(isl.expoly.contour.centroid());
         out.emplace_back(m_result->trafo * Vec3d(c.x(), c.y(), 0.));
     }
     return out;
@@ -302,11 +303,11 @@ void MeshClipper::recalculate_triangles()
 #ifdef CLIPPERLIB_INT32
             const coord_t size = (std::numeric_limits<coord_t>::max()/2 - scale_(std::max(std::abs(e * a), std::abs(e * b)))) / 4;
 #else
-            const coord_t size = (ClipperLib::hiRange/2 - scale_(std::max(std::abs(e * a), std::abs(e * b)))) / 4;
+            const coord_t size = (ClipperLib::hiRange/2 - scale_i(std::max(std::abs(e * a), std::abs(e * b)))) / 4;
 #endif
             Polygons ep {Polygon({Point(-size, coord_t(0)), Point(size, coord_t(0)), Point(size, 2*size), Point(-size, 2*size)})};
             ep.front().rotate(angle);
-            ep.front().translate(scale_(-e * a), scale_(-e * b));
+            ep.front().translate(Vector(scale_i(-e * a), scale_i(-e * b)));
             expolys = diff_ex(expolys, ep);
         }
     }
@@ -375,7 +376,7 @@ void MeshClipper::recalculate_triangles()
                 exp_copy.scale(extra_scale);
             exp_copy.scale(scale_x, scale_y);
 
-            ExPolygons expolys_exp = offset_ex(exp_copy, scale_(m_contour_width));
+            ExPolygons expolys_exp = offset_ex(exp_copy, scale_d(m_contour_width));
             expolys_exp = diff_ex(expolys_exp, ExPolygons({exp_copy}));
 
             for (ExPolygon& e : expolys_exp) {
@@ -408,7 +409,7 @@ void MeshClipper::recalculate_triangles()
         isl.expoly_bb = get_extents(isl.expoly);
 
         Point centroid_scaled = isl.expoly.contour.centroid();
-        Vec3d centroid_world = m_result->trafo * Vec3d(unscale(centroid_scaled).x(), unscale(centroid_scaled).y(), 0.);
+        Vec3d centroid_world = m_result->trafo * Vec3d(unscale_p(centroid_scaled).x(), unscale_p(centroid_scaled).y(), 0.);
         isl.hash = isl.expoly.contour.size() + size_t(std::abs(100.*centroid_world.x())) + size_t(std::abs(100.*centroid_world.y())) + size_t(std::abs(100.*centroid_world.z()));
     }
 

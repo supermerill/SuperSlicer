@@ -1,12 +1,18 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "LabelObjects.hpp"
+
+#include <regex>
 
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
 #include "libslic3r/TriangleMeshSlicer.hpp"
-
-#include <regex>
 
 namespace Slic3r::GCode {
 
@@ -44,31 +50,38 @@ Polygon instance_outline(const PrintInstance* pi)
 void LabelObjects::init(const Print& print)
 {
     m_label_objects_style = print.config().gcode_label_objects;
-    m_flavor = print.config().gcode_flavor;
+    m_flavor = gcode_flavor(print.full_print_config());
 
     if (m_label_objects_style == LabelObjectsStyle::Disabled)
         return;
 
-    std::map<const ModelObject*, std::vector<const PrintInstance*>> model_object_to_print_instances;
+    std::vector<std::pair<const ModelObject*, std::vector<const PrintInstance*>>> model_object_to_print_instances;
 
     // Iterate over all PrintObjects and their PrintInstances, collect PrintInstances which
     // belong to the same ModelObject.
-    for (const PrintObject* po : print.objects())
-        for (const PrintInstance& pi : po->instances())
-            model_object_to_print_instances[pi.model_instance->get_object()].emplace_back(&pi);
-    
+    for (const PrintObject &po : print.objects()) {
+        model_object_to_print_instances.push_back(
+            std::pair<const ModelObject *, std::vector<const PrintInstance *>>(po.model_object(), {}));
+        for (const PrintInstance &pi : po.instances()) {
+            model_object_to_print_instances.back().second.emplace_back(&pi);
+        }
+    }
+
     // Now go through the map, assign a unique_id to each of the PrintInstances and get the indices of the
     // respective ModelObject and ModelInstance so we can use them in the tags. This will maintain
     // indices even in case that some instances are rotated (those end up in different PrintObjects)
     // or when some are out of bed (these ModelInstances have no corresponding PrintInstances).
     std::regex pattern("[^\\w]+", std::regex_constants::ECMAScript);
     int unique_id = 0;
-    for (const auto& [model_object, print_instances] : model_object_to_print_instances) {
-        const ModelObjectPtrs& model_objects = model_object->get_model()->objects;
-        int object_id = int(std::find(model_objects.begin(), model_objects.end(), model_object) - model_objects.begin());
+    for (size_t object_id = 0; object_id < model_object_to_print_instances.size(); object_id++) {
+        const ModelObject *model_object = model_object_to_print_instances[object_id].first;
+        const auto &print_instances = model_object_to_print_instances[object_id].second;
+        const ModelObjectPtrs &model_objects = model_object->get_model()->object_ptrs();
         bool object_has_more_instances = print_instances.size() > 1u;
-        for (const PrintInstance* const pi : print_instances) {
-            int instance_id = int(std::find(model_object->instances.begin(), model_object->instances.end(), pi->model_instance) - model_object->instances.begin());
+        for (const PrintInstance *const pi : print_instances) {
+            int instance_id = int(
+                std::find(model_object->instances.begin(), model_object->instances.end(), pi->model_instance) -
+                model_object->instances.begin());
 
             // Now compose the name of the object and define whether indexing is 0 or 1-based.
             // name only composed of alphanumeric & '_'.
@@ -77,18 +90,18 @@ void LabelObjects::init(const Print& print)
             if (m_label_objects_style == LabelObjectsStyle::Firmware) {
                 // use one-based indexing for objects and instances so indices match what we see in PrusaSlicer.
                 if (object_has_more_instances)
-                    name += " (Instance " + std::to_string(instance_id+1) + ")";
-            }
-            else if (m_label_objects_style != LabelObjectsStyle::Disabled) {
+                    name += " (Instance " + std::to_string(instance_id + 1) + ")";
+            } else if (m_label_objects_style != LabelObjectsStyle::Disabled) {
                 // use zero-based indexing for objects and instances, as we always have done
-                name += " id:" + std::to_string(object_id) + " copy " + std::to_string(instance_id); 
+                name += " id:" + std::to_string(object_id) + " copy " + std::to_string(instance_id);
             }
             if (m_flavor == gcfKlipper) {
                 const std::string banned = "\b\t\n\v\f\r \"#%&\'*-./:;<>\\";
-                std::replace_if(name.begin(), name.end(), [&banned](char c) { return banned.find(c) != std::string::npos; }, '_');
+                std::replace_if(
+                    name.begin(), name.end(), [&banned](char c) { return banned.find(c) != std::string::npos; }, '_');
             }
 
-            m_label_data.emplace(pi, LabelData{name, unique_id, obj_name, object_id, instance_id});
+            m_label_data.emplace(pi, LabelData{name, unique_id, obj_name, int(object_id), instance_id});
             ++unique_id;
         }
     }
@@ -133,10 +146,10 @@ std::string LabelObjects::all_objects_header(BoundingBoxf3 &global_bounding_box,
             //start EXCLUDE_OBJECT_DEFINE line with name
             out.append("EXCLUDE_OBJECT_DEFINE NAME='").append(label.unique_name).append("'");
             // add centroid of object.
-            std::snprintf(buffer, sizeof(buffer) - 1, " CENTER=%.3f,%.3f", unscale<float>(center[0]), unscale<float>(center[1]));
+            std::snprintf(buffer, sizeof(buffer) - 1, " CENTER=%.3f,%.3f", (float)unscaled(center[0]), (float)unscaled(center[1]));
             out.append(buffer).append(" POLYGON=[");
             for (const Point& point : outline) {
-                std::snprintf(buffer, sizeof(buffer) - 1, "[%.3f,%.3f],", unscale<float>(point[0]), unscale<float>(point[1]));
+                std::snprintf(buffer, sizeof(buffer) - 1, "[%.3f,%.3f],", (float)unscaled(point[0]), (float)unscaled(point[1]));
                 out += buffer;
             }
             out.pop_back(); //remove last ','
@@ -153,7 +166,7 @@ std::string LabelObjects::all_objects_header(BoundingBoxf3 &global_bounding_box,
             .append(",\"id\":\"").append(std::to_string(label.unique_id)).append("\"")
             .append(",\"object_id\":").append(std::to_string(label.unique_id))
             .append(",\"copy\":").append(std::to_string(label.copy_id));
-        std::snprintf(buffer, sizeof(buffer) - 1, "%.3f,%.3f,%.3f", unscale<float>(center[0]), unscale<float>(center[1]), 0.f);
+        std::snprintf(buffer, sizeof(buffer) - 1, "%.3f,%.3f,%.3f", (float)unscaled(center[0]), (float)unscaled(center[1]), 0.f);
         out.append(",\"object_center\":[").append(buffer).append("]");
         std::snprintf(buffer, sizeof(buffer) - 1, "%.3f,%.3f,%.3f",bounding_box.center().x(), bounding_box.center().y(), bounding_box.center().z());
         out.append(",\"boundingbox_center\":[").append(buffer).append("]");
@@ -163,7 +176,7 @@ std::string LabelObjects::all_objects_header(BoundingBoxf3 &global_bounding_box,
         out.append(",\"scale\":[").append(buffer).append("]");
         out.append(",\"outline\":[");
         for (const Point& point : outline) {
-            std::snprintf(buffer, sizeof(buffer) - 1, "[%.3f,%.3f],", unscale<float>(point[0]), unscale<float>(point[1]));
+            std::snprintf(buffer, sizeof(buffer) - 1, "[%.3f,%.3f],", (float)unscaled(point[0]), (float)unscaled(point[1]));
             out += buffer;
         }
         out.pop_back(); //remove last ','
@@ -188,7 +201,7 @@ std::string LabelObjects::all_objects_header(BoundingBoxf3 &global_bounding_box,
         out.append(",\"boundingbox_size\":[").append(buffer).append("]");
         out.append(",\"outline\":[");
         for (const Point &point : global_outline) {
-            std::snprintf(buffer, sizeof(buffer) - 1, "[%.3f,%.3f],", unscale<float>(point[0]), unscale<float>(point[1]));
+            std::snprintf(buffer, sizeof(buffer) - 1, "[%.3f,%.3f],", (float)unscaled(point[0]), (float)unscaled(point[1]));
             out += buffer;
         }
         out.pop_back(); // remove last ','
@@ -250,6 +263,60 @@ std::string LabelObjects::stop_object(const PrintInstance& print_instance) const
     return out;
 }
 
+
+int LabelObjects::get_object_id(const PrintObject &object) const {
+    assert(!object.instances().empty());
+    const PrintInstance &print_instance = object.instances().front();
+    assert(m_label_data.find(&print_instance) != m_label_data.end());
+    auto it = m_label_data.find(&print_instance);
+    if (it != m_label_data.end()) {
+        const LabelData &label = m_label_data.at(&print_instance);
+        return label.object_id;
+    }
+    return -1;
+}
+
+std::string LabelObjects::get_object_name(const PrintObject &object) const {
+    assert(!object.instances().empty());
+    const PrintInstance &print_instance = object.instances().front();
+    assert(m_label_data.find(&print_instance) != m_label_data.end());
+    auto it = m_label_data.find(&print_instance);
+    if (it != m_label_data.end()) {
+        const LabelData &label = m_label_data.at(&print_instance);
+        return label.object_name;
+    }
+    return "";
+}
+
+int LabelObjects::get_unique_id(const PrintInstance &print_instance) const {
+    assert(m_label_data.find(&print_instance) != m_label_data.end());
+    auto it = m_label_data.find(&print_instance);
+    if (it != m_label_data.end()) {
+        const LabelData &label = m_label_data.at(&print_instance);
+        return label.unique_id;
+    }
+    return -1;
+}
+
+int LabelObjects::get_copy_id(const PrintInstance &print_instance) const {
+    assert(m_label_data.find(&print_instance) != m_label_data.end());
+    auto it = m_label_data.find(&print_instance);
+    if (it != m_label_data.end()) {
+        const LabelData &label = m_label_data.at(&print_instance);
+        return label.copy_id;
+    }
+    return -1;
+}
+
+std::string LabelObjects::get_unique_name(const PrintInstance &print_instance) const {
+    assert(m_label_data.find(&print_instance) != m_label_data.end());
+    auto it = m_label_data.find(&print_instance);
+    if (it != m_label_data.end()) {
+        const LabelData &label = m_label_data.at(&print_instance);
+        return label.unique_name;
+    }
+    return "";
+}
 
 
 } // namespace Slic3r::GCode

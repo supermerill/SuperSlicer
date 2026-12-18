@@ -8,7 +8,13 @@
 #/|/
 #/|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #/|/
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.21)
+# 3.21 is the first version that passes C_STANDARD 11 to MSVC (tests/plugins). The policies stay those of 3.13, so raising the
+# minimum version does not change the build.
+cmake_policy(VERSION 3.13)
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version" FORCE)
+endif()
 project(Slic3r)
 
 if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/version.date.inc")
@@ -21,12 +27,74 @@ include(GNUInstallDirs)
 include(CMakeDependentOption)
 
 set(SLIC3R_RESOURCES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/resources")
-file(TO_NATIVE_PATH "${SLIC3R_RESOURCES_DIR}" SLIC3R_RESOURCES_DIR_WIN)
+if (WIN32 AND CMAKE_CONFIGURATION_TYPES)
+    set(SLIC3R_BUILD_RESOURCES_DIR "${CMAKE_BINARY_DIR}/src/$<CONFIG>/resources")
+elseif (WIN32)
+    set(SLIC3R_BUILD_RESOURCES_DIR "${CMAKE_BINARY_DIR}/src/resources")
+elseif (CMAKE_CONFIGURATION_TYPES)
+    if (APPLE)
+        set(SLIC3R_BUILD_RESOURCES_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>/Resources")
+    else()
+        set(SLIC3R_BUILD_RESOURCES_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>/resources")
+    endif()
+else ()
+    set(SLIC3R_BUILD_RESOURCES_DIR "${CMAKE_BINARY_DIR}/resources")
+endif ()
 
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   message(STATUS "No build type selected, default to Release")
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (default Release)" FORCE)
 endif()
+
+# Keep build information in the generated version header. The build type is
+# also passed as a generator expression because Visual Studio selects it at
+# build time, after configure_file() has run.
+if (CMAKE_BUILD_TYPE)
+    set(SLIC3R_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+else()
+    set(SLIC3R_BUILD_TYPE "Unknown")
+endif()
+
+if (WIN32)
+    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(SLIC3R_PLATFORM "win64")
+    else()
+        set(SLIC3R_PLATFORM "win32")
+    endif()
+elseif (APPLE)
+    set(_slic3r_apple_architectures "${CMAKE_OSX_ARCHITECTURES}")
+    if (NOT _slic3r_apple_architectures)
+        set(_slic3r_apple_architectures "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    if (_slic3r_apple_architectures MATCHES "arm64" AND _slic3r_apple_architectures MATCHES "x86_64")
+        set(SLIC3R_PLATFORM "mac universal")
+    elseif (_slic3r_apple_architectures MATCHES "arm64|aarch64")
+        set(SLIC3R_PLATFORM "mac arm")
+    elseif (_slic3r_apple_architectures MATCHES "x86_64|amd64")
+        set(SLIC3R_PLATFORM "mac x64")
+    else()
+        set(SLIC3R_PLATFORM "mac")
+    endif()
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}" _slic3r_platform_name)
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _slic3r_architecture)
+    if (NOT _slic3r_platform_name)
+        set(_slic3r_platform_name "unknown")
+    endif()
+    if (_slic3r_architecture MATCHES "^(x86_64|amd64)$")
+        set(SLIC3R_PLATFORM "${_slic3r_platform_name} x64")
+    elseif (_slic3r_architecture MATCHES "^(aarch64|arm64)$")
+        set(SLIC3R_PLATFORM "${_slic3r_platform_name} arm64")
+    elseif (_slic3r_architecture MATCHES "^arm")
+        set(SLIC3R_PLATFORM "${_slic3r_platform_name} arm")
+    elseif (_slic3r_architecture)
+        set(SLIC3R_PLATFORM "${_slic3r_platform_name} ${_slic3r_architecture}")
+    else()
+        set(SLIC3R_PLATFORM "${_slic3r_platform_name}")
+    endif()
+endif()
+
+add_compile_definitions("SLIC3R_BUILD_TYPE=\"$<CONFIG>\"")
 
 if(DEFINED ENV{SLIC3R_STATIC})
         set(SLIC3R_STATIC_INITIAL $ENV{SLIC3R_STATIC})
@@ -55,6 +123,7 @@ option(SLIC3R_MSVC_COMPILE_PARALLEL "Compile on Visual Studio in parallel" 1)
 option(SLIC3R_MSVC_PDB          "Generate PDB files on MSVC in Release mode" 1)
 option(SLIC3R_ASAN              "Enable ASan on Clang and GCC" 0)
 option(SLIC3R_UBSAN             "Enable UBSan on Clang and GCC" 0)
+option(SLIC3R_STRICT_FREEZE     "Diagnose and cancel forbidden data-tree edits in all configurations" OFF)
 option(SLIC3R_ENABLE_FORMAT_STEP "Enable compilation of STEP file support" ON)
 # If SLIC3R_FHS is 1 -> SLIC3R_DESKTOP_INTEGRATION is always 0, othrewise variable.
 CMAKE_DEPENDENT_OPTION(SLIC3R_DESKTOP_INTEGRATION "Allow perfoming desktop integration during runtime" 1 "NOT SLIC3R_FHS" 0)
@@ -74,6 +143,7 @@ if (SLIC3R_STATIC)
 endif ()
 
 # Dependency build management
+option(SLIC3R_BUILD_REST_SERVER "Build the REST server mode and its standalone executables" OFF)
 option(${PROJECT_NAME}_BUILD_DEPS "Build dependencies before the project" OFF)
 option(${PROJECT_NAME}_DEPS_OUTPUT_QUIET "Don't print build output for dependencies" OFF)
 set(${PROJECT_NAME}_DEPS_PRESET "default" CACHE STRING "Preset of the dependencies when ${PROJECT_NAME}_BUILD_DEPS is ON")
@@ -134,8 +204,8 @@ if (MSVC)
     endif ()
     # /bigobj (Increase Number of Sections in .Obj file)
     # error C3859: virtual memory range for PCH exceeded; please recompile with a command line option of '-Zm90' or greater
-    # Generate symbols at every build target, even for the release.
-    add_compile_options(-bigobj -Zm520 /Zi)
+    # Keep debug information in the two configurations intended for debugging.
+    add_compile_options(-bigobj -Zm520 "$<$<CONFIG:Debug,RelWithDebInfo>:/Zi>")
     # Disable STL4007: Many result_type typedefs and all argument_type, first_argument_type, and second_argument_type typedefs are deprecated in C++17.
     #FIXME Remove this line after eigen library adapts to the new C++17 adaptor rules.
     add_compile_options(-D_SILENCE_CXX17_ADAPTOR_TYPEDEFS_DEPRECATION_WARNING)
@@ -234,10 +304,9 @@ endif()
 if (APPLE)
     add_compile_options(-D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION)
     message("OS X SDK Path: ${CMAKE_OSX_SYSROOT}")
-    if (CMAKE_OSX_DEPLOYMENT_TARGET)
-        message("OS X Deployment Target: ${CMAKE_OSX_DEPLOYMENT_TARGET}")
-    else ()
-        message("OS X Deployment Target: (default)")
+    option(SLIC3R_MACOS_DISTRIBUTION "Build the macOS distribution without Python plugins" OFF)
+    if (SLIC3R_MACOS_DISTRIBUTION AND NOT CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "15.0")
+        message(FATAL_ERROR "The macOS distribution requires deployment target 15.0")
     endif ()
 endif ()
 
@@ -671,11 +740,11 @@ endif()
 
 # Resources install target, configure fhs.hpp on UNIX
 if (WIN32)
-    install(DIRECTORY "${SLIC3R_RESOURCES_DIR}/" DESTINATION "${CMAKE_INSTALL_PREFIX}/resources")
+    install(DIRECTORY "${SLIC3R_BUILD_RESOURCES_DIR}/" DESTINATION "resources")
 elseif (SLIC3R_FHS)
     # CMAKE_INSTALL_FULL_DATAROOTDIR: read-only architecture-independent data root (share)
     set(SLIC3R_FHS_RESOURCES "${CMAKE_INSTALL_FULL_DATAROOTDIR}/${SLIC3R_APP_KEY}")
-    install(DIRECTORY ${SLIC3R_RESOURCES_DIR}/ DESTINATION ${SLIC3R_FHS_RESOURCES}
+    install(DIRECTORY ${SLIC3R_BUILD_RESOURCES_DIR}/ DESTINATION ${SLIC3R_FHS_RESOURCES}
         PATTERN "*/udev" EXCLUDE
     )
     configure_file(${LIBDIR}/platform/unix/Slic3r.desktop.in ${LIBDIR_BIN}/${SLIC3R_APP_KEY}.desktop @ONLY)
@@ -694,9 +763,14 @@ elseif (SLIC3R_FHS)
 else ()
     configure_file(${LIBDIR}/platform/unix/Slic3r.desktop.in ${LIBDIR_BIN}/${SLIC3R_APP_KEY}.desktop @ONLY)
     configure_file(${LIBDIR}/platform/unix/Gcodeviewer.desktop.in ${LIBDIR_BIN}/${SLIC3R_APP_KEY}-Gcodeviewer.desktop @ONLY)
-    install(FILES ${LIBDIR_BIN}/${SLIC3R_APP_KEY}.desktop DESTINATION ${CMAKE_INSTALL_PREFIX}/resources/applications)
-    install(FILES ${LIBDIR_BIN}/${SLIC3R_APP_KEY}-Gcodeviewer.desktop DESTINATION ${CMAKE_INSTALL_PREFIX}/resources/applications)
-    install(DIRECTORY "${SLIC3R_RESOURCES_DIR}/" DESTINATION "${CMAKE_INSTALL_PREFIX}/resources")
+    if (APPLE AND CMAKE_CONFIGURATION_TYPES)
+        set(_installed_resources "${CMAKE_INSTALL_PREFIX}/Resources")
+    else()
+        set(_installed_resources "${CMAKE_INSTALL_PREFIX}/resources")
+    endif()
+    install(FILES ${LIBDIR_BIN}/${SLIC3R_APP_KEY}.desktop DESTINATION "${_installed_resources}/applications")
+    install(FILES ${LIBDIR_BIN}/${SLIC3R_APP_KEY}-Gcodeviewer.desktop DESTINATION "${_installed_resources}/applications")
+    install(DIRECTORY "${SLIC3R_BUILD_RESOURCES_DIR}/" DESTINATION "${_installed_resources}")
 endif ()
 
 configure_file(${LIBDIR}/platform/unix/fhs.hpp.in ${LIBDIR_BIN}/platform/unix/fhs.hpp)
@@ -729,4 +803,3 @@ if (NOT WIN32)
 endif()
 
 include(CPack)
-

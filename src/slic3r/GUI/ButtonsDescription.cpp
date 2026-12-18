@@ -1,21 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "ButtonsDescription.hpp"
-#include <wx/sizer.h>
-#include <wx/string.h>
-#include <wx/stattext.h>
-#include <wx/statbmp.h>
-#include <wx/clrpicker.h>
 
+#include "ButtonsDescription.hpp"
+
+#include <wx/clrpicker.h>
+#include <wx/sizer.h>
+#include <wx/statbmp.h>
+#include <wx/stattext.h>
+#include <wx/string.h>
+
+#include "BitmapCache.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "I18N.hpp"
 #include "OptionsGroup.hpp"
 #include "wxExtensions.hpp"
-#include "BitmapCache.hpp"
-
 namespace Slic3r {
 namespace GUI {
 
@@ -257,15 +260,18 @@ Dialog::Dialog(wxWindow* parent, const std::vector<ButtonEntry> &entries) :
 #endif
 	//check if we have enough colour picker
 	std::vector<std::pair<wxColourPickerCtrl**, AppConfig::Tag>> clr_pickers_2_color;
-    for (AppConfig::Tag &tag : get_app_config()->tags()) {
-		//create nullptr if not present yet
-		if(tags.find(tag.tag) == tags.end())
-			tags[tag.tag] = nullptr;
-	}
-	//now tags is fixed for the end of this method
-    for (AppConfig::Tag &tag : get_app_config()->tags()) {
-		clr_pickers_2_color.emplace_back(&tags[tag.tag], tag);
-	}
+    {
+        std::lock_guard<std::recursive_mutex> lk(get_app_config()->config_lock);
+        for (const AppConfig::Tag &tag : get_app_config()->tags()) {
+            //create nullptr if not present yet
+            if(tags.find(tag.tag) == tags.end())
+                tags[tag.tag] = nullptr;
+        }
+        //now tags is fixed for the end of this method
+        for (const AppConfig::Tag &tag : get_app_config()->tags()) {
+            clr_pickers_2_color.emplace_back(&tags[tag.tag], tag);
+        }
+    }
 
 	wxSizer* mode_sizer = new wxBoxSizer(wxVERTICAL);
 	GUI_Descriptions::FillSizerWithModeColorDescriptions(mode_sizer, this, clr_pickers_2_color);
@@ -296,5 +302,5 @@ Dialog::Dialog(wxWindow* parent, const std::vector<ButtonEntry> &entries) :
 
 } // GUI_Descriptions
 } // GUI
-} // Slic3r
 
+} // Slic3r

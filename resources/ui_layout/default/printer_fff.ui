@@ -41,6 +41,9 @@ group:silent_mode_event:filename_format_event:Firmware
 	end_line
 	line:G2/G3 generation
 		setting:arc_fitting
+		setting:arc_fitting_ignore_holes
+	end_line
+	line:G2/G3 Resolution
 		setting:arc_fitting_resolution
 		setting:arc_fitting_tolerance
 	end_line
@@ -61,12 +64,11 @@ group:Thumbnails
 		setting:id$0:label$Small:thumbnails
 		setting:id$1:label$Big:thumbnails
 	end_line
-	line:Color override
-		setting:label$:sidetext_width$1:thumbnails_custom_color
+	line:Thumbnail colors
+		setting:label$:thumbnail_color_mode
 		setting:label$:label_width$1:thumbnails_color
 	end_line
 	line:Thumbnail options
-		setting:thumbnails_format
 		setting:thumbnails_with_bed
 		setting:thumbnails_tag_format
 		setting:thumbnails_end_file
@@ -93,6 +95,9 @@ group:no_title:edit_gcode:validate_gcode:After layer change G-code
 group:no_title:edit_gcode:validate_gcode:Tool change G-code
 	setting:is_gcode:full_width:height$9:toolchange_gcode
 group:no_title:edit_gcode:validate_gcode:Between objects G-code (for sequential printing)
+	line:
+		setting:between_objects_gcode_before_move
+	end_line
 	setting:is_gcode:full_width:height$9:between_objects_gcode
 group:no_title:edit_gcode:validate_gcode:Between extrusion role change G-code
 	setting:is_gcode:full_width:height$9:feature_gcode

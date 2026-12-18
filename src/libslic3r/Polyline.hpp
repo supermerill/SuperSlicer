@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Tomáš Mészáros @tamasmeszaros, Pavel Mikuš @Godrak, Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) Slic3r 2013 - 2016 Alessandro Ranellucci @alranel
 ///|/
@@ -7,24 +8,37 @@
 ///|/ Copyright (c) 2012 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_Polyline_hpp_
 #define slic3r_Polyline_hpp_
 
-#include "libslic3r.h"
-#include "Geometry/ArcFitter.hpp"
-#include "Geometry/ArcWelder.hpp"
-#include "Line.hpp"
-#include "MultiPoint.hpp"
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "ContainerUtils.hpp"
+#include "Geometry/ArcFitter.hpp"
+#include "Geometry/ArcWelder.hpp"
+#include "libslic3r.h"
+#include "Line.hpp"
+#include "MultiPoint.hpp"
+#include "Point.hpp"
+
+/*
+Polyline types store scaled points and expose geometry operations. ArcPolyline
+also retains segment radii and optional point Z offsets; translating its points
+preserves arc geometry and permits a single point used as a deposit position.
+Distance splitting creates two owned paths with interpolated Z at their common
+cut point. Short XY segments remain when their endpoints differ in Z.
+*/
 namespace Slic3r {
 
 class Polyline;
 class ThickPolyline;
 //class PolylineOrArc;
 class ArcPolyline;
+namespace ApiInternal { struct ArcPolylineAccess; }
 typedef std::vector<Polyline> Polylines;
 typedef std::vector<ThickPolyline> ThickPolylines;
 //typedef std::vector<PolylineOrArc> PolylinesOrArcs;
@@ -53,11 +67,17 @@ public:
 
     void append(const Point& point) { this->points.push_back(point); }
     void append(const Points& src) { this->append(src.begin(), src.end()); }
-    void append(const Points::const_iterator& begin, const Points::const_iterator& end) { this->points.insert(this->points.end(), begin, end); }
+    void append(const Points::const_iterator &begin, const Points::const_iterator &end) {
+        assert(!begin->coincides_with_epsilon(this->back()));
+        this->points.insert(this->points.end(), begin, end);
+    }
     void append(Points &&src)
     {
         if (this->points.empty()) {
             this->points = std::move(src);
+        } else if (this->back().coincides_with_epsilon(src.front())) {
+            this->points.insert(this->points.end(), src.begin() + 1, src.end());
+            src.clear();
         } else {
             this->points.insert(this->points.end(), src.begin(), src.end());
             src.clear();
@@ -65,7 +85,8 @@ public:
     }
     void append(const Polyline& src)
     {
-        points.insert(points.end(), src.points.begin(), src.points.end());
+        assert(this->empty() || this->back().coincides_with_epsilon(src.front()));
+        points.insert(points.end(), src.points.begin() + 1, src.points.end());
     }
 
     void append(Polyline&& src)
@@ -73,7 +94,8 @@ public:
         if (this->points.empty()) {
             this->points = std::move(src.points);
         } else {
-            this->points.insert(this->points.end(), src.points.begin(), src.points.end());
+            assert(this->back().coincides_with_epsilon(src.front()));
+            this->points.insert(this->points.end(), src.points.begin() + 1, src.points.end());
             src.points.clear();
         }
     }
@@ -86,16 +108,19 @@ public:
     const Point& leftmost_point() const;
     Lines lines() const;
 
-    void clip_end(coordf_t distance);
-    void clip_start(coordf_t distance);
-    void extend_end(coordf_t distance);
-    void extend_start(coordf_t distance);
-    Points equally_spaced_points(coordf_t distance) const;
+    void clip_end(distf_t distance);
+    void clip_start(distf_t distance);
+    void extend_end(distf_t distance);
+    void extend_start(distf_t distance);
+    Points equally_spaced_points(distf_t distance) const;
     void simplify(coordf_t tolerance);
 //    template <class T> void simplify_by_visibility(const T &area);
     void split_at(const Point &point, Polyline* p1, Polyline* p2) const;
+    // reduce the length of this polyline at dist. return the rest after the distance.
+    Polyline split_at(distf_t dist);
     bool is_straight() const;
-    bool is_closed() const { return this->points.front() == this->points.back(); }
+    bool is_closed() const { return this->points.size() > 2 && this->points.front() == this->points.back(); }
+    bool is_polyline() const override { return true; }; // reflection
 
     using iterator = Points::iterator;
     using const_iterator = Points::const_iterator;
@@ -107,6 +132,8 @@ public:
 extern BoundingBox get_extents(const Polyline& polyline);
 extern BoundingBox get_extents(const Polylines& polylines);
 
+Polyline reverse_polyline(const Polyline &polyline);
+
 // Return True when erase some otherwise False.
 bool remove_same_neighbor(Polyline &polyline);
 bool remove_same_neighbor(Polylines &polylines);
@@ -115,72 +142,14 @@ void ensure_valid(Polylines &polylines, coord_t resolution = SCALED_EPSILON);
 Polylines ensure_valid(Polylines &&polylines, coord_t resolution = SCALED_EPSILON);
 void ensure_valid(Polyline &polyline, coord_t resolution = SCALED_EPSILON);
 
-inline double total_length(const Polylines &polylines) {
-    double total = 0;
-    for (const Polyline &pl : polylines)
-        total += pl.length();
-    return total;
-}
+double total_length(const Polylines &polylines);
 
-inline Lines to_lines(const Polyline &poly) 
-{
-    Lines lines;
-    if (poly.points.size() >= 2) {
-        lines.reserve(poly.points.size() - 1);
-        for (Points::const_iterator it = poly.points.begin(); it != poly.points.end()-1; ++it)
-            lines.push_back(Line(*it, *(it + 1)));
-    }
-    return lines;
-}
-
-inline Lines to_lines(const Polylines &polys) 
-{
-    size_t n_lines = 0;
-    for (size_t i = 0; i < polys.size(); ++ i)
-        if (polys[i].points.size() > 1)
-            n_lines += polys[i].points.size() - 1;
-    Lines lines;
-    lines.reserve(n_lines);
-    for (size_t i = 0; i < polys.size(); ++ i) {
-        const Polyline &poly = polys[i];
-        for (Points::const_iterator it = poly.points.begin(); it != poly.points.end()-1; ++it)
-            lines.push_back(Line(*it, *(it + 1)));
-    }
-    return lines;
-}
-
-inline Polylines to_polylines(const std::vector<Points> &paths)
-{
-    Polylines out;
-    out.reserve(paths.size());
-    for (const Points &path : paths)
-        out.emplace_back(path);
-    return out;
-}
-
-inline Polylines to_polylines(std::vector<Points> &&paths)
-{
-    Polylines out;
-    out.reserve(paths.size());
-    for (Points &path : paths)
-        out.emplace_back(std::move(path));
-    return out;
-}
-
-inline void polylines_append(Polylines &dst, const Polylines &src) 
-{ 
-    dst.insert(dst.end(), src.begin(), src.end());
-}
-
-inline void polylines_append(Polylines &dst, Polylines &&src) 
-{
-    if (dst.empty()) {
-        dst = std::move(src);
-    } else {
-        std::move(std::begin(src), std::end(src), std::back_inserter(dst));
-        src.clear();
-    }
-}
+Lines to_lines(const Polyline &poly);
+Lines to_lines(const Polylines &polys);
+Polylines to_polylines(const std::vector<Points> &paths);
+Polylines to_polylines(std::vector<Points> &&paths);
+void polylines_append(Polylines &dst, const Polylines &src);
+void polylines_append(Polylines &dst, Polylines &&src);
 
 // Merge polylines at their respective end points.
 // dst_first: the merge point is at dst.begin() or dst.end()?
@@ -236,43 +205,26 @@ public:
     const Point& front()        const { assert(points.size() == points_width.size()); return this->points.front(); }
     const Point& back()         const { assert(points.size() == points_width.size()); return this->points.back(); }
     size_t       size()         const { assert(points.size() == points_width.size()); return this->points.size(); }
-    bool         is_valid()     const { assert(points.size() == points_width.size()); return this->points.size() >= 2; }
+    bool         is_valid()     const;
     bool         empty()        const { assert(points.size() == points_width.size()); return this->points.empty(); }
-    double       length()       const { assert(points.size() == points_width.size()); return Slic3r::length(this->points); }
+    double       length()       const;
 
     void         clear() { this->points.clear(); this->points_width.clear(); }
 
-    void reverse() {
-        assert(points.size() == points_width.size()); 
-        std::reverse(this->points.begin(), this->points.end());
-        std::reverse(this->points_width.begin(), this->points_width.end());
-        std::swap(this->endpoints.first, this->endpoints.second);
-        start_at = StartPos(-start_at);
-    }
+    void reverse();
 
-    void clip_end(coordf_t distance);
-    void extend_end(coordf_t distance);
-    void extend_start(coordf_t distance);
+    void clip_end(distf_t distance);
+    void extend_end(distf_t distance);
+    void extend_start(distf_t distance);
 
     // Make this closed ThickPolyline starting in the specified index.
     // Be aware that this method can be applicable just for closed ThickPolyline.
     // On open ThickPolyline make no effect.
     void start_at_index(int index);
 
-
 };
 
-inline ThickPolylines to_thick_polylines(Polylines &&polylines, const coordf_t width)
-{
-    ThickPolylines out;
-    out.reserve(polylines.size());
-    for (Polyline& polyline : polylines) {
-        out.emplace_back();
-        out.back().points_width.assign(polyline.points.size(), width);
-        out.back().points = std::move(polyline.points);
-    }
-    return out;
-}
+ThickPolylines to_thick_polylines(Polylines &&polylines, const coordf_t width);
 
 /// concatenate poylines if possible and refresh the endpoints
 void concatThickPolylines(ThickPolylines& polylines);
@@ -286,15 +238,18 @@ public:
 
 typedef std::vector<Polyline3> Polylines3;
 
-
 class ArcPolyline
 {
+    friend struct ApiInternal::ArcPolylineAccess;
 protected:
     // each segment is strait if it's radius ==0 (orientation should be unknown in this case)
     // radius is negative if the arc betweent he two point is the longest of the two. it's positive if it's the shortest.
     // the sign of the radius and the orientation are two different way to get the same information. They MUST be in synch.
     // note: first Segment in Path is always "strait", as it's the starting point of the following segment. 
     Geometry::ArcWelder::Path m_path;
+    //std::vector<Point> m_points;
+    std::unique_ptr<std::vector<coord_t>> m_z_offset;
+    //NOTe: maybe later, the vector of thign can be extended by many point-property, not only z & Segment.
     //bool cache_valid = true; // cache
     bool m_only_strait = true; // cache
     //note: i don't keep the polyline, as it's easy to reconstruct from arc (to_polyline).
@@ -303,20 +258,22 @@ protected:
     static Geometry::ArcWelder::Path _from_polyline(const Points &poly);
     static Geometry::ArcWelder::Path _from_polyline(std::initializer_list<Point> poly);
 public:
+    static constexpr coord_t INVALID_COORD = std::numeric_limits<coord_t>::max();
+
 #ifdef _DEBUG
     bool is_3D = false; // to deactivate assert about epsilon dist
 #endif
     ArcPolyline(){};
-    ArcPolyline(const ArcPolyline &) = default;
+    ArcPolyline(const ArcPolyline &other);
     ArcPolyline(ArcPolyline &&)      = default;
     ArcPolyline(const Polyline &other) : m_path(_from_polyline(other.points)) {}
     ArcPolyline(const Points &other) : m_path(_from_polyline(other)) {}
     ArcPolyline(const Geometry::ArcWelder::Path &other);
-    ArcPolyline &operator=(const ArcPolyline &) = default;
+    ArcPolyline &operator=(const ArcPolyline &other);
     ArcPolyline &operator=(ArcPolyline &&) = default;
 
-    void append(const Point &point) { m_path.emplace_back(/*Geometry::ArcWelder::Segment{*/point, 0.f, Geometry::ArcWelder::Orientation::Unknown/*}*/); }
-    void append_before(const Point &point) { m_path.insert(m_path.begin(), Geometry::ArcWelder::Segment{point, 0.f, Geometry::ArcWelder::Orientation::Unknown}); }
+    void append(const Point &point);
+    void append_before(const Point &point);
     // Only use this append if and only if you're sure that the previous point is the same as one from another good ArcPolyline. First point need to be added via append(Point).
     void append(const Geometry::ArcWelder::Segment &to_copy_arc);
     void append(const Points &src);
@@ -325,9 +282,9 @@ public:
     void append(const ArcPolyline &src);
     void append(ArcPolyline &&src);
     void clear();
-    void swap(ArcPolyline &other) { m_path.swap(other.m_path); this->m_only_strait = other.m_only_strait; assert(is_valid()); }
-    void reverse() { Geometry::ArcWelder::reverse(m_path); }
-    
+    void swap(ArcPolyline &other);
+    void reverse();
+
     // multipoint methods
     const Point &front() const { return m_path.front().point; }
     const Point &middle() const { return m_path[m_path.size() / 2].point; }
@@ -336,7 +293,7 @@ public:
     bool         is_valid() const;
     bool         is_closed() const { return this->m_path.front().point == this->m_path.back().point; }
 
-    bool                                has_arc() const;
+    bool         has_arc() const;
     // point count in the path
     size_t                              size() const { return m_path.size(); }
     const Geometry::ArcWelder::Path &   get_arc() const { return m_path; }
@@ -344,31 +301,62 @@ public:
     const Point &                       get_point(size_t i) const { return m_path[i].point; }
     const Geometry::ArcWelder::Segment &get_arc(size_t i) const { return m_path[i]; }
 
-    //works on points only (be careful)
-    bool split_at_index(const size_t index, ArcPolyline &p1, ArcPolyline &p2) const;
-    void pop_front();
-    void pop_back();
+    // Split at a vertex, keeping arcs whole and copying the vertex into both outputs.
+    // Replace p1 and p2, which must not alias each other or this path. At index 0, p1 holds
+    // only the first vertex and p2 copies this path; at the last index, p1 copies this path
+    // and p2 holds only the last vertex. Return false and leave the outputs unchanged if the
+    // index is out of range.
+    bool                  split_at_index(const size_t index, ArcPolyline &p1, ArcPolyline &p2) const;
+    void                  pop_front();
+    void                  pop_back();
     // need some work to work better on arc
     void                  set_front(const Point &p);
     void                  set_back(const Point &p);
     // this one give you the index of the nearest point, or -1 if none is at epsilon.
     // if on an arc, you may want to call foot_pt to have the projection
     int                   find_point(const Point &point, coordf_t epsilon) const;
-
+    bool                  has_z_offset() const { return m_z_offset != nullptr; }
+    coord_t               z_offset(size_t idx) const;
+    // set z_offset. !has_z_offset, then the array is created with 0 for all point beforehand.
+    void                  set_z_offset(size_t idx, coord_t z_offset);
 
     // Works on points & arc
-    coordf_t              length() const { return Geometry::ArcWelder::path_length<coordf_t>(m_path); }
-    bool                  at_least_length(coordf_t length) const;
+    distf_t               length() const;
+    bool                  at_least_length(distf_t length) const;
     std::pair<int, Point> foot_pt(const Point &pt) const;
+    // Split into p1 and p2 at a vertex equal to point or at its projection onto this path.
+    // Replace both outputs, which must not alias each other or this path. A path of two or
+    // more points must satisfy is_valid() (checked by assertion). Empty input leaves p1 and p2
+    // unchanged. For a one-point path, or when point coincides_with_epsilon() with the end,
+    // p1 copies this path and p2 holds point with the last Z, leaving point unchanged. When
+    // point coincides_with_epsilon() with the start, p1 holds point with the first Z and p2
+    // copies this path, leaving point unchanged. Otherwise split at a vertex equal to point,
+    // or project point onto this path and set point to the cut XY; projecting onto the first
+    // vertex leaves p1 empty and p2 a copy, and onto the last vertex leaves p1 a copy and p2
+    // empty. Copy Z at a vertex and interpolate Z inside a segment.
     void                  split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const;
-    void                  split_at(coordf_t distance, ArcPolyline &p1, ArcPolyline &p2) const;
-    void                  clip_start(coordf_t dist);
-    void                  clip_end(coordf_t dist);
+    // Split a valid path by XY distance in scaled coordinates. For a nonempty path require
+    // SCALED_EPSILON < distance < length(); see Api/plugin/c/slic3r_def.h for the tolerance.
+    // p1 and p2 must be empty and must not alias each other or this path. Assertions check
+    // preconditions (empty outputs, distance > SCALED_EPSILON, is_valid()). Empty input leaves
+    // them empty. Interpolate Z within a segment, or copy Z when the cut rounds onto a vertex
+    // and splits there. If it rounds onto the last vertex, p1 copies this path and p2 contains
+    // only that vertex.
+    void                  split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) const;
+    void                  clip_start(distf_t dist);
+    void                  clip_end(distf_t dist);
     Polyline              to_polyline(coord_t deviation = 0) const;
+    // Shift all stored points and arc centers, including empty and one-point paths.
     void                  translate(const Vector &vector);
     void                  rotate(double angle); // to test for arc, but should be okay
-    Point                 get_point_from_begin(coord_t distance) const;
-    Point                 get_point_from_end(coord_t distance) const;
+    Point                 get_point_from_begin(distf_t distance) const;
+    Point                 get_point_from_end(distf_t distance) const;
+
+    // !!!!!!!!!!!
+    // == following public methods will delete z_offset, do not use them if you have it and want to keep it ===
+    // !!!!!!!!!!!
+
+    // TODO == > remove from here, use them as algorithm that creates a new ArcPolygon.
 
     // douglas_peuker and create arc if with_fitting_arc (don't touch the current arcs, only try in-between)
     void make_arc(ArcFittingType with_fitting_arc, coordf_t tolerance, double fit_percent_tolerance);
@@ -379,10 +367,11 @@ public:
     // remove points that are too near each other, and return false if the whole path is too small
     bool normalize();
 
-
 protected:
     // works on points only
-     int          find_point(const Point &point) const;
+    int          find_point(const Point &point) const;
+    std::vector<coord_t>& z_offsets_raw_mutable();
+    std::vector<coord_t>& z_offsets_mutable();
 };
 
 Polylines to_polylines(const ArcPolylines &polys_or_arcs, coord_t deviation = 0);

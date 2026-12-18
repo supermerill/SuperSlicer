@@ -1,16 +1,18 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2022 Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GLTexture_hpp_
 #define slic3r_GLTexture_hpp_
 
 #include <atomic>
 #include <string>
-#include <vector>
 #include <thread>
-
-class wxImage;
+#include <utility>
+#include <vector>
 
 namespace Slic3r {
 namespace GUI {
@@ -82,6 +84,21 @@ namespace GUI {
 
         static Quad_UVs FullTextureUVs;
 
+        struct SvgSource
+        {
+            enum class EType
+            {
+                File,
+                Data
+            };
+
+            std::string value;
+            EType type{ EType::File };
+
+            SvgSource() = default;
+            SvgSource(std::string value, EType type) : value(std::move(value)), type(type) {}
+        };
+
     protected:
         unsigned int m_id{ 0 };
         int m_width{ 0 };
@@ -107,6 +124,10 @@ namespace GUI {
                                                   const std::vector<std::pair<int, bool>> &states,
                                                   unsigned int sprite_size_px,
                                                   bool compress);
+        bool load_from_svg_sources_as_sprites_array(const std::vector<SvgSource> &sources,
+                                                    const std::vector<std::pair<int, bool>> &states,
+                                                    unsigned int sprite_size_px,
+                                                    bool compress);
         void reset();
 
         unsigned int get_id() const { return m_id; }
@@ -132,5 +153,5 @@ namespace GUI {
 } // namespace GUI
 } // namespace Slic3r
 
-#endif // slic3r_GLTexture_hpp_
 
+#endif // slic3r_GLTexture_hpp_

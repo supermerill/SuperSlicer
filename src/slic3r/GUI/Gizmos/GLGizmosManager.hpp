@@ -1,19 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2022 Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka, Filip Sykala @Jony01, David Kocík @kocikdav, Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_GLGizmosManager_hpp_
 #define slic3r_GUI_GLGizmosManager_hpp_
 
-#include "slic3r/GUI/GLTexture.hpp"
-#include "slic3r/GUI/GLToolbar.hpp"
-#include "slic3r/GUI/Gizmos/GLGizmoBase.hpp"
-#include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
+#include <cmath>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "libslic3r/ObjectID.hpp"
 
-#include <map>
-
+#include "slic3r/GUI/Gizmos/GLGizmoBase.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
+#include "slic3r/GUI/GLTexture.hpp"
+#include "slic3r/GUI/GLToolbar.hpp"
 namespace Slic3r {
 
 namespace UndoRedo {
@@ -77,15 +84,15 @@ public:
         Flatten,
         Cut,
         Hollow,
+        Emboss,
         SlaSupports,
         FdmSupports,
         Seam,
         MmuSegmentation,
         Measure,
-        Emboss,
         Svg,
         Simplify,
-        Undefined
+        Undefined = 255
     };
 
 private:
@@ -159,8 +166,8 @@ public:
         // it does nothing in case the gizmo is already activated
         // it can safely be called for Undefined gizmo
         activate_gizmo(new_current);
-        if (m_current != Undefined)
-            m_gizmos[m_current]->load(ar);
+        if (GLGizmoBase *current = get_current())
+            current->load(ar);
     }
 
     template<class Archive>
@@ -171,8 +178,8 @@ public:
 
         ar(m_current);
 
-        if (m_current != Undefined && !m_gizmos.empty())
-            m_gizmos[m_current]->save(ar);
+        if (GLGizmoBase *current = get_current())
+            current->save(ar);
     }
 
     bool is_enabled() const { return m_enabled; }
@@ -183,7 +190,7 @@ public:
 
     void refresh_on_off_state();
     void reset_all_states();
-    bool open_gizmo(EType type);
+    bool open_gizmo(EType type, bool action);
     bool check_gizmos_closed_except(EType) const;
 
     void set_hover_id(int id);
@@ -200,6 +207,7 @@ public:
     EType get_gizmo_from_name(const std::string& gizmo_name) const;
 
     bool is_running() const;
+    bool is_current_painter() const;
     bool handle_shortcut(int key);
 
     bool is_dragging() const;

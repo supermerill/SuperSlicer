@@ -103,7 +103,7 @@ void ExtrusionLine::simplify(const int64_t smallest_line_segment_squared, const 
         accumulated_area_removed += removed_area_next;
 
         const int64_t length2 = (current - previous).cast<int64_t>().squaredNorm();
-        if (length2 < scaled<coord_t>(0.025))
+        if (length2 < scale_i(0.025))
         {
             // We're allowed to always delete segments of less than 5 micron. The width in this case doesn't matter that much.
             continue;
@@ -125,8 +125,8 @@ void ExtrusionLine::simplify(const int64_t smallest_line_segment_squared, const 
         //h^2 = L^2 / b^2     [factor the divisor]
         const auto    height_2 = int64_t(double(area_removed_so_far) * double(area_removed_so_far) / double(base_length_2));
         const int64_t extrusion_area_error = calculateExtrusionAreaDeviationError(previous, current, next);
-        if ((height_2 <= scaled<coord_t>(0.001) //Almost exactly colinear (barring rounding errors).
-             && Line::distance_to_infinite(current.p, previous.p, next.p) <= scaled<double>(0.001)) // Make sure that height_2 is not small because of cancellation of positive and negative areas
+        if ((height_2 <= scale_i(0.001) //Almost exactly colinear (barring rounding errors).
+             && Line::distance_to_infinite(current.p, previous.p, next.p) <= scale_d(0.001)) // Make sure that height_2 is not small because of cancellation of positive and negative areas
             // We shouldn't remove middle junctions of colinear segments if the area changed for the C-P segment is exceeding the maximum allowed
              && extrusion_area_error <= maximum_extrusion_area_deviation)
         {
@@ -219,12 +219,19 @@ int64_t ExtrusionLine::calculateExtrusionAreaDeviationError(ExtrusionJunction A,
      * */
     const int64_t ab_length = (B.p - A.p).cast<int64_t>().norm();
     const int64_t bc_length = (C.p - B.p).cast<int64_t>().norm();
+    const int64_t total_length = ab_length + bc_length;
+    assert(ab_length > 0 && bc_length > 0);
+
     if (const coord_t width_diff = std::max(std::abs(B.w - A.w), std::abs(C.w - B.w)); width_diff > 1) {
+        // Handle degenerate case where all points are at same location
+        if (total_length == 0) {
+            return 0;
+        }
         // Adjust the width only if there is a difference, or else the rounding errors may produce the wrong
         // weighted average value.
         const int64_t ab_weight = (A.w + B.w) / 2;
         const int64_t bc_weight = (B.w + C.w) / 2;
-        const int64_t weighted_average_width = (ab_length * ab_weight + bc_length * bc_weight) / (ab_length + bc_length);
+        const int64_t weighted_average_width = (ab_length * ab_weight + bc_length * bc_weight) / total_length;
         const int64_t ac_length              = (C.p - A.p).cast<int64_t>().norm();
         return std::abs((ab_weight * ab_length + bc_weight * bc_length) - (weighted_average_width * ac_length));
     } else {

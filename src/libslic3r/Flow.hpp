@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
 ///|/
@@ -6,17 +7,20 @@
 ///|/ Copyright (c) Slic3r 2012 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_Flow_hpp_
 #define slic3r_Flow_hpp_
 
-#include "libslic3r.h"
-#include "Config.hpp"
 #include "Exception.hpp"
 #include "ExtrusionRole.hpp"
+#include "libslic3r.h"
 
 namespace Slic3r {
 
+class ConfigOptionFloatOrPercent;
+class ConfigOptionResolver;
+class DynamicConfig;
 class PrintObject;
 
 enum FlowRole {
@@ -72,13 +76,14 @@ public:
     // Non bridging flow: Maximum width of an extrusion with semicircles at the ends.
     // Bridging flow: Bridge thread diameter.
     float   width()           const { return m_width; }
-    coord_t scaled_width()    const { return scale_t(m_width); }
+    coord_t scaled_width()    const { return scale_i(m_width); }
     // Non bridging flow: Layer height.
     // Bridging flow: Bridge thread diameter = layer height.
     float   height()          const { return m_height; }
+    coord_t scaled_height()   const;
     // Spacing between the extrusion centerlines.
     float   spacing()         const;// { return m_spacing; } use the compute, as I can't be 100% sure yet that this cachced value is good.
-    coord_t scaled_spacing()  const { return scale_t(spacing()); }
+    coord_t scaled_spacing()  const { return scale_i(spacing()); }
     float   spacing_ratio()   const { return m_spacing_ratio; }
     // Nozzle diameter. 
     float   nozzle_diameter() const { return m_nozzle_diameter; }
@@ -92,7 +97,7 @@ public:
     }
     // is it still needed?
     float spacing(const Flow& other) const;
-    coord_t scaled_spacing(const Flow& other) const { return scale_t(this->spacing(other)); }
+    coord_t scaled_spacing(const Flow& other) const { return scale_i(this->spacing(other)); }
 
     // Elephant foot compensation spacing to be used to detect narrow parts, where the elephant foot compensation cannot be applied.
     // To be used on frExternalPerimeter only.
@@ -136,8 +141,8 @@ public:
     // Extrusion width from full config, taking into account the defaults (when set to zero) and ratios (percentages).
     // Precise value depends on layer index (1st layer vs. other layers vs. variable layer height),
     // on active extruder etc. Therefore the value calculated by this function shall be used as a hint only.
-	static double extrusion_width(const std::string &opt_key, const ConfigOptionFloatOrPercent *opt, const ConfigOptionResolver &config, const unsigned int first_printing_extruder = 0);
-	static double extrusion_width(const std::string &opt_key, const ConfigOptionResolver &config, const unsigned int first_printing_extruder = 0);
+	static double extrusion_width(const std::string &opt_key, const ConfigOptionFloatOrPercent *opt, const ConfigOptionResolver &config, extruder_index_t first_printing_extruder = 0);
+	static double extrusion_width(const std::string &opt_key, const ConfigOptionResolver &config, extruder_index_t first_printing_extruder = 0);
     static const ConfigOptionFloatOrPercent* extrusion_width_option(std::string opt_key, const ConfigOptionResolver& config);
     static const ConfigOptionFloatOrPercent* extrusion_spacing_option(std::string opt_key, const ConfigOptionResolver& config);
 
@@ -163,7 +168,7 @@ private:
     //        // Gap fill violates this condition.
     //        //assert(width >= height); 
     //    }
-
+    //TODO: change from float to coord_t
     float       m_width { 0 };
     float       m_height { 0 };
     float       m_spacing { 0 };

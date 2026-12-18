@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2019 John Drake @foxox
 ///|/ Copyright (c) 2018 Martin Loidl @LoidlM
@@ -11,12 +12,14 @@
 ///|/ Copyright (c) 2012 Henrik Brix Andersen @henrikbrixandersen
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_Tab_hpp_
 #define slic3r_Tab_hpp_
 
 //	 The "Expert" tab at the right of the main tabbed window.
-//	
+//
 //	 This file implements following packages:
 //	   Slic3r::GUI::Tab;
 //	       Slic3r::GUI::Tab::Print;
@@ -29,31 +32,35 @@
 //	   Slic3r::GUI::Tab::Preset;
 //	       - Single preset item: name, file is default or external.
 
-#include <wx/panel.h>
-#include <wx/notebook.h>
-#include <wx/listbook.h>
-#include <wx/scrolwin.h>
-#include <wx/sizer.h>
-#include <wx/bmpcbox.h>
-#include <wx/bmpbuttn.h>
-#include <wx/treectrl.h>
-#include <wx/imaglist.h>
-
 #include <atomic>
+#include <cassert>
+#include <functional>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
+
+#include <wx/bmpbuttn.h>
+#include <wx/bmpcbox.h>
+#include <wx/imaglist.h>
+#include <wx/listbook.h>
+#include <wx/notebook.h>
+#include <wx/panel.h>
+#include <wx/scrolwin.h>
+#include <wx/sizer.h>
+#include <wx/treectrl.h>
+
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Config/Preset.hpp"
 
 #include "BedShapeDialog.hpp"
 #include "ButtonsDescription.hpp"
-#include "Event.hpp"
-#include "wxExtensions.hpp"
-#include "GUI_Tags.hpp"
 #include "ConfigManipulation.hpp"
+#include "Event.hpp"
+#include "GUI_Tags.hpp"
 #include "OptionsGroup.hpp"
 #include "ScriptExecutor.hpp"
-#include "libslic3r/Preset.hpp"
-
+#include "wxExtensions.hpp"
 class CheckBox;
 
 namespace Slic3r {
@@ -154,6 +161,8 @@ public:
     void        sys_color_changed();
     void        refresh();
 	Field*		get_field(const t_config_option_key& opt_key, int32_t opt_index = -1) const;
+	// Keys of every field currently built on this page.
+	std::vector<OptionKeyIdx> field_keys() const;
 	Line*		get_line(const t_config_option_key& opt_key);
 	bool		set_value(const OptionKeyIdx& opt_key_idx, const boost::any& value, bool enabled);
 	ConfigOptionsGroupShp	new_optgroup(const wxString& title, bool no_title = false, bool is_tab_opt = true, Preset::Type type_override = Preset::Type::TYPE_INVALID);
@@ -492,6 +501,10 @@ public:
 	PresetCollection*	get_presets() { return m_presets; }
 	const PresetCollection* get_presets() const { return m_presets; }
 
+    // Explanation appended to the tooltip of a setting disabled by the GUI
+    // activation rules. Empty when no rule applies to the tab or the setting.
+    virtual wxString disabled_reason(const OptionKeyIdx &opt_key_idx) const { return wxString(); }
+
     bool            set_value(const OptionKeyIdx& opt_key_idx, const boost::any& value, bool enabled);
     void            on_value_change(const OptionKeyIdx &opt_key_idx, const boost::any &value);
 
@@ -505,7 +518,8 @@ public:
 	static bool validate_custom_gcode(const wxString& title, const std::string& gcode);
     bool        validate_custom_gcodes_was_shown{ false };
 
-	// create a setting page from ui file. type_override is used by frequent settings.
+	// Build pages from layout files and plugin fragments; scripted max$ tokens set local field bounds.
+	// type_override supplies the preset type for frequent settings instead of this tab's type.
 	std::vector<PageShp> create_pages(std::string setting_type_name, int32_t idx = -1, Preset::Type type_override = Preset::Type::TYPE_INVALID);
 	static t_change set_or_add(t_change previous, t_change toadd);
 
@@ -519,7 +533,8 @@ protected:
 	void			create_line_with_widget(ConfigOptionsGroup* optgroup, const std::string& opt_key, const std::string& path, int32_t idx, widget_t widget);
 	wxSizer*		compatible_widget_create(wxWindow* parent, PresetDependencies &deps, int32_t setting_idx);
 	void 			compatible_widget_reload(PresetDependencies &deps);
-    void            load_key_value(const t_config_option_key& opt_key, const boost::any& value, bool saved_value = false, int16_t extruder_id = -1);
+    void            load_key_value(const t_config_option_key& opt_key, const boost::any& value, bool saved_value = false,
+                                   extruder_index_t extruder_id = EXTRUDER_ID_UNKNOWN);
 
 	// return true if cancelled
 	bool			tree_sel_change_delayed();
@@ -578,6 +593,7 @@ public:
 	void		update() override;
 	void		clear_pages() override;
 	PrinterTechnology get_printer_technology() const override { return ptFFF; }
+	wxString	disabled_reason(const OptionKeyIdx &opt_key_idx) const override;
 	wxSizer*	create_manage_substitution_widget(wxWindow* parent);
 	wxSizer*	create_substitutions_widget(wxWindow* parent);
 
@@ -597,7 +613,7 @@ public:
 	ogStaticText*	m_machine_limits_descr {nullptr};
 protected:
     BitmapComboBox* m_extruders_cb {nullptr};
-    int             m_active_extruder {0};
+    extruder_index_t m_active_extruder {0};
 
     //void            create_line_with_near_label_widget(ConfigOptionsGroupShp optgroup, const std::string &opt_key, int32_t opt_index = 0);
     //void            update_line_with_near_label_widget(ConfigOptionsGroupShp optgroup, const std::string &opt_key, int32_t opt_index = 0, bool is_checked = true);
@@ -628,11 +644,11 @@ public:
 
     // set actiev extruder and update preset combobox if needed
     // return false, if new preset wasn't selected
-    bool        set_active_extruder(int new_selected_extruder);
-    void        invalidate_active_extruder() { m_active_extruder = -1; }
+    bool        set_active_extruder(extruder_index_t new_selected_extruder);
+    void        invalidate_active_extruder() { m_active_extruder = EXTRUDER_ID_UNKNOWN; }
     void        update_extruder_combobox();
     void        update_extruder_combobox_visibility();
-    int         get_active_extruder() const { return m_active_extruder; }
+    extruder_index_t get_active_extruder() const { return m_active_extruder; }
 
     const std::string  &get_custom_gcode(const OptionKeyIdx &opt_key_idx) override;
     void                set_custom_gcode(const OptionKeyIdx &opt_key_idx, const std::string &value) override;
@@ -690,6 +706,8 @@ public:
         Tab(parent, _L("Printer Settings"), Slic3r::Preset::TYPE_PRINTER) {}
 	~TabPrinter() {}
 	
+	wxString	disabled_reason(const OptionKeyIdx &opt_key_idx) const override;
+
 	void		init() override;
 	void		build() override;
     void		build_fff();
@@ -765,6 +783,7 @@ public:
     void		update() override;
 	void		clear_pages() override;
 	PrinterTechnology get_printer_technology() const override { return ptSLA; }
+	wxString	disabled_reason(const OptionKeyIdx &opt_key_idx) const override;
 };
 
 } // GUI

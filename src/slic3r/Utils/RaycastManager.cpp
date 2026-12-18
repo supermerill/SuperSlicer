@@ -1,14 +1,20 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 Enrico Turri @enricoturri1966, Filip Sykala @Jony01
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "RaycastManager.hpp"
+
 #include <utility>
 
-#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/PointUtils.hpp"
+
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/CameraUtils.hpp"
-
+#include "slic3r/GUI/GLCanvas3D.hpp"
 using namespace Slic3r::GUI;
 
 namespace{
@@ -327,7 +333,7 @@ RaycastManager::Meshes create_meshes(GLCanvas3D &canvas, const RaycastManager::A
     const std::vector<std::shared_ptr<SceneRaycasterItem>> &casters = *scene_casters;
 
     const GLVolumeUPtrs    &gl_volumes = canvas.get_volumes().volumes;
-    const ModelObjectPtrs &objects    = canvas.get_model()->objects;
+    const ModelObjectPtrs objects     = canvas.get_model()->object_ptrs();
 
     RaycastManager::Meshes meshes;
     for (const std::shared_ptr<SceneRaycasterItem> &caster : casters) {

@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/ Copyright (c) 2016 Sakari Kapanen @Flannelhead
 ///|/ Copyright (c) Slic3r 2013 - 2015 Alessandro Ranellucci @alranel
@@ -7,19 +8,30 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_Surface_hpp_
 #define slic3r_Surface_hpp_
 
-#include "libslic3r.h"
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "ExPolygon.hpp"
+#include "libslic3r.h"
+#include "PluginProperty.hpp"
 
 namespace Slic3r {
 
 /// a SurfaceType should be composed of a Position & density flag
 /// Position: top, bottom, internal
 /// Density: solid, sparse, void
-/// optinally, is can also have one bridge modifier (bridge, over-bridge).
+/// Optional modifiers describe bridge flow, membership in a support auxiliary layer, or a support contact.
 enum SurfaceType  : uint16_t { 
     stNone = 0,
     /// Position: Top horizontal surface, visible from the top.
@@ -40,6 +52,16 @@ enum SurfaceType  : uint16_t {
     stModBridge = 1 << 7,
     /// Bridge Modifier: 2nd layer of dense infill over sparse infill/nothing, may be printed with an over-extruding flow.
     stModOverBridge = 1 << 8,
+    /// Support modifier: the surface belongs to a support auxiliary layer (support base or interface), not to the object.
+    stModSupport = 1 << 9,
+    // Bit 10 is reserved; branch bodies use sparse support surfaces.
+    /// Contact modifier: the dense areas of a support contact layer, the layer placed against the object (under it for a top surface, resting on it for a
+    /// bottom surface): the area touching the object above or below and the margin of that contact, that is the dense area of the contact layer around it.
+    /// Bridging bottom contacts carry it. A dense top or bottom support surface without it is an interface of its side, and a contact merged into the base
+    /// is published as sparse base without it. On a side without interface layers, interfaces and contacts both use the base settings and bucket;
+    /// the bit only selects contact handling, such as non-soluble bottom-contact bridging flow.
+    /// Support families must mark every contact area; no host check verifies the marking.
+    stModContact = 1 << 11,
 };
 inline SurfaceType operator|(SurfaceType a, SurfaceType b) {
     return static_cast<SurfaceType>(static_cast<uint16_t>(a) | static_cast<uint16_t>(b));
@@ -62,25 +84,53 @@ inline SurfaceType operator&=(SurfaceType& a, SurfaceType b) {
 //inline bool operator!=(SurfaceType a, SurfaceType b) {
 //    return static_cast<uint16_t>(a) ^ static_cast<uint16_t>(b) != 0;
 //}
+// Describe the recognized position, density and modifier bits of a surface type.
 std::string surfaceType_to_string(SurfaceType st);
 
 
-class Surface
+/*
+Surface is the geometric unit consumed by infill generation.
+
+The geometry and surface_type describe where the infill area is and what broad
+kind of infill it needs. PluginPropertyContainer carries small extra payloads
+owned by surface-processing plugins. When a Surface is split into several
+ExPolygons, constructors taking another Surface copy these properties so later
+plugins still see the metadata attached by earlier plugins.
+*/
+class Surface : public PluginPropertyContainer
 {
+    static uint64_t next_runtime_id();
+
+    // Runtime identity used to connect generated infill extrusions back to the
+    // Surface that produced them. It is not a file-format id: copied surfaces
+    // get a fresh id, while moved surfaces keep their id because their content
+    // and plugin metadata are transferred as the same logical job.
+    uint64_t        m_id               { next_runtime_id() };
+    coord_t          m_thickness        { -1 };
 public:
     SurfaceType     surface_type;
     ExPolygon       expolygon;
-    double          thickness        { -1 };  // in mm
+    // @Deprecated
     uint16_t        thickness_layers{1_u}; // in layers
+    void    set_scaled_thickness(coord_t layer_height) { m_thickness = layer_height; assert(layer_height > 100); }
+    coord_t scaled_thickness() const { return m_thickness; }
+    double  unscaled_thickness() const { return unscaled(m_thickness); }
+    // @Deprecated
     double          bridge_angle     { -1. }; // in radians, ccw, 0 = East, only 0+ (negative means undefined)
+    // @Deprecated
     uint16_t        extra_perimeters{0_u};
     //for dense infill
     uint16_t        maxNbSolidLayersOnTop { uint16_t(-1) };
+    //for dense infill
     uint16_t        priority              {  0_u };
+
+    uint64_t id() const { return m_id; }
     
     Surface(const Surface &rhs) :
-        surface_type(rhs.surface_type), expolygon(rhs.expolygon),
-            thickness(rhs.thickness), thickness_layers(rhs.thickness_layers), 
+        PluginPropertyContainer(rhs),
+            m_thickness(rhs.m_thickness),
+            surface_type(rhs.surface_type), expolygon(rhs.expolygon),
+            thickness_layers(rhs.thickness_layers),
             bridge_angle(rhs.bridge_angle), extra_perimeters(rhs.extra_perimeters),
             maxNbSolidLayersOnTop(rhs.maxNbSolidLayersOnTop),
             priority(rhs.priority) {};
@@ -88,31 +138,42 @@ public:
     Surface(SurfaceType _surface_type, const ExPolygon &_expolygon)
         : surface_type(_surface_type), expolygon(_expolygon) {};
     Surface(const Surface &other, const ExPolygon &_expolygon)
-        : surface_type(other.surface_type), expolygon(_expolygon),
-            thickness(other.thickness), thickness_layers(other.thickness_layers), 
+        : PluginPropertyContainer(other),
+            m_thickness(other.m_thickness),
+            surface_type(other.surface_type), expolygon(_expolygon),
+            thickness_layers(other.thickness_layers),
             bridge_angle(other.bridge_angle), extra_perimeters(other.extra_perimeters),
             maxNbSolidLayersOnTop(other.maxNbSolidLayersOnTop),
             priority(other.priority) {};
-    Surface(Surface &&rhs)
-        : surface_type(rhs.surface_type), expolygon(std::move(rhs.expolygon)),
-            thickness(rhs.thickness), thickness_layers(rhs.thickness_layers), 
+    Surface(Surface &&rhs) noexcept
+        : PluginPropertyContainer(std::move(rhs)),
+            m_id(rhs.m_id),
+            m_thickness(rhs.m_thickness),
+            surface_type(rhs.surface_type), expolygon(std::move(rhs.expolygon)),
+            thickness_layers(rhs.thickness_layers),
             bridge_angle(rhs.bridge_angle), extra_perimeters(rhs.extra_perimeters),
             maxNbSolidLayersOnTop(rhs.maxNbSolidLayersOnTop),
             priority(rhs.priority) {};
-    Surface(SurfaceType _surface_type, const ExPolygon &&_expolygon)
+    Surface(SurfaceType _surface_type, ExPolygon &&_expolygon)
         : surface_type(_surface_type), expolygon(std::move(_expolygon)) {};
-    Surface(const Surface &other, const ExPolygon &&_expolygon)
-        : surface_type(other.surface_type), expolygon(std::move(_expolygon)),
-            thickness(other.thickness), thickness_layers(other.thickness_layers), 
+    Surface(const Surface &other, ExPolygon &&_expolygon)
+        : PluginPropertyContainer(other),
+            m_thickness(other.m_thickness),
+            surface_type(other.surface_type), expolygon(std::move(_expolygon)),
+            thickness_layers(other.thickness_layers),
             bridge_angle(other.bridge_angle), extra_perimeters(other.extra_perimeters),
             maxNbSolidLayersOnTop(other.maxNbSolidLayersOnTop),
             priority(other.priority) {};
 
     Surface& operator=(const Surface &rhs)
     {
+        PluginPropertyContainer::operator=(rhs);
+        // Copy assignment replaces the content of an existing surface. The
+        // destination identity stays stable because existing references to this
+        // Surface still refer to this object, not to rhs.
         surface_type     = rhs.surface_type;
         expolygon        = rhs.expolygon;
-        thickness        = rhs.thickness;
+        m_thickness      = rhs.m_thickness;
         thickness_layers = rhs.thickness_layers;
         bridge_angle     = rhs.bridge_angle;
         extra_perimeters = rhs.extra_perimeters;
@@ -121,11 +182,16 @@ public:
         return *this;
     }
 
-    Surface& operator=(Surface &&rhs)
+    Surface& operator=(Surface &&rhs) noexcept
     {
+        PluginPropertyContainer::operator=(std::move(rhs));
+        // Move assignment transfers the logical surface job with its content.
+        // Keep the source id so generated extrusions continue to reference the
+        // same logical surface after vector moves or collection rewrites.
+        m_id             = rhs.m_id;
         surface_type     = rhs.surface_type;
         expolygon        = std::move(rhs.expolygon);
-        thickness        = rhs.thickness;
+        m_thickness      = rhs.m_thickness;
         thickness_layers = rhs.thickness_layers;
         bridge_angle     = rhs.bridge_angle;
         extra_perimeters = rhs.extra_perimeters;
@@ -147,6 +213,10 @@ public:
     bool has_pos_bottom() const;
     bool has_mod_bridge() const;
     bool has_mod_overBridge() const;
+    // True when the surface belongs to a support auxiliary layer.
+    bool has_mod_support() const;
+    // True when the surface is a dense area of a support contact layer.
+    bool has_mod_contact() const;
 };
 
 typedef std::vector<Surface> Surfaces;
@@ -334,9 +404,10 @@ inline bool surfaces_could_merge(const Surface &s1, const Surface &s2)
 {
     return 
         s1.surface_type      == s2.surface_type     &&
-        s1.thickness         == s2.thickness        &&
+        s1.scaled_thickness()== s2.scaled_thickness()&&
         s1.thickness_layers  == s2.thickness_layers &&
-        s1.bridge_angle      == s2.bridge_angle;
+        s1.bridge_angle      == s2.bridge_angle &&
+        s1.properties_equal(s2);
 }
 
 // remove any point that are at epsilon  (or resolution) 'distance' (douglas_peuckere algo for now) and all polygons that are too small to be valid
@@ -345,7 +416,9 @@ void ensure_valid(Surfaces &surfaces, coord_t resolution = SCALED_EPSILON);
 
 class SVG;
 
+// Choose a diagnostic RGB color for a surface type, scaled by saturation.
 extern const std::string surface_type_to_color_name(const SurfaceType surface_type, float saturation = 1);
+// Draw the surface-type color legend at the supplied SVG position.
 extern void export_surface_type_legend_to_svg(SVG &svg, const Point &pos);
 extern Point export_surface_type_legend_to_svg_box_size();
 extern bool export_to_svg(const char *path, const Surfaces &surfaces, const float transparency = 1.f);

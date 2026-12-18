@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Lukáš Matěna @lukasmatena
 ///|/ Copyright (c) Slic3r 2016 Alessandro Ranellucci @alranel
 ///|/
@@ -7,11 +8,11 @@
 ///|/ Copyright (c) 2012 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_FillRectilinear_hpp_
 #define slic3r_FillRectilinear_hpp_
-
-#include "../libslic3r.h"
 
 #include "FillBase.hpp"
 
@@ -69,15 +70,6 @@ public:
         FillRectilinear::fill_surface_extrusion(surface, monotonic_params, out);
     }
     Polylines fill_surface(const Surface* surface, const FillParams& params) const override;
-    bool no_sort() const override { return true; }
-};
-
-class FillMonotonicLines : public FillRectilinear
-{
-public:
-    Fill* clone() const override { return new FillMonotonicLines(*this); }
-    ~FillMonotonicLines() override = default;
-    Polylines fill_surface(const Surface *surface, const FillParams &params) const override;
     bool no_sort() const override { return true; }
 };
 
@@ -166,33 +158,6 @@ public:
     ~FillRectilinearSawtooth() override = default;
     void fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out) const override;
 
-};
-
-class FillRectilinearWGapFill : public FillRectilinear
-{
-public:
-    FillRectilinearWGapFill() : FillRectilinear() { can_fill_surface_single = false; }
-    Fill* clone() const override { return new FillRectilinearWGapFill(*this); };
-    ~FillRectilinearWGapFill() override = default;
-    Polylines fill_surface(const Surface *surface, const FillParams &params) const override {
-        BOOST_LOG_TRIVIAL(error)<<"Error, the fill isn't implemented";
-        assert(false);
-        return {};
-    };
-    void fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out) const override;
-    static void split_polygon_gap_fill(const Surface& surface, const FillParams& params, ExPolygons& rectilinear, ExPolygons& gapfill);
-protected:
-    virtual bool is_monotonic() const { return false;  }
-};
-
-class FillMonotonicWGapFill : public FillRectilinearWGapFill
-{
-public:
-
-    Fill* clone() const override { return new FillMonotonicWGapFill(*this); };
-    ~FillMonotonicWGapFill() override = default;
-protected:
-    virtual bool is_monotonic() const override { return true; }
 };
 
 Points sample_grid_pattern(const ExPolygon &expolygon, coord_t spacing, const BoundingBox &global_bounding_box);

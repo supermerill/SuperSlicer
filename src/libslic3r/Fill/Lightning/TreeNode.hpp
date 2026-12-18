@@ -1,5 +1,8 @@
-//Copyright (c) 2021 Ultimaker B.V.
-//CuraEngine is released under the terms of the AGPLv3 or higher.
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/ Copyright (c) 2021 Ultimaker B.V.
+///|/ CuraEngine is released under the terms of the AGPLv3 or higher.
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
 
 #ifndef LIGHTNING_TREE_NODE_H
 #define LIGHTNING_TREE_NODE_H
@@ -7,18 +10,28 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
-#include "../../EdgeGrid.hpp"
-#include "../../Polygon.hpp"
-#include "SVG.hpp"
+#include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/Polygon.hpp"
 
 //#define LIGHTNING_TREE_NODE_DEBUG_OUTPUT
+
+#ifdef LIGHTNING_TREE_NODE_DEBUG_OUTPUT
+#include <string>
+
+#include "SVG.hpp"
+#endif
+
+namespace Slic3r {
+namespace EdgeGrid { class Grid; }
+}
 
 namespace Slic3r::FillLightning
 {
 
-constexpr auto locator_cell_size = scaled<coord_t>(4.);
+constexpr auto locator_cell_size = scale_i(4.);
 
 class Node;
 

@@ -1,3 +1,34 @@
+/*
+This is the command-line application entry point. It parses options, loads model
+and configuration inputs, applies requested model operations, then either runs
+the selected exports or starts the graphical application. FFF and SLA have
+different processing and output paths; GUI startup is not an export action.
+Mesh diagnostics name the affected volumes and remain visible on the CLI even
+when its default log filter suppresses warning-level records.
+
+For FFF, slicing prepares the generated command reference before file export.
+Statistics-dependent filename values can be resolved only after reading those
+commands. Argument and action handling stays separate from that processing so
+an error can be reported as a command-line failure without leaving GUI work queued.
+
+CLI actions load models/config and run exports or launch the GUI. FFF export
+explicitly rereads its published G-code for statistics before resolving
+measured filename placeholders. The post-processing scripts have already run,
+during the generation of that G-code (STEP_GCODE), before it is reread.
+
+Representative direct calls (branches are not a timeline):
+
+    CLI::run()
+        |-- this->setup()
+        |-- Model::read_from_file()
+        |-- Model::mesh_validation_warnings(): report preserved mesh defects
+        |-- this->export_models()
+        |-- print->apply()
+        |-- print->validate()
+        |-- print->process()
+        |-- export_gcode_cli()
+        `-- Slic3r::GUI::GUI_Run()
+*/
 #ifdef WIN32
     // Why?
     #define _WIN32_WINNT 0x0502
@@ -21,8 +52,12 @@
     #endif /* SLIC3R_GUI */
 #endif /* WIN32 */
 
+#include <string>
+#include <vector>
+
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
+#include <boost/log/trivial.hpp>
 #include <boost/nowide/args.hpp>
 #include <boost/nowide/cenv.hpp>
 #include <boost/nowide/iostream.hpp>
@@ -35,9 +70,10 @@
 #if ENABLE_GL_CORE_PROFILE
 #include <boost/algorithm/string/split.hpp>
 #endif // ENABLE_GL_CORE_PROFILE
-#include "libslic3r/Config.hpp"
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Config/ConfigOption.hpp"
 #include "libslic3r/Geometry.hpp"
-#include "libslic3r/GCode/PostProcessor.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/CutUtils.hpp"
 #include "libslic3r/ModelArrange.hpp"
@@ -51,12 +87,18 @@
 #include "libslic3r/Format/OBJ.hpp"
 #include "libslic3r/Format/SL1.hpp"
 #include "libslic3r/Format/CWS.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Plugins/PluginLoader.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/SLA/SLAPrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/BlacklistedLibraryCheck.hpp"
 
 #include "PrusaSlicer.hpp"
+#ifdef SLIC3R_REST_SERVER_MODE
+    #include "rest_server/rest_main.hpp"
+#endif
 
 #ifdef SLIC3R_GUI
     #include "slic3r/GUI/GUI_Init.hpp"
@@ -64,12 +106,116 @@
 
 using namespace Slic3r;
 
+// Resolve resources once in the host, with identical rules for CLI and REST.
+static boost::filesystem::path application_resources(const boost::filesystem::path &binary);
+#ifdef SLIC3R_REST_SERVER_MODE
+// Dispatch before CLI setup so REST never initializes the GUI's data/plugins.
+static std::optional<int> run_rest_mode(int argc, char **argv);
+#endif
+
+static boost::filesystem::path application_resources(const boost::filesystem::path &binary)
+{
+#ifdef __APPLE__
+    return boost::filesystem::canonical(binary).parent_path() / "../Resources";
+#elif defined _WIN32
+    return binary.parent_path() / "resources";
+#elif defined SLIC3R_FHS
+    return SLIC3R_FHS_RESOURCES;
+#else
+    return boost::filesystem::canonical(binary).parent_path() / "../resources";
+#endif
+}
+
+#ifdef SLIC3R_REST_SERVER_MODE
+static std::optional<int> run_rest_mode(int argc, char **argv)
+{
+    const std::string mode = argc > 1 ? argv[1] : "";
+    const bool server = mode == "--rest-server";
+    const bool password = mode == "--rest-hash-password";
+    bool link = false;
+#ifndef _WIN32
+    link = boost::algorithm::ends_with(boost::filesystem::path(argv[0]).filename().string(), SLIC3R_APP_CMD "-rest");
+#endif
+    if (!server && !password && !link)
+        return std::nullopt;
+    std::vector<char *> arguments;
+    arguments.push_back(argv[0]);
+    for (int index = server || password ? 2 : 1; index < argc; ++index)
+        arguments.push_back(argv[index]);
+    arguments.push_back(nullptr);
+    if (password)
+        return Rest::rest_password_main(static_cast<int>(arguments.size() - 1), arguments.data(),
+            std::string(argv[0]) + " --rest-hash-password");
+    const boost::filesystem::path resources = application_resources(boost::dll::program_location());
+    // Dedicated launchers/links already select REST; ordinary hosts need the flag.
+#ifdef _WIN32
+    const bool dedicated = boost::filesystem::path(argv[0]).filename().string() == SLIC3R_APP_CMD "_rest.exe";
+#else
+    const bool dedicated = link;
+#endif
+    const Rest::RestLaunchDefaults defaults{std::filesystem::path(resources.native()),
+        std::string(argv[0]) + (dedicated ? "" : " --rest-server")};
+    return Rest::rest_server_main(static_cast<int>(arguments.size() - 1), arguments.data(), defaults);
+}
+#endif
+
 static PrinterTechnology get_printer_technology(const DynamicConfig &config)
 {
     const ConfigOptionEnum<PrinterTechnology> *opt = config.option<ConfigOptionEnum<PrinterTechnology>>("printer_technology");
     return (opt == nullptr) ? ptUnknown : opt->value;
 }
 
+static std::string find_argument(int argc, char **argv, const std::string& arg_name)
+{
+    std::string argument_prefix = "--";
+    argument_prefix += arg_name;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i] != nullptr ? argv[i] : "";
+        if (arg == argument_prefix && i + 1 < argc && argv[i + 1] != nullptr)
+            return argv[i + 1];
+        if (boost::algorithm::starts_with(arg, argument_prefix + "="))
+            return arg.substr(argument_prefix.size() + 1);
+    }
+    return {};
+}
+
+static std::string config_app_name()
+{
+#ifdef SLIC3R_ALPHA
+    return SLIC3R_APP_KEY "-alpha";
+#else
+    return SLIC3R_APP_KEY;
+#endif
+}
+
+static std::string default_app_data_path()
+{
+    const std::string app_name = config_app_name();
+
+#if defined(_WIN32)
+    if (const char *appdata = boost::nowide::getenv("APPDATA"); appdata != nullptr && appdata[0] != '\0')
+        return (boost::filesystem::path(appdata) / app_name).string();
+    if (const char *userprofile = boost::nowide::getenv("USERPROFILE"); userprofile != nullptr && userprofile[0] != '\0')
+        return (boost::filesystem::path(userprofile) / "AppData" / "Roaming" / app_name).string();
+#elif defined(__APPLE__)
+    if (const char *home = boost::nowide::getenv("HOME"); home != nullptr && home[0] != '\0')
+        return (boost::filesystem::path(home) / "Library" / "Application Support" / app_name).string();
+#else
+    if (const char *xdg_config_home = boost::nowide::getenv("XDG_CONFIG_HOME"); xdg_config_home != nullptr && xdg_config_home[0] != '\0')
+        return (boost::filesystem::path(xdg_config_home) / app_name).string();
+    if (const char *home = boost::nowide::getenv("HOME"); home != nullptr && home[0] != '\0')
+        return (boost::filesystem::path(home) / ".config" / app_name).string();
+#endif
+
+    return app_name;
+}
+
+CLI::~CLI() = default;
+
+// Parse borrowed argc/argv into owned CLI state, apply requested model actions
+// and export or launch the GUI. FFF reads measured statistics before filename
+// finalization; return an exit status, with operational errors reported to stderr
+// and initialization/allocation failures able to propagate. No argv ownership is taken.
 int CLI::run(int argc, char **argv)
 {
     // Mark the main thread for the debugger and for runtime checks.
@@ -112,7 +258,7 @@ int CLI::run(int argc, char **argv)
 
     m_extra_config.apply(m_config, true);
     m_extra_config.normalize_fdm();
-    
+
     PrinterTechnology printer_technology = get_printer_technology(m_config);
 
     bool							start_gui			= m_actions.empty() &&
@@ -243,6 +389,13 @@ int CLI::run(int argc, char **argv)
 #endif
 
 
+    const std::string &open_project = m_config.opt_string("open_project");
+    // The GUI would open the project instead of importing positional inputs, so the combination is rejected.
+    if (!open_project.empty() && !m_input_files.empty()) {
+        boost::nowide::cerr << "--open-project cannot be combined with positional inputs." << std::endl;
+        return 1;
+    }
+
     // Read input file(s) if any.
     for (const std::string& file : m_input_files)
         if (is_gcode_file(file) && boost::filesystem::exists(file)) {
@@ -267,6 +420,11 @@ int CLI::run(int argc, char **argv)
                 ConfigSubstitutionContext config_substitutions(config_substitution_rule);
                 //FIXME should we check the version here? // | Model::LoadAttribute::CheckVersion ?
                 model = Model::read_from_file(file, &config, &config_substitutions, Model::LoadAttribute::AddDefaultInstances);
+                // Default CLI logging hides warning-level records. Keep mesh
+                // diagnostics visible, without duplicating enabled log output.
+                if (!start_gui && get_logging_level() < 2)
+                    for (const std::string &warning : model.mesh_validation_warnings())
+                        boost::nowide::cerr << file << ": Warning: " << warning << std::endl;
                 PrinterTechnology other_printer_technology = get_printer_technology(config);
                 if (printer_technology == ptUnknown) {
                     printer_technology = other_printer_technology;
@@ -291,7 +449,7 @@ int CLI::run(int argc, char **argv)
                 boost::nowide::cerr << file << ": " << e.what() << std::endl;
                 return 1;
             }
-            if (model.objects.empty()) {
+            if (model.objects().empty()) {
                 boost::nowide::cerr << "Error: file is empty: " << file << std::endl;
                 continue;
             }
@@ -363,8 +521,8 @@ int CLI::run(int argc, char **argv)
         if (opt_key == "merge") {
             Model m;
             for (auto &model : m_models)
-                for (ModelObject *o : model.objects)
-                    m.add_object(*o);
+                for (ModelObject &o : model.objects())
+                    m.add_object(o);
             // Rearrange instances unless --dont-arrange is supplied
             //should be done later
             //if (! m_config.opt_bool("dont_arrange")) {
@@ -379,8 +537,8 @@ int CLI::run(int argc, char **argv)
         } else if (opt_key == "duplicate") {
             for (auto &model : m_models) {
                 const bool all_objects_have_instances = std::none_of(
-                    model.objects.begin(), model.objects.end(),
-                    [](ModelObject* o){ return o->instances.empty(); }
+                    model.objects().begin(), model.objects().end(),
+                    [](const ModelObject &o){ return o.instances.empty(); }
                 );
                 
                 dups = m_config.opt_int("duplicate");
@@ -404,11 +562,11 @@ int CLI::run(int argc, char **argv)
                 //FIXME Vojtech: Who knows why the complete model should be aligned with Z as a single rigid body?
                 //model.align_to_ground();
                 BoundingBoxf3 bbox;
-                for (ModelObject *model_object : model.objects)
+                for (ModelObject &model_object : model.objects())
                     // We are interested into the Z span only, therefore it is sufficient to measure the bounding box of the 1st instance only.
-                    bbox.merge(model_object->instance_bounding_box(0, false));
-                for (ModelObject *model_object : model.objects)
-                    for (ModelInstance *model_instance : model_object->instances)
+                    bbox.merge(model_object.instance_bounding_box(0, false));
+                for (ModelObject &model_object : model.objects())
+                    for (ModelInstance *model_instance : model_object.instances)
                         model_instance->set_offset(Z, model_instance->get_offset(Z) - bbox.min.z());
             }
         } else if (opt_key == "align_xy") {
@@ -424,24 +582,24 @@ int CLI::run(int argc, char **argv)
             // do nothing, the value is used later
         } else if (opt_key == "rotate") {
             for (auto &model : m_models)
-                for (auto &o : model.objects)
+                for (auto &o : model.objects())
                     // this affects volumes:
-                    o->rotate(Geometry::deg2rad(m_config.opt_float(opt_key)), Z);
+                    o.rotate(Geometry::deg2rad(m_config.opt_float(opt_key)), Z);
         } else if (opt_key == "rotate_x") {
             for (auto &model : m_models)
-                for (auto &o : model.objects)
+                for (auto &o : model.objects())
                     // this affects volumes:
-                    o->rotate(Geometry::deg2rad(m_config.opt_float(opt_key)), X);
+                    o.rotate(Geometry::deg2rad(m_config.opt_float(opt_key)), X);
         } else if (opt_key == "rotate_y") {
             for (auto &model : m_models)
-                for (auto &o : model.objects)
+                for (auto &o : model.objects())
                     // this affects volumes:
-                    o->rotate(Geometry::deg2rad(m_config.opt_float(opt_key)), Y);
+                    o.rotate(Geometry::deg2rad(m_config.opt_float(opt_key)), Y);
         } else if (opt_key == "scale") {
             for (auto &model : m_models)
-                for (auto &o : model.objects)
+                for (auto &o : model.objects())
                     // this affects volumes:
-                    o->scale(m_config.get_abs_value(opt_key, 1));
+                    o.scale(m_config.option(opt_key)->get_effective_value(1.));
         } else if (opt_key == "scale_to_fit") {
             const Vec3d &opt = m_config.opt<ConfigOptionPoint3>(opt_key)->value;
             if (opt.x() <= 0 || opt.y() <= 0 || opt.z() <= 0) {
@@ -449,14 +607,14 @@ int CLI::run(int argc, char **argv)
                 return 1;
             }
             for (auto &model : m_models)
-                for (auto &o : model.objects)
+                for (auto &o : model.objects())
                     // this affects volumes:
-                    o->scale_to_fit(opt);
+                    o.scale_to_fit(opt);
         } else if (opt_key == "cut" || opt_key == "cut_x" || opt_key == "cut_y") {
             std::vector<Model> new_models;
             for (auto &model : m_models) {
                 model.translate(0, 0, -model.bounding_box_exact().min.z());  // align to z = 0
-                size_t num_objects = model.objects.size();
+                size_t num_objects = model.objects().size();
                 for (size_t i = 0; i < num_objects; ++ i) {
 
 #if 0
@@ -469,7 +627,7 @@ int CLI::run(int argc, char **argv)
                     }
 #else
 //                    model.objects.front()->cut(0, m_config.opt_float("cut"), ModelObjectCutAttribute::KeepLower | ModelObjectCutAttribute::KeepUpper | ModelObjectCutAttribute::FlipLower);
-                    Cut cut(model.objects.front(), 0, Geometry::translation_transform(m_config.opt_float("cut") * Vec3d::UnitZ()),
+                    Cut cut(&model.objects().front(), 0, Geometry::translation_transform(m_config.opt_float("cut") * Vec3d::UnitZ()),
                                                ModelObjectCutAttribute::KeepLower | ModelObjectCutAttribute::KeepUpper | ModelObjectCutAttribute::PlaceOnCutUpper);
                     auto cut_objects = cut.perform_with_plane();
                     for (ModelObject* obj : cut_objects)
@@ -512,10 +670,10 @@ int CLI::run(int argc, char **argv)
 #endif
         else if (opt_key == "split") {
             for (Model &model : m_models) {
-                size_t num_objects = model.objects.size();
+                size_t num_objects = model.objects().size();
                 for (size_t i = 0; i < num_objects; ++ i) {
                     ModelObjectPtrs new_objects;
-                    model.objects.front()->split(&new_objects);
+                    model.objects().front().split(&new_objects);
                     model.delete_object(size_t(0));
                 }
             }
@@ -536,8 +694,8 @@ int CLI::run(int argc, char **argv)
     // (Unless the user said otherwise.)
     if (m_config.opt_bool("ensure_on_bed"))
         for (auto &model : m_models)
-            for (auto &o : model.objects)
-                o->ensure_on_bed();
+            for (auto &o : model.objects())
+                o.ensure_on_bed();
 
     // loop through action options
     for (auto const &opt_key : m_actions) {
@@ -550,7 +708,7 @@ int CLI::run(int argc, char **argv)
         } else if (opt_key == "save") {
             //FIXME check for mixing the FFF / SLA parameters.
             // or better save fff_print_config vs. sla_print_config
-            m_print_config.save(m_config.opt_string("save"));
+            m_print_config.save(m_config.opt_string("save"), ConfigWriteTarget::GCode);
         } else if (opt_key == "info") {
             // --info works on unrepaired model
             for (Model &model : m_models) {
@@ -623,15 +781,19 @@ int CLI::run(int argc, char **argv)
                     }
                     if (user_center_specified) {
                         Vec2d c = m_config.option<ConfigOptionPoint>("center")->value;
-                        arrange_objects(model, arr2::InfiniteBed{scaled(c)}, arrange_cfg);
+                        arrange_objects(model, arr2::InfiniteBed{Point::new_scale(c)}, arrange_cfg);
                     } else
                         arrange_objects(model, bed, arrange_cfg);
                 }
                 if (printer_technology == ptFFF) {
-                    for (auto* mo : model.objects)
-                        fff_print.auto_assign_extruders(mo);
+                    for (auto &mo : model.objects())
+                        fff_print.auto_assign_extruders(&mo);
                 }
                 print->apply(model, m_print_config);
+                if (printer_technology == ptFFF && m_app_config != nullptr) {
+                    fff_print.set_keep_ordering_checkpoint(
+                        m_app_config->get_bool("keep_ordering_checkpoint"));
+                }
                 std::pair<PrintBase::PrintValidationError, std::string> err = print->validate();
                 if (err.first != PrintBase::PrintValidationError::pveNone) {
                     boost::nowide::cerr << err.second << std::endl;
@@ -644,9 +806,8 @@ int CLI::run(int argc, char **argv)
                         std::string outfile_final;
                         print->process();
                         if (printer_technology == ptFFF) {
-                            // The outfile is processed by a PlaceholderParser.
-                            outfile = fff_print.export_gcode(outfile, nullptr, nullptr);
-                            outfile_final = fff_print.print_statistics().finalize_output_path(outfile);
+                            outfile = Orchestrator::instance().export_gcode_cli(fff_print, outfile);
+                            outfile_final = outfile;
                         } else if (printer_technology == ptSLA) {
                             outfile = sla_print.output_filepath(outfile);
                             // We need to finalize the filename beforehand because the export function sets the filename inside the zip metadata
@@ -660,8 +821,6 @@ int CLI::run(int argc, char **argv)
                             }
                             outfile = outfile_final;
                         }
-                        // Run the post-processing scripts if defined.
-                        run_post_process_scripts(outfile, fff_print.full_print_config());
                         boost::nowide::cout << "Slicing result exported to " << outfile << std::endl;
                     } catch (const std::exception &ex) {
                         boost::nowide::cerr << ex.what() << std::endl;
@@ -680,7 +839,7 @@ int CLI::run(int argc, char **argv)
 
                 const std::string outfile = this->output_filepath(model, IO::Gcode);
                 try {
-                    print.export_gcode(outfile);
+                    Orchestrator::instance().export_gcode(print, outfile, nullptr, nullptr);
                 } catch (std::runtime_error &e) {
                     boost::nowide::cerr << e.what() << std::endl;
                     return 1;
@@ -726,10 +885,13 @@ int CLI::run(int argc, char **argv)
         params.load_configs = load_configs;
         params.extra_config = std::move(m_extra_config);
         params.input_files  = std::move(m_input_files);
+        params.open_project = open_project;
         params.start_as_gcodeviewer = start_as_gcodeviewer;
         params.start_downloader = start_downloader;
         params.download_url = download_url;
         params.delete_after_load = delete_after_load;
+        if (!start_as_gcodeviewer)
+            params.app_config = std::move(m_app_config);
 #if ENABLE_GL_CORE_PROFILE
         params.opengl_version = opengl_version;
         params.opengl_debug = opengl_debug;
@@ -783,33 +945,67 @@ bool CLI::setup(int argc, char **argv)
     // See Invoking prusa-slicer from $PATH environment variable crashes #5542
     // boost::filesystem::path path_to_binary = boost::filesystem::system_complete(argv[0]);
     boost::filesystem::path path_to_binary = boost::dll::program_location();
+    boost::filesystem::path install_path = path_to_binary.parent_path();
 
-    // Path from the Slic3r binary to its resources.
-#ifdef __APPLE__
-    // The application is packed in the .dmg archive as 'Slic3r.app/Contents/MacOS/Slic3r'
-    // The resources are packed to 'Slic3r.app/Contents/Resources'
-    boost::filesystem::path path_resources = boost::filesystem::canonical(path_to_binary).parent_path() / "../Resources";
-#elif defined _WIN32
-    // The application is packed in the .zip archive in the root,
-    // The resources are packed to 'resources'
-    // Path from Slic3r binary to resources:
-    boost::filesystem::path path_resources = path_to_binary.parent_path() / "resources";
-#elif defined SLIC3R_FHS
-    // The application is packaged according to the Linux Filesystem Hierarchy Standard
-    // Resources are set to the 'Architecture-independent (shared) data', typically /usr/share or /usr/local/share
-    boost::filesystem::path path_resources = SLIC3R_FHS_RESOURCES;
-#else
-    // The application is packed in the .tar.bz archive (or in AppImage) as 'bin/slic3r',
-    // The resources are packed to 'resources'
-    // Path from Slic3r binary to resources:
-    boost::filesystem::path path_resources = boost::filesystem::canonical(path_to_binary).parent_path() / "../resources";
+    const boost::filesystem::path path_resources = application_resources(path_to_binary);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    //test if launched from appiamge
+    const char* appimage_env = std::getenv("APPIMAGE");
+    if (appimage_env != nullptr && appimage_env[0] != '\0') {
+        try {
+            boost::filesystem::path appimage_path = boost::filesystem::canonical(boost::filesystem::path(appimage_env));
+            if (boost::filesystem::exists(appimage_path)) {
+                BOOST_LOG_TRIVIAL(trace) << "appimage detected, change install path from '" << install_path
+                                         << "' to '" << appimage_env << "\n";
+                install_path = appimage_path;
+            }
+        } catch (std::exception &) {}
+    }
 #endif
 
+    set_install_path(install_path);
+    set_binary_file(path_to_binary);
     set_resources_dir(path_resources.string());
     set_var_dir((path_resources / "icons").string());
     set_local_dir((path_resources / "localization").string());
     set_sys_shapes_dir((path_resources / "shapes").string());
     set_custom_gcodes_dir((path_resources / "custom_gcodes").string());
+
+    // Bootstrap only --datadir here. The full CLI parser needs plugin-provided
+    // settings to be registered first, while plugin loading needs the data dir.
+    const std::string cli_data_dir = find_argument(argc, argv, "datadir");
+    if (!cli_data_dir.empty())
+        set_data_dir(cli_data_dir);
+
+    // Plugin activation is stored below data_dir()/plugins. The GUI normally
+    // initializes AppConfig later, but plugins must be loaded before the full
+    // CLI definition is built so their options are accepted by read_cli().
+    m_app_config = std::make_unique<AppConfig>(AppConfig::EAppMode::Editor);
+    m_app_config->init_root_data_dir(default_app_data_path());
+    if (!has_data_dir() && cli_data_dir.empty()) {
+        // Fresh GUI installs still need the interactive installation chooser.
+        // In that case load_plugins() will fall back to the resource defaults.
+        m_app_config.reset();
+    }
+
+    //setup configs
+    PrintConfigDef::instance_mutable().init_common_params();
+    init_fff_params(PrintConfigDef::instance_mutable());
+    init_sla_params(PrintConfigDef::instance_mutable());
+
+    load_plugins();
+
+    initialize_fff_print_config_cache();
+    initialize_sla_print_config_cache();
+
+    //finalize
+    PrintConfigDef::instance_mutable().finalize();
+
+    // The CLI definition is assembled only after common, FFF, SLA and plugin
+    // options are registered and finalized. This keeps plugin-provided options
+    // visible to read_cli() without allowing an early static initialization to
+    // capture an incomplete PrintConfigDef.
+    DynamicPrintAndCLIConfig::initialize_cli_def();
 
     // Parse all command line options into a DynamicConfig.
     // If any option is unsupported, print usage and abort immediately.
@@ -840,6 +1036,14 @@ bool CLI::setup(int argc, char **argv)
             thread_count = opt_threads->value;
     }
 
+    {
+        const ConfigOptionInt *opt_random_seed = m_config.opt<ConfigOptionInt>("random_seed");
+        if (opt_random_seed != nullptr && opt_random_seed->value >= 0) {
+            set_random_seed(static_cast<uint32_t>(opt_random_seed->value));
+            std::srand(static_cast<unsigned int>(opt_random_seed->value));
+        }
+    }
+
     //FIXME Validating at this stage most likely does not make sense, as the config is not fully initialized yet.
     std::string validity = m_config.validate();
 
@@ -848,8 +1052,8 @@ bool CLI::setup(int argc, char **argv)
         for (const t_optiondef_map::value_type &optdef : *options)
             m_config.option(optdef.first, true);
 
-    set_data_dir(m_config.opt_string("datadir"));
-    
+    assert(m_config.opt_string("datadir").empty() || data_dir() == m_config.opt_string("datadir"));
+
     //FIXME Validating at this stage most likely does not make sense, as the config is not fully initialized yet.
     if (!validity.empty()) {
         boost::nowide::cerr << "error: " << validity << std::endl;
@@ -870,7 +1074,7 @@ void CLI::print_help(bool include_print_options, PrinterTechnology printer_techn
 #endif /* SLIC3R_GUI */
         << std::endl
         << "https://github.com/" << SLIC3R_GITHUB << std::endl << std::endl
-        << "Usage: superslicer [ ACTIONS ] [ TRANSFORM ] [ OPTIONS ] [ file.stl ... ]" << std::endl
+        << "Usage: " << SLIC3R_APP_CMD << " [ ACTIONS ] [ TRANSFORM ] [ OPTIONS ] [ file.stl ... ]" << std::endl
         << std::endl
         << "Actions:" << std::endl;
     cli_actions_config_def.print_cli_help(boost::nowide::cout, false);
@@ -895,7 +1099,7 @@ void CLI::print_help(bool include_print_options, PrinterTechnology printer_techn
 
     if (include_print_options) {
         boost::nowide::cout << std::endl;
-        print_config_def.print_cli_help(boost::nowide::cout, true, [printer_technology](const ConfigOptionDef &def)
+        PrintConfigDef::instance().print_cli_help(boost::nowide::cout, true, [printer_technology](const ConfigOptionDef &def)
             { return printer_technology == ptAny || def.printer_technology == ptAny || printer_technology == def.printer_technology; });
     } else {
         boost::nowide::cout
@@ -995,12 +1199,22 @@ extern "C" {
         for (size_t i = 0; i < argc; ++ i)
             argv_ptrs[i] = argv_narrow[i].data();
         // Call the UTF8 main.
+#ifdef SLIC3R_REST_SERVER_MODE
+        const std::optional<int> rest = run_rest_mode(argc, argv_ptrs.data());
+        if (rest)
+            return *rest;
+#endif
         return CLI().run(argc, argv_ptrs.data());
     }
 }
 #else /* _MSC_VER */
 int main(int argc, char **argv)
 {
+#ifdef SLIC3R_REST_SERVER_MODE
+    const std::optional<int> rest = run_rest_mode(argc, argv);
+    if (rest)
+        return *rest;
+#endif
     return CLI().run(argc, argv);
 }
 #endif /* _MSC_VER */

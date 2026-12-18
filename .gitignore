@@ -1,17 +1,18 @@
-Build
-Build.bat
-/build/
-MYMETA.json
-MYMETA.yml
+# ===== Build & packaging =====
+BUILD*
+Build*
+build*
 _build
 blib
-xs/buildtmp
+releases/
+
+# ===== Perl / XS =====
 *.o
-MANIFEST.bak
-xs/MANIFEST.bak
 xs/assertlib*
-.init_bundle.ini
-.vs/*
+MYMETA.*
+MANIFEST.bak
+
+# ===== Divers =====
 /src/TAGS
 /.vscode/
 build*
@@ -24,4 +25,21 @@ CMakeUserPresets.json
 **/bad_*
 # MacOS Ignores
 .DS_Store
+AGENT*
+Agent*
+agent*
 
+# ===== Resources (plugins) =====
+resources/plugins/*.zip
+resources/plugins/descriptions/
+
+# ===== Hidden files =====
+# Ignorer tout dot-file / dot-dossier, puis ré-autoriser l'utile.
+# Garder ce bloc EN DERNIER : les lignes "!…" doivent suivre « .* ».
+.*
+!.github/
+!.github/**
+!.gitignore
+!.gitattributes
+!.gitmodules
+!.clang-format

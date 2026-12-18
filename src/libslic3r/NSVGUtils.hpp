@@ -1,17 +1,22 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 Filip Sykala @Jony01
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_NSVGUtils_hpp_
 #define slic3r_NSVGUtils_hpp_
 
+#include <cmath>
+#include <cstddef>
 #include <memory>
 #include <string>
-#include <sstream>
-#include "Polygon.hpp"
-#include "ExPolygon.hpp"
+
 #include "EmbossShape.hpp" // ExPolygonsWithIds
-#include "nanosvg/nanosvg.h"    // load SVG file
+#include "ExPolygon.hpp"
+#include "Polygon.hpp"
+
+struct NSVGimage;
 
 // Helper function to work with nano svg
 namespace Slic3r {
@@ -71,6 +76,15 @@ std::unique_ptr<std::string> read_from_disk(const std::string &path);
 using NSVGimage_ptr = std::unique_ptr<NSVGimage, void (*)(NSVGimage*)>;
 NSVGimage_ptr nsvgParseFromFile(const std::string &svg_file_path, const char *units = "mm", float dpi = 96.0f);
 NSVGimage_ptr nsvgParse(const std::string& file_data, const char *units = "mm", float dpi = 96.0f);
+// Return the cached svg_file.image if it is already parsed.
+// Otherwise parse the SVG text in svg_file.file_data and store it in svg_file.image.
+// If file_data is null and path_in_3mf (the SVG's path inside a 3MF archive) is empty,
+// read the local file at svg_file.path into file_data, which stays populated even if
+// parsing fails. A non-empty path_in_3mf is never read from disk.
+// The returned pointer is borrowed from svg_file.image and stays valid until
+// svg_file.image is reset or destroyed.
+// Return nullptr if file_data is missing (3MF entry not loaded or svg_file.path empty),
+// the local file cannot be opened, or parsing fails.
 NSVGimage *init_image(EmbossShape::SvgFile &svg_file);
 
 /// <summary>

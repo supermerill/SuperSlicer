@@ -1,25 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Arrange scene construction borrows GUI selection/model data. Only the global
+   tower has an arrangement handler; instance-tower proxies are not model parts
+   and contribute neither selected object indices nor separate arrange shapes. */
 #include "ArrangeJob2.hpp"
 
-#include <numeric>
 #include <iterator>
-
-#include <libslic3r/Model.hpp>
-#include <libslic3r/TriangleMeshSlicer.hpp>
-#include <libslic3r/Geometry/ConvexHull.hpp>
-
-#include <libslic3r/SLAPrint.hpp>
-#include <libslic3r/Print.hpp>
-
-#include <slic3r/GUI/Plater.hpp>
-#include <slic3r/GUI/GLCanvas3D.hpp>
-#include <slic3r/GUI/GUI_App.hpp>
+#include <numeric>
 
 #include <boost/log/trivial.hpp>
 
+#include "libslic3r/Geometry/ConvexHull.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/SLAPrint.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
+
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/Plater.hpp"
 namespace Slic3r { namespace GUI {
 
 class GUISelectionMask: public arr2::SelectionMask {
@@ -28,16 +32,20 @@ class GUISelectionMask: public arr2::SelectionMask {
 public:
     explicit GUISelectionMask(const Selection *sel) : m_sel{sel} {}
 
+    // Read borrowed proxy selection and return true only for the global volume_id=0 tower, without mutation or ownership transfer.
     bool is_wipe_tower() const override
     {
-        return m_sel->is_wipe_tower();
+        return m_sel->is_wipe_tower() && m_sel->get_first_volume()->volume_idx() == 0;
     }
 
+    // Copy borrowed model selection into an owned per-object mask; tower proxies contribute no model indices, and allocation failures propagate.
     std::vector<bool> selected_objects() const override
     {
         auto selmap = m_sel->get_object_idxs();
 
-        std::vector<bool> ret(m_sel->get_model()->objects.size(), false);
+        std::vector<bool> ret(m_sel->get_model()->objects().size(), false);
+        if (m_sel->is_wipe_tower())
+            return ret;
 
         for (auto sel : selmap) {
             ret[sel] = true;
@@ -48,9 +56,9 @@ public:
 
     std::vector<bool> selected_instances(int obj_id) const override
     {
-        auto objcnt = static_cast<int>(m_sel->get_model()->objects.size());
+        auto objcnt = static_cast<int>(m_sel->get_model()->objects().size());
         auto icnt   = obj_id < objcnt ?
-                          m_sel->get_model()->objects[obj_id]->instances.size() :
+                          m_sel->get_model()->objects()[obj_id].instances.size() :
                           0;
 
         std::vector<bool> ret(icnt, false);
@@ -72,7 +80,7 @@ public:
 static Polygon get_wtpoly(const GLCanvas3D::WipeTowerInfo &wti)
 {
 
-    auto bb = scaled(wti.bounding_box());
+    BoundingBox bb = scale_bb(wti.bounding_box());
     Polygon poly = Polygon({
         {bb.min},
         {bb.max.x(), bb.min.y()},
@@ -81,7 +89,7 @@ static Polygon get_wtpoly(const GLCanvas3D::WipeTowerInfo &wti)
     });
 
     poly.rotate(wti.rotation());
-    poly.translate(scaled(wti.pos()));
+    poly.translate(scale_p(wti.pos()));
 
     return poly;
 }

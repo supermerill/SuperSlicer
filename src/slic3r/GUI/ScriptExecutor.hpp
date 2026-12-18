@@ -1,11 +1,56 @@
+///|/ Copyright (c) SuperSlicer 2023-2025 Remi Durand @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_ScriptExecutor_hpp_
 #define slic3r_ScriptExecutor_hpp_
 
-#include "libslic3r/Config.hpp"
-#include "OptionsGroup.hpp"
-
-#include <angelscript/include/angelscript.h>
 #include <angelscript/add_on/scriptbuilder/scriptbuilder.h>
+#include <angelscript/include/angelscript.h>
+
+#include "libslic3r/Config/ConfigDef.hpp"
+
+#include "OptionsGroup.hpp"
+namespace AngelScript{
+    
+template<class T>
+class PtrRelease
+{
+private:
+	T* ptr = nullptr;
+public:
+	PtrRelease() {}
+	PtrRelease(const PtrRelease&) = delete;
+	PtrRelease& operator=(PtrRelease const&) = delete;
+	~PtrRelease() { if (nullptr != ptr) ptr->Release(); }
+
+	/// @brief this reset release its ownership and re-acquire another one
+	void reset(T* p) noexcept
+	{
+		assert((nullptr == p) || (ptr != p)); // auto-reset not allowed
+		if (nullptr != ptr) ptr->Release();
+		ptr = p;
+	}
+	// underlying pointer operations :
+	inline T& operator*()  const noexcept
+	{
+		assert(nullptr != ptr);
+		return *ptr;
+	}
+	inline T* operator->() const noexcept
+	{
+		assert(nullptr != ptr);
+		return ptr;
+	}
+	inline T* get()  const noexcept
+	{
+		// no assert, can return nullptr
+		return ptr;
+	}
+};
+    
+} // namespace AngelScript
 
 namespace Slic3r { namespace GUI {
 

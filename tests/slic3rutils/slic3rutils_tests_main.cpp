@@ -1,6 +1,21 @@
 #include <catch_main.hpp>
 
-#include "slic3r/Utils/Http.hpp"
+#include "profile_config_runtime.hpp"
+#include "libslic3r/Updater/Http.hpp"
+
+namespace {
+
+// The arrange job tests load INI profiles that contain options owned by plugins.
+struct Slic3rUtilsTestRuntime : Catch::TestEventListenerBase {
+    using Catch::TestEventListenerBase::TestEventListenerBase;
+
+    // Populate process-wide configuration definitions and caches once before profile-loading tests run.
+    void testRunStarting(const Catch::TestRunInfo &) override { Slic3r::Test::initialize_profile_config_definitions(); }
+};
+
+CATCH_REGISTER_LISTENER(Slic3rUtilsTestRuntime)
+
+} // namespace
 
 TEST_CASE("Check SSL certificates paths", "[Http][NotWorking]") {
     

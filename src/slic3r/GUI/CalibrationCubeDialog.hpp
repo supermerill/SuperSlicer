@@ -1,8 +1,14 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_GUI_CalibrationCubeDialog_hpp_
 #define slic3r_GUI_CalibrationCubeDialog_hpp_
 
 #include "CalibrationAbstractDialog.hpp"
-#include "Widgets/ComboBox.hpp"
+
+class ComboBox;
 
 namespace Slic3r { 
 namespace GUI {

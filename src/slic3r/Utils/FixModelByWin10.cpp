@@ -1,7 +1,11 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#include "FixModelByWin10.hpp"
 #ifdef HAS_WIN10SDK
 
 #ifndef NOMINMAX
@@ -18,8 +22,6 @@
 #include <winrt/windows.storage.provider.h>
 #include <winrt/windows.graphics.printing3d.h>
 
-#include "FixModelByWin10.hpp"
-
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -35,11 +37,11 @@
 
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
 #include "libslic3r/Format/3mf.hpp"
-#include "../GUI/GUI.hpp"
-#include "../GUI/I18N.hpp"
-#include "../GUI/MsgDialog.hpp"
+#include "slic3r/GUI/GUI.hpp"
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/MsgDialog.hpp"
 
 #include <wx/msgdlg.h>
 #include <wx/progdlg.h>
@@ -394,19 +396,19 @@ bool fix_model_by_win10_sdk_gui(ModelObject &model_object, int volume_idx, wxPro
 				on_progress(L("Loading repaired model"), 80);
 				DynamicPrintConfig config;
 				ConfigSubstitutionContext config_substitutions{ ForwardCompatibilitySubstitutionRule::EnableSilent };
-				bool loaded = Slic3r::load_3mf(path_dst.string().c_str(), config, config_substitutions, &model, false);
+				bool loaded = Slic3r::load_3mf(path_dst.string().c_str(), config, config_substitutions, &model, false, false);
 			    boost::filesystem::remove(path_dst);
 				if (! loaded)
 	 				throw Slic3r::RuntimeError("Import of the repaired 3mf file failed");
-	 			if (model.objects.size() == 0)
+	 			if (model.objects().size() == 0)
 	 				throw Slic3r::RuntimeError("Repaired 3MF file does not contain any object");
-	 			if (model.objects.size() > 1)
+	 			if (model.objects().size() > 1)
 	 				throw Slic3r::RuntimeError("Repaired 3MF file contains more than one object");
-	 			if (model.objects.front()->volumes.size() == 0)
+	 			if (model.objects().front().volumes.size() == 0)
 	 				throw Slic3r::RuntimeError("Repaired 3MF file does not contain any volume");
-				if (model.objects.front()->volumes.size() > 1)
+				if (model.objects().front().volumes.size() > 1)
 	 				throw Slic3r::RuntimeError("Repaired 3MF file contains more than one volume");
-	 			meshes_repaired.emplace_back(std::move(model.objects.front()->volumes.front()->mesh()));
+	 			meshes_repaired.emplace_back(std::move(model.objects().front().volumes.front()->mesh()));
 			}
 			for (size_t i = 0; i < volumes.size(); ++ i) {
 				volumes[i]->set_mesh(std::move(meshes_repaired[i]));

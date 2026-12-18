@@ -1,119 +1,96 @@
 #!/bin/bash
-
-#
-# This script can download and compile dependencies, compile SuperSlicer
-# and optional build a .tgz and an appimage.
-#
-# Original script from SuperSlicer by supermerill https://github.com/supermerill/SuperSlicer
-#
-# Change log:
-#
-# 20 Nov 2023, wschadow, branding and minor changes
-# 01 Jan 2024, wschadow, added build options
-#
-
-# Our sysctl call may be run as normal user,
-# but /sbin is not always in normal users' PATH.
-if [[ -f /sbin/sysctl && -x /sbin/sysctl ]]; then sysctl_bin=/sbin/sysctl
-else sysctl_bin=sysctl  # If not found in sbin, hope
-fi
-
-export ROOT=`pwd`
-export NCORES=`nproc`
-
-VERSION_NUMBER=""
-while getopts ":iagvh" opt; do
-  case ${opt} in
-    i )
-        export BUILD_IMAGE="1"
-        ;;
-    a )
-        export BUILD_APP="1"
-        ;;
-    g )
-        export FORCE_GTK2="1"
-        ;;
-    v )
-        export VERSION_NUMBER="-@SLIC3R_VERSION_FULL@"
-        ;;
-    h ) echo "Usage: ./BuildLinuxImage.sh [-g][-i][-a][-h]"
-        echo "   -g: force gtk2 build"
-        echo "   -i: generate .tgz and Appimage (optional)"
-        echo "   -a: generate app (optional)"
-        echo "   -v: with version number (optional)"
-        echo "   -h: help"
-        exit 0
-        ;;
-  esac
+# -a prepares package/ from the build. -i reads it to publish a .tgz and
+# patches a separate copy for the AppImage, leaving the prepared tree intact.
+# Original script from SuperSlicer by supermerill, packaging changes by wschadow.
+set -e
+prepare=
+publish=
+gtk=GTK3
+version=
+while getopts "iagvh" opt; do
+    case "$opt" in
+        i) publish=yes ;;
+        a) prepare=yes ;;
+        g) gtk=GTK2 ;;
+        v) version="-@SLIC3R_VERSION_FULL@" ;;
+        h) echo "Usage: $0 [-a] [-i] [-g] [-v]"; exit 0 ;;
+        *) exit 2 ;;
+    esac
 done
-
-if [[ -n "$BUILD_APP" ]]
-then
-    echo -e "\n[7/8] Generating Linux app ..."
-    # create directory and copy into it
-    if [ -d "package" ]
-    then
-        rm -rf package/*
-        rm -rf package/.* 2&>/dev/null
-    else
-        mkdir package
-    fi
-    mkdir package/bin
-
-    # copy Resources
-    cp -rf ../resources/ package/resources
-    cp -f bin/@SLIC3R_APP_CMD@ package/bin/@SLIC3R_APP_CMD@
-    cp -f src/OCCTWrapper.so package/bin    
-    ln -rs package/bin/@SLIC3R_APP_CMD@ package/bin/@GCODEVIEWER_APP_CMD@
-    # remove unneeded po from resources
-    find package/resources/localization -name "*.po" -type f -delete
-    find package/resources/localization -name "*.pot" -type f -delete
-    find package/resources/localization -name "*.ini" -type f -delete
-    find package/resources/localization -name "*.py" -type f -delete
-    find package/resources/localization -name "*.md" -type f -delete
-    find package/resources/localization -name "*.txt" -type f -delete
-    find package/resources/localization -name "*database*" -type f -delete
-    find package/resources/localization -name "Slic3r.mo" -type f -delete
-
-    # copy occtwrapper
-    cp src/OCCTWrapper.so package/bin/OCCTWrapper.so
-
-    # create bin
-    echo -e '#!/bin/bash\nDIR=$(readlink -f "$0" | xargs dirname)\nexport LD_LIBRARY_PATH="$DIR/bin"\nexec "$DIR/bin/@SLIC3R_APP_CMD@" "$@"' > package/@SLIC3R_APP_CMD@
-    chmod ug+x package/@SLIC3R_APP_CMD@
-    echo -e '#!/bin/bash\nDIR=$(readlink -f "$0" | xargs dirname)\nexport LD_LIBRARY_PATH="$DIR/bin"\nexec "$DIR/bin/@GCODEVIEWER_APP_CMD@" "$@"' > package/@GCODEVIEWER_APP_CMD@
-    chmod ug+x package/@GCODEVIEWER_APP_CMD@
-    echo -e "\n... done\n"
+config=${SLIC3R_IMAGE_CONFIG:-@CMAKE_BUILD_TYPE@}
+bin=bin
+occt=src/OCCTWrapper.so
+if [[ -n "@CMAKE_CONFIGURATION_TYPES@" || -z "$config" ]]; then
+    config=${SLIC3R_IMAGE_CONFIG:?Set SLIC3R_IMAGE_CONFIG to the image build configuration}
 fi
+if [[ -n "@CMAKE_CONFIGURATION_TYPES@" ]]; then
+    bin="$config/bin"
+    occt="src/$config/OCCTWrapper.so"
+fi
+if [[ "$gtk" != "GTK@SLIC3R_GTK@" ]]; then
+    echo "Reconfigure with -s: expected $gtk, configured GTK@SLIC3R_GTK@" >&2
+    exit 1
+fi
+cmd="@SLIC3R_APP_CMD@"
+key="@SLIC3R_APP_KEY@"
+viewer="@GCODEVIEWER_APP_CMD@"
+gen=src/generated-resources
+check=("@Python3_EXECUTABLE@" -B ../src/platform/plugin_image.py --platform linux --arch "@_image_arch@"
+    --manifest "$gen/plugin-packages-$config.txt" --defaults "$gen/plugins/default_activated.ini"
+    --packages "@_image_resources@/plugins" --resources package/resources
+    --image-root package --app-key "$key" --source-resources ../resources
+    --built "$bin/$cmd" --executable "package/bin/$cmd" --occt "$occt")
 
-if [[ -n "$BUILD_IMAGE" ]]
-then
-    echo -e "\n[8/8] Creating .tgz and Appimage for distribution ...\n"
-
-    pushd package > /dev/null
-    if [[ -z "$FORCE_GTK2" ]]
-    then
-       tar -czvf ../@SLIC3R_APP_KEY@${VERSION_NUMBER}-linux-x64-GTK3.tgz .  &>/dev/null
-    else
-       tar -czvf ../@SLIC3R_APP_KEY@${VERSION_NUMBER}-linux-x64-GTK2.tgz .  &>/dev/null
-    fi
-
-    echo "> ls package/.."
-    ls -al ..
-    echo "> ls package/../src"
-    ls -al ../src
-    echo "> ls -al ROOT(build)/bin"
-    ls -al $ROOT/bin
-    echo "> ls -al ROOT(build)/src"
-    ls -al $ROOT/src
-    chmod +x ../src/build_appimage.sh
-    ../src/build_appimage.sh
-    popd  > /dev/null
-    if [[ -z "$FORCE_GTK2" ]]
-    then
-		mv package/"@SLIC3R_APP_KEY@_ubu64.AppImage" "@SLIC3R_APP_KEY@${VERSION_NUMBER}-linux-x64-GTK3.AppImage"
-    else
-        mv package/"@SLIC3R_APP_KEY@_ubu64.AppImage" "@SLIC3R_APP_KEY@${VERSION_NUMBER}-linux-x64-GTK2.AppImage"
-    fi
-    echo -e "\n... done\n"
+if [[ -L package ]]; then
+    echo "cp -a copies links as links; refusing the link at package. Remove it and rerun BuildLinux.sh -s." >&2
+    exit 1
+fi
+if [[ -n "$prepare" ]]; then
+    rm -rf package
+    mkdir -p package/bin
+    cp -R ../resources package/resources
+    cp "$bin/$cmd" "$occt" package/bin/
+    ln -s "$cmd" "package/bin/$viewer"
+    find package/resources/localization -type f \( -name '*.po' -o -name '*.pot' -o -name '*.ini' \
+        -o -name '*.py' -o -name '*.md' -o -name '*.txt' -o -name '*database*' \) -delete
+    if [[ "$key" != Slic3r ]]; then find package/resources/localization -name Slic3r.mo -delete; fi
+    "@Python3_EXECUTABLE@" -B ../src/platform/download_vendor_bundles.py package/resources
+    for program in "$cmd" "$viewer"; do
+        cat > "package/$program" <<EOF
+#!/bin/bash
+DIR=\$(dirname "\$(readlink -f "\$0")")
+export LD_LIBRARY_PATH="\$DIR/bin"
+exec "\$DIR/bin/$program" "\$@"
+EOF
+        chmod ug+x "package/$program"
+    done
+    "${check[@]}" --mode overlay
+fi
+if [[ -n "$publish" ]]; then
+    # cp -a copies links as links. Refuse any link at a path the AppImage step writes.
+    icons=usr/share/icons/hicolor/192x192/apps
+    for path in bin "bin/$cmd" AppRun "$key.png" "$key.desktop" usr usr/share usr/share/icons \
+        usr/share/icons/hicolor usr/share/icons/hicolor/192x192 "$icons" "$icons/$key.png"; do
+        if [[ -L "package/$path" ]]; then
+            echo "cp -a copies links as links; refusing the link at package/$path. Remove it and rerun BuildLinux.sh -s." >&2
+            exit 1
+        fi
+    done
+    "${check[@]}" --mode check || { echo "Invalid staging; rerun BuildLinux.sh -s" >&2; exit 1; }
+    work=$(mktemp -d "$PWD/.linux-image.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    base="$key$version-linux-x64-$gtk"
+    cp -a package "$work/tree"
+    # Neither the tarball nor the tool's output check may reuse an earlier AppImage.
+    rm -f "$work/tree/$key-x86_64.AppImage" "$work/tree/${key}_ubu64.AppImage"
+    tar -czf "$work/$base.tgz" -C "$work/tree" .
+    test -s "$work/$base.tgz" || { echo "Missing or empty $base.tgz; rerun BuildLinux.sh -s -i" >&2; exit 1; }
+    script="$PWD/src/build_appimage.sh"
+    (cd "$work/tree" && sh "$script")
+    image="$work/tree/${key}_ubu64.AppImage"
+    [[ -f "$image" && ! -L "$image" && -s "$image" ]] || {
+        echo "Expected a regular non-empty $image; rerun BuildLinux.sh -s -i" >&2; exit 1;
+    }
+    mv "$work/tree/${key}_ubu64.AppImage" "$work/$base.AppImage"
+    mv -f "$work/$base.tgz" "$work/$base.AppImage" .
 fi

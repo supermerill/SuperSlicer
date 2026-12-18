@@ -1,27 +1,55 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "GLGizmoCut.hpp"
-#include "slic3r/GUI/GLCanvas3D.hpp"
+
+#include <algorithm>
 
 #include <GL/glew.h>
 
-#include <algorithm>
 #include <wx/progdlg.h>
 
-#include "slic3r/GUI/GUI_App.hpp"
-#include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/GUI_ObjectManipulation.hpp"
-#include "slic3r/GUI/GUI_Factories.hpp"
-#include "slic3r/GUI/format.hpp"
-#include "slic3r/Utils/UndoRedo.hpp"
-#include "slic3r/Utils/FixModelByWin10.hpp"
-#include "libslic3r/AppConfig.hpp"
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/PointUtils.hpp"
 #include "libslic3r/TriangleMeshSlicer.hpp"
 
 #include "imgui/imgui_internal.h"
+#include "slic3r/GUI/format.hpp"
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI_Factories.hpp"
+#include "slic3r/GUI/GUI_ObjectManipulation.hpp"
 #include "slic3r/GUI/MsgDialog.hpp"
+#include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/FixModelByWin10.hpp"
+#include "slic3r/Utils/UndoRedo.hpp"
+
+/*
+The cut tool previews cuts and connectors on the canvas.
+The GUI owns selection and undo state. CutUtils creates the cut geometry.
+It also updates cut groups. A group links objects through a shared cut ID
+plus a consistency counter.
+
+Operation notes:
+- update_object_cut_id: prepare the source group's state
+- Cut::perform_*: create the chosen cut results
+- Plater::apply_cut_object_to_model: copy the results into the scene
+- synchronize_model_after_cut: update the remaining group members
+
+Representative direct calls (branches are not a timeline):
+
+    GLGizmoCut3D::perform_cut()
+        |-- update_object_cut_id()
+        |-- cut.perform_by_contour()
+        |-- cut.perform_with_groove()
+        |-- cut.perform_with_plane()
+        |-- plater->apply_cut_object_to_model()
+        `-- synchronize_model_after_cut()
+*/
 
 namespace Slic3r {
 namespace GUI {
@@ -1475,7 +1503,7 @@ bool GLGizmoCut3D::on_is_activable() const
     if (object_idx < 0 || selection.is_wipe_tower())
         return false;
 
-    if (const ModelObject* mo = wxGetApp().plater()->model().objects[object_idx];
+    if (const ModelObject *mo = &wxGetApp().plater()->model().objects()[object_idx];
         mo->is_cut() && mo->volumes.size() == 1) {
         const ModelVolume* volume = mo->volumes[0];
         if (volume->is_cut_connector() && volume->cut_info.connector_type == CutConnectorType::Dowel)
@@ -1751,7 +1779,7 @@ void GLGizmoCut3D::update_bb()
 
         // check, if mode is set to Planar, when object has a connectors
         if (const int object_idx = m_parent.get_selection().get_object_idx();
-            object_idx >= 0 && !wxGetApp().plater()->model().objects[object_idx]->cut_connectors.empty())
+            object_idx >= 0 && !wxGetApp().plater()->model().objects()[object_idx].cut_connectors.empty())
             m_mode = size_t(CutMode::cutPlanar);
 
         invalidate_cut_plane();
@@ -2440,7 +2468,7 @@ void GLGizmoCut3D::reset_cut_by_contours()
 void GLGizmoCut3D::process_contours()
 {
     const Selection& selection = m_parent.get_selection();
-    const ModelObjectPtrs& model_objects = selection.get_model()->objects;
+    const ModelObjectPtrs model_objects = selection.get_model()->object_ptrs();
 
     const int instance_idx = selection.get_instance_idx();
     if (instance_idx < 0)
@@ -3056,7 +3084,7 @@ void GLGizmoCut3D::toggle_model_objects_visibility()
         m_parent.toggle_model_objects_visibility(false);
     else if (!m_part_selection.valid() && !has_active_volume) {
         const Selection& selection = m_parent.get_selection();
-        const ModelObjectPtrs& model_objects = selection.get_model()->objects;
+        const ModelObjectPtrs model_objects = selection.get_model()->object_ptrs();
         m_parent.toggle_model_objects_visibility(true, model_objects[selection.get_object_idx()], selection.get_instance_idx());        
     }
 }
@@ -3224,7 +3252,7 @@ Transform3d GLGizmoCut3D::get_cut_matrix(const Selection& selection)
 {
     const int instance_idx = selection.get_instance_idx();
     const int object_idx = selection.get_object_idx();
-    ModelObject* mo = selection.get_model()->objects[object_idx];
+    ModelObject *mo = &selection.get_model()->objects()[object_idx];
     if (!mo)
         return Transform3d::Identity();
 
@@ -3236,27 +3264,6 @@ Transform3d GLGizmoCut3D::get_cut_matrix(const Selection& selection)
     cut_center_offset[Z] -= sla_shift_z;
 
     return translation_transform(cut_center_offset) * m_rotation_m;
-}
-
-void update_object_cut_id(CutObjectBase& cut_id, ModelObjectCutAttributes attributes, const int dowels_count)
-{
-    // we don't save cut information, if result will not contains all parts of initial object
-    if (!attributes.has(ModelObjectCutAttribute::KeepUpper) ||
-        !attributes.has(ModelObjectCutAttribute::KeepLower) ||
-        attributes.has(ModelObjectCutAttribute::InvalidateCutInfo))
-        return;
-
-    if (cut_id.id().invalid())
-        cut_id.init();
-    // increase check sum, if it's needed
-    {
-        int cut_obj_cnt = -1;
-        if (attributes.has(ModelObjectCutAttribute::KeepUpper))    cut_obj_cnt++;
-        if (attributes.has(ModelObjectCutAttribute::KeepLower))    cut_obj_cnt++;
-        if (attributes.has(ModelObjectCutAttribute::CreateDowels)) cut_obj_cnt+= dowels_count;
-        if (cut_obj_cnt > 0)
-            cut_id.increase_check_sum(size_t(cut_obj_cnt));
-    }
 }
 
 static void check_objects_after_cut(const ModelObjectPtrs& objects)
@@ -3359,13 +3366,6 @@ static void check_objects_after_cut(const ModelObjectPtrs& objects)
     }
 }
 
-void synchronize_model_after_cut(Model& model, const CutObjectBase& cut_id)
-{
-    for (ModelObject* obj : model.objects)
-        if (obj->is_cut() && obj->cut_id.has_same_id(cut_id) && !obj->cut_id.is_equal(cut_id))
-            obj->cut_id.copy(cut_id);
-}
-
 void GLGizmoCut3D::perform_cut(const Selection& selection)
 {
     if (!can_perform_cut())
@@ -3376,7 +3376,7 @@ void GLGizmoCut3D::perform_cut(const Selection& selection)
     wxCHECK_RET(instance_idx >= 0 && object_idx >= 0, "GLGizmoCut: Invalid object selection");
 
     Plater* plater = wxGetApp().plater();
-    ModelObject* mo = plater->model().objects[object_idx];
+    ModelObject *mo = &plater->model().objects()[object_idx];
     if (!mo)
         return;
 

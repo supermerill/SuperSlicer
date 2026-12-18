@@ -26,6 +26,7 @@
 
 #include <libslic3r/MTUtils.hpp>
 #include <libslic3r/I18N.hpp>
+#include "libslic3r/PointUtils.hpp"
 
 namespace Slic3r {
 namespace sla {
@@ -69,6 +70,27 @@ const VoxelGrid &get_grid(const Interior &interior)
 VoxelGrid &get_grid(Interior &interior)
 {
     return *interior.gridptr;
+}
+
+InteriorPtr generate_interior(const indexed_triangle_set &mesh,
+                              const HollowingConfig &hc,
+                              const JobController &ctl)
+{
+    auto voxel_scale = get_voxel_scale(its_volume(mesh), hc);
+    auto statusfn = [&ctl](int){ return ctl.stopcondition && ctl.stopcondition(); };
+    auto grid = mesh_to_grid(mesh, MeshToGridParams{}
+                                              .voxel_scale(voxel_scale)
+                                              .exterior_bandwidth(3.f)
+                                              .interior_bandwidth(3.f)
+                                              .statusfn(statusfn));
+
+    if (!grid || (ctl.stopcondition && ctl.stopcondition()))
+        return {};
+
+//    if (its_is_splittable(mesh))
+    grid = redistance_grid(*grid, 0.0f, 3.f, 3.f);
+
+    return grid ? generate_interior(*grid, hc, ctl) : InteriorPtr{};
 }
 
 InteriorPtr generate_interior(const VoxelGrid       &vgrid,
@@ -248,6 +270,12 @@ bool DrainHole::get_intersections(const Vec3f& s, const Vec3f& dir,
         std::swap(out[0], out[1]);
 
     return true;
+}
+
+void swap_normals(indexed_triangle_set &its)
+{
+    for (auto &face : its.indices)
+        std::swap(face(0), face(2));
 }
 
 void cut_drainholes(std::vector<ExPolygons> & obj_slices,
@@ -599,9 +627,9 @@ struct FaceHash {
     {
         // Scale to integer to avoid floating points
         std::array<Vec<3, int64_t>, 3> pts = {
-            scaled<int64_t>(vertices[face(0)]),
-            scaled<int64_t>(vertices[face(1)]),
-            scaled<int64_t>(vertices[face(2)])
+            scale_p<int64_t>(vertices[face(0)]),
+            scale_p<int64_t>(vertices[face(1)]),
+            scale_p<int64_t>(vertices[face(2)])
         };
 
         // Get the first two sides of the triangle, do a cross product and move
@@ -697,7 +725,7 @@ std::vector<bool> create_exclude_mask(const indexed_triangle_set   &its,
 
             Linef3 holeaxis{dhpos, dhend};
 
-            double D_hole_center = line_alg::distance_to(holeaxis, tr_center);
+            double D_hole_center = std::sqrt(line_alg::distance_to_squared(holeaxis, tr_center));
             double D_hole        = std::abs(D_hole_center - dh.radius);
             float dot            = dh.normal.dot(face_normal);
 

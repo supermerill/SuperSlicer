@@ -1,6 +1,8 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2022 Tomáš Mészáros @tamasmeszaros, Lukáš Hejl @hejllukas, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef PRUSASLICER_AABBMESH_H
 #define PRUSASLICER_AABBMESH_H
@@ -17,7 +19,7 @@
 // #define SLIC3R_HOLE_RAYCASTER
 
 #ifdef SLIC3R_HOLE_RAYCASTER
-  #include "libslic3r/SLA/Hollowing.hpp"
+  #include "libslic3r/SLA/DrainHole.hpp"
 #endif
 
 struct indexed_triangle_set;
@@ -139,7 +141,6 @@ public:
     const VertexFaceIndex &vertex_face_index() const { return m_vfidx; }
     const std::vector<Vec3i32> &face_neighbor_index() const { return m_fnidx; }
 };
-
 
 } // namespace Slic3r::sla
 

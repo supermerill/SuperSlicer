@@ -1,9 +1,14 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2022 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_ObjectID_hpp_
 #define slic3r_ObjectID_hpp_
+
+#include <cstddef>
+#include <cstdint>
 
 #include <cereal/access.hpp>
 #include <cereal/types/base_class.hpp>
@@ -173,8 +178,8 @@ public:
     }
 
     void init()                                 { this->set_new_unique_id(); }
-    bool has_same_id(const CutObjectBase& rhs)  { return this->id() == rhs.id(); }
-    bool is_equal(const CutObjectBase& rhs)     { return this->id()             == rhs.id() && 
+    bool has_same_id(const CutObjectBase& rhs) const { return this->id() == rhs.id(); }
+    bool is_equal(const CutObjectBase& rhs) const    { return this->id()             == rhs.id() && 
                                                          this->check_sum()      == rhs.check_sum() && 
                                                          this->connectors_cnt() == rhs.connectors_cnt() ; }
 

@@ -1,15 +1,19 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Enrico Turri @enricoturri1966, David Kocík @kocikdav, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+#include "Slicing.hpp"
+
 #include <limits>
 
-#include "libslic3r.h"
-#include "Slicing.hpp"
-#include "SlicingAdaptive.hpp"
-#include "PrintConfig.hpp"
-#include "Model.hpp"
+#include "Api/plugin/cpp/LayerHeightLimits.hpp"
+#include "Config/FFFPrintConfig.hpp"
 #include "Flow.hpp"
+#include "libslic3r.h"
+#include "Model.hpp"
+#include "SlicingAdaptive.hpp"
 
 // #define SLIC3R_DEBUG
 
@@ -23,11 +27,23 @@
     #include <cassert>
 #endif
 
+/* Resolve host slicing parameters and variable layer-height profiles from print,
+   object and extruder settings. SDK LayerHeightLimits helpers define the common
+   policy in millimeters: a 0.01 mm floor, an eighth of the nozzle diameter for an
+   unset minimum, and 75 percent of it for an unset or disabled maximum. Callers retain
+   their z-step rounding and minimum/maximum reconciliation. These are software
+   limits, not a guarantee of physical printer resolution.
+
+       SlicingParameters::create_from_config()
+           |-- min_layer_height_from_nozzle(): resolve and round each minimum
+           `-- max_layer_height_from_nozzle(): resolve, clamp and round each maximum
+       Slicing::min_layer_height_from_nozzle() / max_layer_height_from_nozzle()
+           `-- expose the same policy to dynamic-config profile tools
+*/
+
 namespace Slic3r
 {
 
-static const double MIN_LAYER_HEIGHT = 0.01;
-static const double MIN_LAYER_HEIGHT_DEFAULT = 0.07;
 // fields are with 8-number precision after the dot
 double check_z_step(const double val, const double z_step) {
     if (z_step <= EPSILON) return val;
@@ -51,8 +67,9 @@ inline bool test_z_step(const double val, const double z_step) {
 // idx_nozzle began at 0
 inline double min_layer_height_from_nozzle(const PrintConfig &print_config, uint16_t idx_nozzle)
 {
-    double min_layer_height = print_config.min_layer_height.get_abs_value(idx_nozzle, print_config.nozzle_diameter.get_at(idx_nozzle));
-    return check_z_step( (min_layer_height == 0.) ? (MIN_LAYER_HEIGHT_DEFAULT) : std::max(MIN_LAYER_HEIGHT, min_layer_height), print_config.z_step);
+    const double nozzle_dmr = print_config.nozzle_diameter.get_at(idx_nozzle);
+    double min_layer_height = print_config.min_layer_height.get_effective_value(nozzle_dmr, idx_nozzle);
+    return check_z_step(slic3r_api::min_layer_height_mm(min_layer_height, nozzle_dmr), print_config.z_step);
 }
 
 // Maximum layer height for the variable layer height algorithm, 3/4 of a nozzle diameter by default,
@@ -62,8 +79,10 @@ inline double max_layer_height_from_nozzle(const PrintConfig &print_config, uint
 {
     double min_layer_height = min_layer_height_from_nozzle(print_config, idx_nozzle);
     double nozzle_dmr = print_config.nozzle_diameter.get_at(idx_nozzle);
-    double max_layer_height = print_config.max_layer_height.get_abs_value(idx_nozzle, nozzle_dmr);
-    return check_z_step(std::max(min_layer_height, (max_layer_height == 0. || !print_config.max_layer_height.is_enabled()) ? (0.75 * nozzle_dmr) : max_layer_height), print_config.z_step);
+    double max_layer_height = print_config.max_layer_height.get_effective_value(nozzle_dmr, idx_nozzle);
+    return check_z_step(std::max(min_layer_height,
+                                 slic3r_api::max_layer_height_mm(max_layer_height, print_config.max_layer_height.is_enabled(), nozzle_dmr)),
+                        print_config.z_step);
 }
 
 // Minimum layer height for the variable layer height algorithm.
@@ -71,7 +90,8 @@ inline double max_layer_height_from_nozzle(const PrintConfig &print_config, uint
 double Slicing::min_layer_height_from_nozzle(const DynamicPrintConfig &print_config, uint16_t idx_nozzle)
 {
     double min_layer_height = print_config.get_computed_value("min_layer_height", idx_nozzle);
-    return check_z_step((min_layer_height == 0.) ? (MIN_LAYER_HEIGHT_DEFAULT) : std::max(MIN_LAYER_HEIGHT, min_layer_height), print_config.opt_float("z_step"));
+    const double nozzle_dmr = print_config.opt_float("nozzle_diameter", idx_nozzle);
+    return check_z_step(slic3r_api::min_layer_height_mm(min_layer_height, nozzle_dmr), print_config.opt_float("z_step"));
 }
 
 // Maximum layer height for the variable layer height algorithm, 3/4 of a nozzle diameter by default,
@@ -82,7 +102,9 @@ double Slicing::max_layer_height_from_nozzle(const DynamicPrintConfig &print_con
     double min_layer_height = min_layer_height_from_nozzle(print_config, idx_nozzle);
     double max_layer_height = print_config.get_computed_value("max_layer_height", idx_nozzle);
     double nozzle_dmr       = print_config.opt_float("nozzle_diameter", idx_nozzle);
-    return check_z_step(std::max(min_layer_height, (max_layer_height == 0. || !print_config.is_enabled("max_layer_height", idx_nozzle)) ? (0.75 * nozzle_dmr) : max_layer_height), print_config.opt_float("z_step"));
+    return check_z_step(std::max(min_layer_height,
+                                 slic3r_api::max_layer_height_mm(max_layer_height, print_config.is_enabled("max_layer_height", idx_nozzle), nozzle_dmr)),
+                        print_config.opt_float("z_step"));
 }
 
 
@@ -91,7 +113,7 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
     const PrintObjectConfig &object_config,
     const PrintRegionConfig &default_region_config,
 	double				     object_height,
-	const std::set<uint16_t> &object_extruders)
+	const std::set<extruder_index_t> &object_extruders)
 {
     // if the first_layer_height setting depends of the nozzle width, use the first one. Apply the z_step
 
@@ -100,11 +122,11 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
     double min_nozzle_diameter = print_config.nozzle_diameter.get_at(0);
     if (object_config.first_layer_height.percent) {
         first_layer_height = 1000000000.;
-        for (uint16_t extruder_id : object_extruders) {
+        for (extruder_index_t extruder_id : object_extruders) {
             if (print_config.nozzle_diameter.size() <= extruder_id)
                 break;
             double nozzle_diameter = print_config.nozzle_diameter.get_at(extruder_id);
-            first_layer_height = std::min(first_layer_height, object_config.first_layer_height.get_abs_value(nozzle_diameter));
+            first_layer_height = std::min(first_layer_height, object_config.first_layer_height.get_effective_value(nozzle_diameter));
             min_nozzle_diameter = std::min(nozzle_diameter, min_nozzle_diameter);
         }
         if (first_layer_height == 1000000000.)
@@ -113,9 +135,9 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
     
     first_layer_height = check_z_step(first_layer_height, print_config.z_step);
     assert(first_layer_height > 0);
-    for (uint16_t extruder_id : object_extruders)
+    for (extruder_index_t extruder_id : object_extruders)
         assert(first_layer_height >=
-               print_config.min_layer_height.get_abs_value(extruder_id, print_config.nozzle_diameter.get_at(extruder_id)) - EPSILON);
+               print_config.min_layer_height.get_effective_value(print_config.nozzle_diameter.get_at(extruder_id), extruder_id) - EPSILON);
     if (first_layer_height <= EPSILON)
         object_config.layer_height.value;
     first_layer_height = check_z_step(first_layer_height, print_config.z_step);
@@ -173,7 +195,7 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
     params.max_suport_layer_height = 0;
     params.min_suport_layer_height = 0;
     // params.exact_last_layer_height = object_config.exact_last_layer_height.value;
-    if (object_config.support_material.value || params.base_raft_layers > 0 || object_config.support_material_enforce_layers > 0) {
+    if (object_config.support_material.value || object_config.support_material_enforce_layers > 0) {
         // Has some form of support. Add the support layers to the minimum / maximum layer height limits.
         if (object_config.support_material_extruder > 0)
             params.min_layer_height = std::max(params.min_layer_height, min_support_material_height);
@@ -189,12 +211,12 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
             params.min_suport_layer_height = params.min_layer_height;
     }
     if (object_extruders.empty()) {
-        params.min_layer_height = std::max(params.min_layer_height, min_layer_height_from_nozzle(print_config, 1));
-        params.max_layer_height = std::min(params.max_layer_height, max_layer_height_from_nozzle(print_config, 1));
+        params.min_layer_height = std::max(params.min_layer_height, min_layer_height_from_nozzle(print_config, 0));
+        params.max_layer_height = std::min(params.max_layer_height, max_layer_height_from_nozzle(print_config, 0));
     } else {
-        for (unsigned int extruder_id : object_extruders) {
-            params.min_layer_height = std::max(params.min_layer_height, min_layer_height_from_nozzle(print_config, extruder_id + 1));
-            params.max_layer_height = std::min(params.max_layer_height, max_layer_height_from_nozzle(print_config, extruder_id + 1));
+        for (extruder_index_t extruder_id : object_extruders) {
+            params.min_layer_height = std::max(params.min_layer_height, min_layer_height_from_nozzle(print_config, extruder_id));
+            params.max_layer_height = std::min(params.max_layer_height, max_layer_height_from_nozzle(print_config, extruder_id));
         }
     }
 
@@ -235,15 +257,15 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
 
     if (object_config.raft_contact_distance_type.value != zdNone) {
         params.gap_raft_object = object_config.raft_contact_distance
-                                     .value; // get_abs_value(support_material_interface_extruder_dmr);
+                                     .value; // get_effective_value(support_material_interface_extruder_dmr);
         if (object_config.raft_contact_distance_type.value == zdFilament) {
             if (default_region_config.bridge_type == BridgeType::btFromNozzle) {
                 float nzd_avg = 0;
-                for (unsigned int extruder_id : object_extruders) {
-                    nzd_avg += print_config.nozzle_diameter.get_at(extruder_id - 1);
+                for (extruder_index_t extruder_id : object_extruders) {
+                    nzd_avg += print_config.nozzle_diameter.get_at(extruder_id);
                 }
                 nzd_avg /= object_extruders.size();
-                params.gap_raft_object += nzd_avg * sqrt(default_region_config.bridge_flow_ratio.get_abs_value(1)) -
+                params.gap_raft_object += nzd_avg * sqrt(default_region_config.bridge_flow_ratio.get_effective_value(1)) -
                     params.layer_height;
             } else if (default_region_config.bridge_type == BridgeType::btFromFlow) {
                 float nzd_solid_infill = print_config.nozzle_diameter.get_at(
@@ -264,9 +286,9 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
     }
 
     if (!soluble_interface) {
-        params.gap_object_support = object_config.support_material_bottom_contact_distance.get_abs_value(support_material_interface_extruder_dmr);
+        params.gap_object_support = object_config.support_material_bottom_contact_distance.get_effective_value(support_material_interface_extruder_dmr);
         params.gap_object_support = check_z_step(params.gap_object_support, params.z_step);
-        params.gap_support_object = object_config.support_material_contact_distance.get_abs_value(support_material_interface_extruder_dmr);
+        params.gap_support_object = object_config.support_material_contact_distance.get_effective_value(support_material_interface_extruder_dmr);
         params.gap_support_object = check_z_step(params.gap_support_object, params.z_step);
         if (params.gap_object_support <= 0)
             params.gap_object_support = params.gap_support_object;
@@ -283,11 +305,11 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
                 params.base_raft_layer_height = max_support_material_height;
             } else {
                 params.base_raft_layer_height = std::min(max_support_material_height, std::max(min_support_material_height,
-                    object_config.support_material_layer_height.get_abs_value(support_material_extruder_dmr)));
+                    object_config.support_material_layer_height.get_effective_value(support_material_extruder_dmr)));
             }
         } else {
             params.base_raft_layer_height = std::min(max_support_material_height, std::max(min_support_material_height,
-                object_config.raft_layer_height.get_abs_value(support_material_extruder_dmr)));
+                object_config.raft_layer_height.get_effective_value(support_material_extruder_dmr)));
         }
         params.base_raft_layer_height = check_z_step(params.base_raft_layer_height, params.z_step);
         if (object_config.raft_layer_height.value == 0) {
@@ -295,11 +317,11 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
                 params.interface_raft_layer_height = max_support_material_interface_height;
             } else {
                 params.interface_raft_layer_height = std::min(max_support_material_height, std::max(min_support_material_height,
-                    object_config.support_material_interface_layer_height.get_abs_value(support_material_extruder_dmr)));
+                    object_config.support_material_interface_layer_height.get_effective_value(support_material_extruder_dmr)));
             }
         } else {
             params.interface_raft_layer_height = std::min(max_support_material_interface_height, std::max(min_support_material_interface_height,
-                object_config.raft_interface_layer_height.get_abs_value(support_material_interface_extruder_dmr)));
+                object_config.raft_interface_layer_height.get_effective_value(support_material_interface_extruder_dmr)));
         }
         params.interface_raft_layer_height = check_z_step(params.interface_raft_layer_height, params.z_step);
         params.first_object_layer_bridging  = false;
@@ -308,14 +330,13 @@ std::shared_ptr<SlicingParameters> SlicingParameters::create_from_config(
                 params.contact_raft_layer_height = max_support_material_interface_height;
             } else {
                 params.contact_raft_layer_height = std::min(max_support_material_height, std::max(min_support_material_height,
-                    object_config.support_material_interface_layer_height.get_abs_value(support_material_extruder_dmr)));
+                    object_config.support_material_interface_layer_height.get_effective_value(support_material_extruder_dmr)));
             }
         } else {
             params.contact_raft_layer_height = std::min(max_support_material_interface_height, std::max(min_support_material_interface_height,
-                object_config.raft_interface_layer_height.get_abs_value(support_material_interface_extruder_dmr)));
+                object_config.raft_interface_layer_height.get_effective_value(support_material_interface_extruder_dmr)));
         }
         params.contact_raft_layer_height = check_z_step(params.contact_raft_layer_height, params.z_step);
-        params.first_object_layer_height    = params.layer_height;
     }
 
     if (params.has_raft()) {
@@ -918,40 +939,6 @@ std::vector<double> generate_object_layers(
         assert(test_z_step(out[i], slicing_params.z_step/2));
 #endif
     return out;
-}
-
-// Check whether the layer height profile describes a fixed layer height profile.
-bool check_object_layers_fixed(
-    const SlicingParameters     &slicing_params,
-    const std::vector<double> &layer_height_profile)
-{
-    assert(layer_height_profile.size() >= 4);
-    assert(layer_height_profile.size() % 2 == 0);
-    assert(layer_height_profile[0] == 0);
-
-    if (layer_height_profile.size() != 4 && layer_height_profile.size() != 8)
-        return false;
-
-    bool fixed_step1 = is_approx(layer_height_profile[1], layer_height_profile[3]);
-    bool fixed_step2 = layer_height_profile.size() == 4 || 
-            (layer_height_profile[2] == layer_height_profile[4] && is_approx(layer_height_profile[5], layer_height_profile[7]));
-
-    if (! fixed_step1 || ! fixed_step2)
-        return false;
-
-    if (layer_height_profile[2] < 0.5 * slicing_params.first_object_layer_height + EPSILON ||
-        ! is_approx(layer_height_profile[3], slicing_params.first_object_layer_height))
-        return false;
-
-    double z_max = layer_height_profile[layer_height_profile.size() - 2];
-    double z_2nd = slicing_params.first_object_layer_height + 0.5 * slicing_params.layer_height;
-    if (z_2nd > z_max)
-        return true;
-    if (z_2nd < *(layer_height_profile.end() - 4) + EPSILON ||
-        ! is_approx(layer_height_profile.back(), slicing_params.layer_height))
-        return false;
-
-    return true;
 }
 
 int generate_layer_height_texture(

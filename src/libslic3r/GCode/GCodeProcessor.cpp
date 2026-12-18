@@ -1,35 +1,76 @@
-///|/ Copyright (c) Prusa Research 2020 - 2023 Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, Oleksandra Iushchenko @YuSanka
-///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
-///|/
-///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
-///|/#include "libslic3r/libslic3r.h"
-#include "libslic3r/Utils.hpp"
-#include "libslic3r/Print.hpp"
-#include "libslic3r/LocalesUtils.hpp"
-#include "libslic3r/format.hpp"
-#include "libslic3r/I18N.hpp"
-#include "libslic3r/GCode/GCodeWriter.hpp"
-#include "libslic3r/I18N.hpp"
-#include "libslic3r/Geometry/ArcWelder.hpp"
-#include "GCodeProcessor.hpp"
+///|/ Copyright (c) Prusa Research 2020 - 2023 Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, Pavel Mikuš
+/*
+Read G-code into the preview paths, material totals and time estimates used by
+the application. Parsing updates a model of the machine's active modes and
+coordinates; interpreted moves then become viewer records and measurements.
+Post-processing uses those measurements to update the output's metadata.
 
-#include <boost/algorithm/string/case_conv.hpp>
-#include <boost/log/trivial.hpp>
-#include <boost/algorithm/string/predicate.hpp>
-#include <boost/algorithm/string/split.hpp>
-#include <boost/nowide/fstream.hpp>
-#include <boost/nowide/cstdio.hpp>
-#include <boost/filesystem/path.hpp>
+The processor owns the result it accumulates. Preview construction and rewriting
+metadata are separate phases: neither is a source of sliced extrusion geometry.
+
+/@Godrak, Lukáš Matěna @lukasmatena, Filip Sykala @Jony01, Oleksandra Iushchenko @YuSanka
+/|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
+/|/
+/|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+/|/
+/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+/|/
+
+The G-code processor interprets machine moves into preview paths, filament
+volumes and estimated times. Post-processing rewrites text or binary metadata
+from those measurements, including the wipe tower filament weight.
+
+Representative direct calls (branches are not a timeline):
+
+    GCodeProcessor::process_file()
+        |-- boost::nowide::fopen()
+        |-- is_valid_binary_gcode()
+        |-- fclose()
+        `-- process_binary_file()
+
+    GCodeProcessor::process_gcode_line()
+        |-- process_G0()
+        |-- process_G1()
+        |-- process_G2_G3()
+        |-- process_G90()
+        |-- process_G91()
+        `-- process_tags()
+
+    GCodeProcessor::post_process()
+        |-- process_placeholders()
+        |-- process_used_filament()
+        |-- process_binary_file()
+        `-- rename_file()
+*/
+
+
+#include "GCodeProcessor.hpp"
 
 #include <cassert>
 #include <cfloat>
-
-#if __has_include(<charconv>)
-    #include <charconv>
-    #include <utility>
-#endif
-
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <type_traits>
+#include <utility>
+
+#include <boost/algorithm/string/case_conv.hpp>
+#include <boost/algorithm/string/classification.hpp>
+#include <boost/algorithm/string/predicate.hpp>
+#include <boost/algorithm/string/split.hpp>
+#include <boost/filesystem/path.hpp>
+#include <boost/log/trivial.hpp>
+#include <boost/nowide/cstdio.hpp>
+#include <boost/nowide/fstream.hpp>
+#include <fast_float/fast_float.h>
+
+#include "libslic3r/format.hpp"
+#include "libslic3r/GCode/GCodeWriter.hpp"
+#include "libslic3r/Geometry/ArcWelder.hpp"
+#include "libslic3r/I18N.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Utils.hpp"
 
 static const float DEFAULT_TOOLPATH_WIDTH = 0.4f;
 static const float DEFAULT_TOOLPATH_HEIGHT = 0.2f;
@@ -45,10 +86,55 @@ static const float DEFAULT_FILAMENT_DIAMETER = 1.75f;
 static const float DEFAULT_FILAMENT_DENSITY = 1.245f;
 static const float DEFAULT_FILAMENT_COST = 0.0f;
 static const Slic3r::Vec3f DEFAULT_EXTRUDER_OFFSET = Slic3r::Vec3f::Zero();
+static constexpr size_t OBJECT_INSTANCE_ID_NONE = (std::numeric_limits<size_t>::max)();
 // taken from PrusaResearch.ini - [printer:Original Prusa i3 MK2.5 MMU2]
 static const std::vector<std::string> DEFAULT_EXTRUDER_COLORS = { "#FF8000", "#DB5182", "#3EC0FF", "#FF4F4F", "#FBEB7D" };
 
 namespace Slic3r {
+
+// Copies nonzero result heights selected by opening move IDs; missing IDs or zero heights use Z at indices 0 and 1,
+// then the difference from the preceding Z, matching Slic3r::DoubleSlider::Control::get_label. Z values are ordered and
+// IDs index the result vector; a shorter ID list leaves unmatched Z entries on the fallback. Returns one owned height
+// per Z without retaining inputs; allocation failures propagate, and an empty Z list produces an empty result.
+std::vector<double> calculate_gcode_layer_heights(const std::vector<double>& layer_zs,
+    const std::vector<uint16_t>& opening_layer_ids, const std::vector<float>& layers_max_height)
+{
+    std::vector<double> heights;
+    heights.reserve(layer_zs.size());
+    for (size_t layer_index = 0; layer_index < layer_zs.size(); ++layer_index) {
+        double layer_height = layer_zs[layer_index];
+        if (layer_index > 1)
+            layer_height -= layer_zs[layer_index - 1];
+
+        if (layer_index < opening_layer_ids.size()) {
+            const size_t layer_id = opening_layer_ids[layer_index];
+            if (layer_id < layers_max_height.size() && layers_max_height[layer_id] != 0.0f)
+                layer_height = layers_max_height[layer_id];
+        }
+        heights.push_back(layer_height);
+    }
+    return heights;
+}
+
+// G-code tool selectors arrive as wider parser values. Keep invalid values
+// out of the signed public identity before converting them to extruder_index_t.
+static std::optional<extruder_index_t> checked_extruder_index(const int64_t value)
+{
+    if (value == EXTRUDER_ID_UNKNOWN || value < EXTRUDER_ID_UNKNOWN ||
+        value > static_cast<int64_t>(std::numeric_limits<extruder_index_t>::max()))
+        return std::nullopt;
+    return static_cast<extruder_index_t>(value);
+}
+
+static std::optional<extruder_index_t> checked_extruder_index(const double value)
+{
+    if (!std::isfinite(value) || value == double(EXTRUDER_ID_UNKNOWN) ||
+        value < double(EXTRUDER_ID_UNKNOWN) ||
+        value > static_cast<double>(std::numeric_limits<extruder_index_t>::max()) ||
+        std::trunc(value) != value)
+        return std::nullopt;
+    return static_cast<extruder_index_t>(value);
+}
 
 const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     "TYPE:",
@@ -69,6 +155,7 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     "_GP_ESTIMATED_PRINTING_TIME_PLACEHOLDER",
     " printing object",
     " stop printing object",
+    "MAX_LAYER_HEIGHT:",
 };
 
 const float GCodeProcessor::Wipe_Width = 0.05f;
@@ -403,7 +490,7 @@ void GCodeProcessor::UsedFilaments::reset()
     this->extruder_retracted_volume.clear();
 }
 
-void GCodeProcessor::UsedFilaments::increase_caches(double extruded_volume, uint16_t extruder_id, double parking_volume, double extra_loading_volume)
+void GCodeProcessor::UsedFilaments::increase_caches(double extruded_volume, extruder_index_t extruder_id, double parking_volume, double extra_loading_volume)
 {
     if (extruder_id >= this->extruder_retracted_volume.size())
         this->extruder_retracted_volume.resize(extruder_id + 1, parking_volume);
@@ -434,19 +521,21 @@ void GCodeProcessor::UsedFilaments::process_color_change_cache()
     }
 }
 
-void GCodeProcessor::UsedFilaments::process_extruder_cache(uint16_t extruder_id, size_t object_id, GCodeExtrusionRole role)
+void GCodeProcessor::UsedFilaments::process_extruder_cache(extruder_index_t extruder_id, size_t object_id, GCodeExtrusionRole role)
  {
     if (this->tool_change_cache != 0.0) {
         this->volumes_per_extruder[extruder_id] += this->tool_change_cache;
         this->tool_change_cache = 0.0;
-        this->volumes_per_role_per_extruder_per_object[object_id][extruder_id][role] += this->object_change_cache;
+        if (object_id != OBJECT_INSTANCE_ID_NONE)
+            this->volumes_per_role_per_extruder_per_object[object_id][extruder_id][role] += this->object_change_cache;
         this->object_change_cache = 0;
      }
     this->recent_toolchange = true;
 }
 
-void GCodeProcessor::UsedFilaments::process_object_cache(uint16_t extruder_id, size_t object_id, GCodeExtrusionRole role) {
-    this->volumes_per_role_per_extruder_per_object[object_id][extruder_id][role] += this->object_change_cache;
+void GCodeProcessor::UsedFilaments::process_object_cache(extruder_index_t extruder_id, size_t object_id, GCodeExtrusionRole role) {
+    if (object_id != OBJECT_INSTANCE_ID_NONE)
+        this->volumes_per_role_per_extruder_per_object[object_id][extruder_id][role] += this->object_change_cache;
     this->object_change_cache = 0;
 }
 
@@ -469,7 +558,8 @@ void GCodeProcessor::UsedFilaments::process_role_cache(const GCodeProcessor* pro
         this->role_cache = 0.0;
     }
     if (this->object_change_cache > 0) {
-        this->volumes_per_role_per_extruder_per_object[processor->m_current_object_id][processor->m_extruder_id][processor->m_extrusion_role] += this->object_change_cache;
+        if (processor->m_current_object_id != OBJECT_INSTANCE_ID_NONE)
+            this->volumes_per_role_per_extruder_per_object[processor->m_current_object_id][processor->m_extruder_id][processor->m_extrusion_role] += this->object_change_cache;
         this->object_change_cache = 0;
     }
 }
@@ -482,7 +572,12 @@ void GCodeProcessor::UsedFilaments::process_caches(const GCodeProcessor* process
 }
 
 #if ENABLE_GCODE_VIEWER_STATISTICS
+// Clear Reader data, moves, bed/settings, extruder/filament, object/custom-code/spiral,
+// per-layer-height and statistics data; retain is_binary_file, filament_colors and lines_ends.
+// Rebuilding default filament vectors may allocate.
 void GCodeProcessorResult::reset() {
+    reader_plugin_id.clear();
+    reader_diagnostics.clear();
     moves = std::vector<GCodeProcessorResult::MoveVertex>();
     bed_shape = Pointfs();
     max_print_height = 0.0f;
@@ -494,15 +589,22 @@ void GCodeProcessorResult::reset() {
     filament_diameters = std::vector<float>(MIN_EXTRUDERS_COUNT, DEFAULT_FILAMENT_DIAMETER);
     filament_densities = std::vector<float>(MIN_EXTRUDERS_COUNT, DEFAULT_FILAMENT_DENSITY);
     filament_cost = std::vector<float>(MIN_EXTRUDERS_COUNT, DEFAULT_FILAMENT_COST);
+    object_names.clear();
     custom_gcode_per_print_z = std::vector<CustomGCode::Item>();
     spiral_vase_layers = std::vector<std::pair<float, std::pair<size_t, size_t>>>();
+    layers_max_height.clear();
     conflict_result = std::nullopt;
     time = 0;
     computed_timestamp = std::time(0);
     print_statistics.reset();
 }
 #else
+// Clear Reader and binary-file state, moves/line ends, bed/settings, extruder/filament,
+// object/custom-code/spiral, per-layer-height and statistics data; retain filament_colors.
+// Rebuilding default filament vectors may allocate.
 void GCodeProcessorResult::reset() {
+    reader_plugin_id.clear();
+    reader_diagnostics.clear();
     is_binary_file = false;
     moves.clear();
     lines_ends.clear();
@@ -516,8 +618,10 @@ void GCodeProcessorResult::reset() {
     filament_diameters = std::vector<float>(MIN_EXTRUDERS_COUNT, DEFAULT_FILAMENT_DIAMETER);
     filament_densities = std::vector<float>(MIN_EXTRUDERS_COUNT, DEFAULT_FILAMENT_DENSITY);
     filament_cost = std::vector<float>(MIN_EXTRUDERS_COUNT, DEFAULT_FILAMENT_COST);
+    object_names.clear();
     custom_gcode_per_print_z = std::vector<CustomGCode::Item>();
     spiral_vase_layers = std::vector<std::pair<float, std::pair<size_t, size_t>>>();
+    layers_max_height.clear();
     conflict_result = std::nullopt;
     computed_timestamp = std::time(0);
     print_statistics.reset();
@@ -597,15 +701,15 @@ GCodeProcessor::GCodeProcessor()
     reset();
 }
 
-void GCodeProcessor::apply_config(const PrintConfig& config)
+void GCodeProcessor::apply_config(const PrintConfig& config, GCodeFlavor flavor)
 {
-    m_parser.apply_config(config);
+    m_parser.apply_config(config, flavor);
 
     m_binarizer.set_enabled(config.binary_gcode);
     m_result.is_binary_file = config.binary_gcode;
 
     m_producer = EProducer::PrusaSlicer;
-    m_flavor = config.gcode_flavor;
+    m_flavor = flavor;
 
     m_result.backtrace_enabled = is_XL_printer(config);
 
@@ -678,7 +782,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
 
     // With MM setups like Prusa MMU2, the filaments may be expected to be parked at the beginning.
     // Remember the parking position so the initial load is not included in filament estimate.
-    if (m_single_extruder_multi_material && extruders_count > 1 && config.wipe_tower) {
+    if (m_single_extruder_multi_material && extruders_count > 1 /*&& config.wipe_tower*/) {
         m_parking_position = float(config.parking_pos_retraction.value);
         m_extra_loading_move = float(config.extra_loading_move);
     }
@@ -692,7 +796,7 @@ for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::
         m_time_processor.machines[i].retract_acceleration = (max_retract_acceleration > 0.0f) ? max_retract_acceleration : DEFAULT_RETRACT_ACCELERATION;
 
         float max_travel_acceleration = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_travel, i);
-        if ( ! GCodeWriter::supports_separate_travel_acceleration(config.gcode_flavor.value) || config.machine_limits_usage.value != MachineLimitsUsage::EmitToGCode) {
+        if ( ! GCodeWriter::supports_separate_travel_acceleration(flavor) || config.machine_limits_usage.value != MachineLimitsUsage::EmitToGCode) {
             // Only clamp travel acceleration when it is accessible in machine limits.
             max_travel_acceleration = 0;
         }
@@ -742,9 +846,8 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
 {
     m_parser.apply_config(config);
 
-    const ConfigOptionEnum<GCodeFlavor>* gcode_flavor = config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor");
-    if (gcode_flavor != nullptr)
-        m_flavor = gcode_flavor->value;
+    if (config.has("gcode_flavor"))
+        m_flavor = gcode_flavor(config);
 
     const ConfigOptionPoints* bed_shape = config.option<ConfigOptionPoints>("bed_shape");
     if (bed_shape != nullptr)
@@ -1057,6 +1160,8 @@ void GCodeProcessor::enable_stealth_time_estimator(bool enabled)
     m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Stealth)].enabled = enabled;
 }
 
+// Reset parser, processor, and result state before a new stream; all inputs are
+// internal, prior per-layer tag flags are discarded, and owned-container failures propagate.
 void GCodeProcessor::reset()
 {
     m_units = EUnits::Millimeters;
@@ -1088,9 +1193,8 @@ void GCodeProcessor::reset()
 
     m_extrusion_role = GCodeExtrusionRole::None;
     m_extruder_id = 0;
-    m_current_object_id = 0;
+    m_current_object_id = OBJECT_INSTANCE_ID_NONE;
     m_all_objects.clear();
-    m_all_objects[_u8L("Outside of any object")] = 0;
     m_extruder_colors.resize(MIN_EXTRUDERS_COUNT);
     for (size_t i = 0; i < MIN_EXTRUDERS_COUNT; ++i) {
         m_extruder_colors[i] = static_cast<unsigned char>(i);
@@ -1126,6 +1230,7 @@ void GCodeProcessor::reset()
     m_seam.reset();
 
     m_options_z_corrector.reset();
+    m_layer_max_height_tagged.clear();
 
     m_spiral_vase_active = false;
     m_kissslicer_toolchange_time_correction = 0.0f;
@@ -1430,9 +1535,11 @@ void GCodeProcessor::initialize(const std::string& filename)
     m_start_time = std::chrono::high_resolution_clock::now();
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
 
-    // process gcode
+    // G-code export reuses one processor instance and then moves the previous
+    // result to the GUI. Reset the parser and result container before every
+    // streamed export so the preview gets a fresh id and the dummy first move.
+    this->reset();
     m_result.filename = filename;
-    m_result.id = ++s_result_id;
 }
 
 void GCodeProcessor::process_buffer(const std::string &buffer)
@@ -1545,19 +1652,27 @@ std::vector<std::pair<GCodeExtrusionRole, float>> GCodeProcessor::get_roles_time
     return ret;
 }
 
+// Return substitutions from ConfigBase or the legacy tail reader; its first attempt parses into a copy of caller-owned config and commits only on success.
+// On RuntimeError, fallback reads at most the final 65,535 bytes and applies recognized options directly to config before requiring 80, so a low-count exception can leave those values applied. Missing-header discovery scans the whole file, an accepted cost for rare files; unreadable input, parse, and allocation failures propagate.
 ConfigSubstitutions load_from_slic3r_gcode_file(const std::string& filename, DynamicPrintConfig& config, ForwardCompatibilitySubstitutionRule compatibility_rule)
 {
-    // for reference, see: ConfigBase::load_from_gcode_file()
+    DynamicPrintConfig imported_config = config;
+    try {
+        ConfigSubstitutions substitutions = imported_config.load_from_gcode_file(filename, compatibility_rule);
+        config = std::move(imported_config);
+        return substitutions;
+    } catch (const Slic3r::RuntimeError &) {
+    }
 
-    boost::nowide::ifstream ifs(filename);
-
-    auto                      header_end_pos = ifs.tellg();
+    boost::nowide::ifstream ifs(filename, std::ifstream::binary);
+    const std::fstream::pos_type header_end_pos = ifs.tellg();
     ConfigSubstitutionContext substitutions_ctxt(compatibility_rule);
-    size_t                    key_value_pairs = 0;
+    size_t key_value_pairs = 0;
 
     ifs.seekg(0, ifs.end);
-    auto file_length = ifs.tellg();
-    auto data_length = std::min<std::fstream::pos_type>(65535, file_length - header_end_pos);
+    const std::fstream::pos_type file_length = ifs.tellg();
+    const std::fstream::pos_type data_length =
+        std::min<std::fstream::pos_type>(65535, file_length - header_end_pos);
     ifs.seekg(file_length - data_length, ifs.beg);
     std::vector<char> data(size_t(data_length) + 1, 0);
     ifs.read(data.data(), data_length);
@@ -1694,22 +1809,40 @@ std::string get_klipper_param(std::string key, std::string line) {
 }
 
 void GCodeProcessor::process_klipper_ACTIVATE_EXTRUDER(const GCodeReader::GCodeLine& line) {
-    uint8_t extruder_id = 0;
     //check the config
     std::string raw_value = get_klipper_param(" EXTRUDER", line.raw());
+    if (raw_value.empty()) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid Klipper extruder activation.";
+        return;
+    }
     auto it = std::find(m_extruder_names.begin(), m_extruder_names.end(), raw_value);
     if ( it != m_extruder_names.end()) {
-        process_toolchange(uint16_t(it - m_extruder_names.begin()));
+        const int64_t raw_id = static_cast<int64_t>(it - m_extruder_names.begin());
+        const std::optional<extruder_index_t> extruder_id = checked_extruder_index(raw_id);
+        if (extruder_id)
+            process_toolchange(*extruder_id);
         return;
     }
     std::string trsf;
-    while (raw_value.back() >= '0' && raw_value.back() <= '9') {
+    while (!raw_value.empty() && raw_value.back() >= '0' && raw_value.back() <= '9') {
         trsf = raw_value.back() + trsf;
         raw_value.resize(raw_value.size() - 1);
     }
     if (trsf.empty())
         trsf = "0";
-    process_toolchange(uint16_t(std::stoi(trsf)));
+    try {
+        std::size_t parsed_size = 0;
+        const long long raw_id = std::stoll(trsf, &parsed_size);
+        const std::optional<extruder_index_t> extruder_id =
+            parsed_size == trsf.size() ? checked_extruder_index(static_cast<int64_t>(raw_id)) : std::nullopt;
+        if (extruder_id)
+            process_toolchange(*extruder_id);
+        else
+            BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid Klipper extruder activation.";
+    }
+    catch (const std::exception&) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid Klipper extruder activation.";
+    }
 }
 
 void GCodeProcessor::apply_config_simplify3d(const std::string& filename)
@@ -1808,15 +1941,17 @@ void GCodeProcessor::apply_config_simplify3d(const std::string& filename)
     }
 }
 
-void GCodeProcessor::set_extruder_temp(float temp, size_t extruder_id) {
+void GCodeProcessor::set_extruder_temp(float temp, extruder_index_t extruder_id) {
     if (m_single_extruder_multi_material) {
         for (int i = 0; i < m_extruder_temps.size(); i++) {
             m_extruder_temps[i] = temp;
         }
     } else {
-        assert(extruder_id < m_extruder_temps.size());
-        if (extruder_id < m_extruder_temps.size())
-            m_extruder_temps[extruder_id] = temp;
+        assert(extruder_id != EXTRUDER_ID_UNKNOWN);
+        const size_t index = static_cast<size_t>(extruder_id);
+        assert(index < m_extruder_temps.size());
+        if (index < m_extruder_temps.size())
+            m_extruder_temps[index] = temp;
     }
 }
 
@@ -2039,51 +2174,25 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
     }
 }
 
-#if __has_include(<charconv>)
-    template <typename T, typename = void>
-    struct is_from_chars_convertible : std::false_type {};
-    template <typename T>
-    struct is_from_chars_convertible<T, std::void_t<decltype(std::from_chars(std::declval<const char*>(), std::declval<const char*>(), std::declval<T&>()))>> : std::true_type {};
-#endif
-
 // Returns true if the number was parsed correctly into out and the number spanned the whole input string.
+// Floating-point values use fast_float, because macOS libc++ has std::from_chars only for integers.
+// Both parsers ignore the C locale, so a decimal comma setting cannot change the result.
 template<typename T>
 [[nodiscard]] static inline bool parse_number(const std::string_view sv, T &out)
 {
-    // https://www.bfilipek.com/2019/07/detect-overload-from-chars.html#example-stdfromchars
-#if __has_include(<charconv>)
-    // Visual Studio 19 supports from_chars all right.
-    // OSX compiler that we use only implements std::from_chars just for ints.
-    // GCC that we compile on does not provide <charconv> at all.
-    if constexpr (is_from_chars_convertible<T>::value) {
-        auto str_end = sv.data() + sv.size();
-        auto [end_ptr, error_code] = std::from_chars(sv.data(), str_end, out);
-        return error_code == std::errc() && end_ptr == str_end;
-    } 
-    else
-#endif
-    {
-        // Legacy conversion, which is costly due to having to make a copy of the string before conversion.
-        try {
-            assert(sv.size() < 1024);
-	    assert(sv.data() != nullptr);
-            std::string str { sv };
-            size_t read = 0;
-            if constexpr (std::is_same_v<T, int>)
-                out = std::stoi(str, &read);
-            else if constexpr (std::is_same_v<T, long>)
-                out = std::stol(str, &read);
-            else if constexpr (std::is_same_v<T, float>)
-                out = string_to_double_decimal_point(str, &read);
-            else if constexpr (std::is_same_v<T, double>)
-                out = string_to_double_decimal_point(str, &read);
-            return str.size() == read;
-        } catch (...) {
-            return false;
-        }
+    const char *str_end = sv.data() + sv.size();
+    if constexpr (std::is_floating_point_v<T>) {
+        const fast_float::from_chars_result parsed = fast_float::from_chars(sv.data(), str_end, out);
+        return parsed.ec == std::errc() && parsed.ptr == str_end;
+    } else {
+        const std::from_chars_result parsed = std::from_chars(sv.data(), str_end, out);
+        return parsed.ec == std::errc() && parsed.ptr == str_end;
     }
 }
 
+// Interpret the borrowed comment as a producer or viewer tag and update parser state.
+// MAX_LAYER_HEIGHT accepts finite positive values for the current layer; invalid values
+// are logged without replacing that slot. Text is not retained; allocation failures propagate.
 void GCodeProcessor::process_tags(const std::string_view comment, bool producers_enabled)
 {
     // producers tags
@@ -2144,11 +2253,21 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
                 BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Width (" << comment << ").";
             return;
         }
+        // Store the greatest height under the current layer; this tag does not carry into later layer slots.
+        if (boost::starts_with(comment, reserved_tag(ETags::Max_Layer_Height))) {
+            float max_layer_height = 0.f;
+            if (!parse_number(comment.substr(reserved_tag(ETags::Max_Layer_Height).size()), max_layer_height) ||
+                !std::isfinite(max_layer_height) || max_layer_height <= 0.f)
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Max_Layer_Height (" << comment << ").";
+            else
+                set_layer_max_height_tag(max_layer_height);
+            return;
+        }
     }
 
     // color change tag
     if (boost::starts_with(comment, reserved_tag(ETags::Color_Change))) {
-        unsigned char extruder_id = 0;
+        extruder_index_t extruder_id = 0;
         static std::vector<std::string> Default_Colors = {
             "#0B2C7A", // { 0.043f, 0.173f, 0.478f }, // bluish
             "#1C8891", // { 0.110f, 0.533f, 0.569f },
@@ -2180,11 +2299,13 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         if (tokens.size() > 1) {
             if (tokens[1][0] == 'T') {
                 int eid;
-                if (!parse_number(tokens[1].substr(1), eid) || eid < 0 || eid > 255) {
+                const std::optional<extruder_index_t> parsed_id = parse_number(tokens[1].substr(1), eid) ?
+                    checked_extruder_index(static_cast<int64_t>(eid)) : std::nullopt;
+                if (!parsed_id) {
                     BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Color_Change (" << comment << ").";
                     return;
                 }
-                extruder_id = static_cast<unsigned char>(eid);
+                extruder_id = *parsed_id;
             }
         }
         if (tokens.size() > 2) {
@@ -2198,16 +2319,16 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
                 m_last_default_color_id = 0;
         }
 
-        if (extruder_id < m_extruder_colors.size())
-            m_extruder_colors[extruder_id] = static_cast<unsigned char>(m_extruder_offsets.size()) + m_cp_color.counter; // color_change position in list of color for preview
+        if (static_cast<size_t>(extruder_id) < m_extruder_colors.size())
+            m_extruder_colors[static_cast<size_t>(extruder_id)] = static_cast<unsigned char>(m_extruder_offsets.size()) + m_cp_color.counter; // color_change position in list of color for preview
         ++m_cp_color.counter;
         if (m_cp_color.counter == UCHAR_MAX)
             m_cp_color.counter = 0;
 
         if (m_extruder_id == extruder_id) {
-            m_cp_color.current = m_extruder_colors[extruder_id];
+            m_cp_color.current = m_extruder_colors[static_cast<size_t>(extruder_id)];
             store_move_vertex(EMoveType::Color_change);
-            CustomGCode::Item item = { static_cast<double>(m_end_position[2]), CustomGCode::ColorChange, extruder_id + 1, color, "" };
+            CustomGCode::Item item = { scale_to_layer_coord(m_end_position[2]), CustomGCode::ColorChange, extruder_id + 1, color, "" };
             m_result.custom_gcode_per_print_z.emplace_back(item);
             m_options_z_corrector.set();
             process_custom_gcode_time(CustomGCode::ColorChange);
@@ -2220,7 +2341,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     // pause print tag
     if (comment == reserved_tag(ETags::Pause_Print)) {
         store_move_vertex(EMoveType::Pause_Print);
-        CustomGCode::Item item = { static_cast<double>(m_end_position[2]), CustomGCode::PausePrint, m_extruder_id + 1, "", "" };
+        CustomGCode::Item item = { scale_to_layer_coord(m_end_position[2]), CustomGCode::PausePrint, m_extruder_id + 1, "", "" };
         m_result.custom_gcode_per_print_z.emplace_back(item);
         m_options_z_corrector.set();
         process_custom_gcode_time(CustomGCode::PausePrint);
@@ -2230,7 +2351,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     // custom code tag
     if (comment == reserved_tag(ETags::Custom_Code)) {
         store_move_vertex(EMoveType::Custom_GCode);
-        CustomGCode::Item item = { static_cast<double>(m_end_position[2]), CustomGCode::Custom, m_extruder_id + 1, "", "" };
+        CustomGCode::Item item = { scale_to_layer_coord(m_end_position[2]), CustomGCode::Custom, m_extruder_id + 1, "", "" };
         m_result.custom_gcode_per_print_z.emplace_back(item);
         m_options_z_corrector.set();
         return;
@@ -2258,10 +2379,13 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     if (boost::starts_with(comment, reserved_tag(ETags::Object_Start_Octoprint))) {
         std::string object_id = std::string(comment.substr(reserved_tag(ETags::Object_Start_Octoprint).size() + 1));
         //check if this is the first tag used to open an 'object session'.
-        if (m_current_object_id == 0) {
+        if (m_current_object_id == OBJECT_INSTANCE_ID_NONE) {
             //use this name
             if (m_all_objects.find(object_id) == m_all_objects.end()) {
-                m_all_objects[object_id] = m_all_objects.size();
+                size_t next_id = 0;
+                for (const auto &entry : m_all_objects)
+                    next_id = std::max(next_id, entry.second + 1);
+                m_all_objects[object_id] = next_id;
             }
             m_used_filaments.process_object_cache(this->m_extruder_id, this->m_current_object_id, this->m_extrusion_role);
             m_current_object_id = m_all_objects[object_id];
@@ -2270,7 +2394,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     }
     if (boost::starts_with(comment, reserved_tag(ETags::Object_End_Octoprint))) {
         m_used_filaments.process_object_cache(this->m_extruder_id, this->m_current_object_id, this->m_extrusion_role);
-        this->m_current_object_id = 0;
+        this->m_current_object_id = OBJECT_INSTANCE_ID_NONE;
         return;
     }
 
@@ -2833,6 +2957,9 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line)
     process_G1(g1_axes, g1_feedrate);
 }
 
+// Consume borrowed axis/feed values, update machine and extrusion state, and append any resulting move.
+// A positive forced HEIGHT raises the layer maximum; pending markers receive a local tag-or-extrusion
+// height without changing m_height. Stored vertices belong to m_result; vector allocation failures propagate.
 void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes, const std::optional<double>& feedrate,
     G1DiscretizationOrigin origin, const std::optional<unsigned int>& remaining_internal_g1_lines)
 {
@@ -2923,6 +3050,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         if (m_forced_height > 0.0f) {
             // use height coming from the gcode tags
             m_height = m_forced_height;
+            raise_layer_max_height(m_forced_height);
         } else if (m_forced_width > 0.0f) {
             m_width = m_forced_width;
             if (m_extrusion_role == GCodeExtrusionRole::ExternalPerimeter)
@@ -2963,7 +3091,9 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
         if (origin == G1DiscretizationOrigin::G1)
             m_extruded_last_z = m_end_position[Z];
-        m_options_z_corrector.update(m_height);
+        // A waiting marker takes its layer tag when present, else this extrusion's height.
+        m_options_z_corrector.update(
+            m_height, m_result.layers_max_height, m_layer_max_height_tagged);
 
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
         m_height_compare.update(m_height, m_extrusion_role);
@@ -3460,12 +3590,12 @@ void GCodeProcessor::process_G10(const GCodeReader::GCodeLine& line)
         // similar to M104/M109
         float new_temp;
         if (line.has_value('S', new_temp)) {
-            size_t id = m_extruder_id;
+            extruder_index_t id = m_extruder_id;
             float val;
             if (line.has_value('P', val)) {
-                const size_t eid = static_cast<size_t>(val);
-                if (eid < m_extruder_temps.size())
-                    id = eid;
+                const std::optional<extruder_index_t> eid = checked_extruder_index(val);
+                if (eid && static_cast<size_t>(*eid) < m_extruder_temps.size())
+                    id = *eid;
             }
 
             set_extruder_temp(new_temp, id);
@@ -3638,12 +3768,12 @@ void GCodeProcessor::process_M104(const GCodeReader::GCodeLine& line)
 {
     float new_temp;
     if (line.has_value('S', new_temp)) {
-        size_t id = m_extruder_id;
+        extruder_index_t id = m_extruder_id;
         float val;
         if (line.has_value('T', val)) {
-            const size_t eid = static_cast<size_t>(val);
-            if (eid < m_extruder_temps.size())
-                id = eid;
+            const std::optional<extruder_index_t> eid = checked_extruder_index(val);
+            if (eid && static_cast<size_t>(*eid) < m_extruder_temps.size())
+                id = *eid;
         }
 
         set_extruder_temp(new_temp, id);
@@ -3685,13 +3815,13 @@ void GCodeProcessor::process_M108(const GCodeReader::GCodeLine& line)
 void GCodeProcessor::process_M109(const GCodeReader::GCodeLine& line)
 {
     float new_temp;
-    size_t id = (size_t)-1;
+    extruder_index_t id = EXTRUDER_ID_UNKNOWN;
     if (line.has_value('R', new_temp)) {
         float val;
         if (line.has_value('T', val)) {
-            const size_t eid = static_cast<size_t>(val);
-            if (eid < m_extruder_temps.size())
-                id = eid;
+            const std::optional<extruder_index_t> eid = checked_extruder_index(val);
+            if (eid && static_cast<size_t>(*eid) < m_extruder_temps.size())
+                id = *eid;
         }
         else
             id = m_extruder_id;
@@ -3699,7 +3829,7 @@ void GCodeProcessor::process_M109(const GCodeReader::GCodeLine& line)
     else if (line.has_value('S', new_temp))
         id = m_extruder_id;
 
-    if (id != (size_t)-1)
+    if (id != EXTRUDER_ID_UNKNOWN)
         set_extruder_temp(new_temp, id);
 }
 
@@ -3854,40 +3984,46 @@ void GCodeProcessor::process_M220(const GCodeReader::GCodeLine& line)
 
     // get extruder id if any
 
-    uint16_t extruder_id = m_extruder_id;
-    {
-        if (line.has_value('T', value_temp))
-            extruder_id = std::min(uint16_t(1000), std::max(uint16_t(0), uint16_t(value_temp)));
-        else if (line.has_value('D', value_temp))
-            extruder_id = std::min(uint16_t(1000), std::max(uint16_t(0), uint16_t(value_temp)));
+    extruder_index_t extruder_id = m_extruder_id;
+    if (line.has_value('T', value_temp) || line.has_value('D', value_temp)) {
+        const std::optional<extruder_index_t> parsed_id = checked_extruder_index(value_temp);
+        if (!parsed_id) {
+            BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid M220 extruder id.";
+            return;
+        }
+        extruder_id = *parsed_id;
     }
+    const size_t extruder_index = static_cast<size_t>(extruder_id);
 
     // ensure that there is enough m_feed_multiply for our needs
-    while (m_feed_multiply.size() <= extruder_id)
+    while (m_feed_multiply.size() <= extruder_index)
         m_feed_multiply.emplace_back(1.0f, 1.0f);
 
     if (line.has('B'))
-        m_feed_multiply[extruder_id].saved = m_feed_multiply[extruder_id].current;
+        m_feed_multiply[extruder_index].saved = m_feed_multiply[extruder_index].current;
     if (line.has_value('S', value_temp))
-        m_feed_multiply[extruder_id].current = value_temp * 0.01f;;
+        m_feed_multiply[extruder_index].current = value_temp * 0.01f;;
     if (line.has('R'))
-        m_feed_multiply[extruder_id].current = m_feed_multiply[extruder_id].saved;
+        m_feed_multiply[extruder_index].current = m_feed_multiply[extruder_index].saved;
 }
 
 void GCodeProcessor::process_M221(const GCodeReader::GCodeLine& line)
 {
     float value_s;
     if (line.has_value('S', value_s)) {
-        float value_t = 0;
-        if (!line.has_value('T', value_t))
-            if (!line.has_value('D', value_t)) {
-                value_t = (float)m_extruder_id;
-            }
+        float value_t = 0.0f;
+        const bool has_target = line.has_value('T', value_t) || line.has_value('D', value_t);
+        const std::optional<extruder_index_t> parsed_id = has_target ?
+            checked_extruder_index(value_t) : std::optional<extruder_index_t>(m_extruder_id);
+        if (!parsed_id) {
+            BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid M221 extruder id.";
+            return;
+        }
+        const size_t extruder_index = static_cast<size_t>(*parsed_id);
         value_s *= 0.01f;
-        uint16_t extruder = std::min(uint16_t(1000), std::max(uint16_t(0), uint16_t(value_t)));
-        while (m_extrude_multiply.size() <= extruder)
+        while (m_extrude_multiply.size() <= extruder_index)
             m_extrude_multiply.push_back(1.0f);
-        m_extrude_multiply[extruder] = value_s;
+        m_extrude_multiply[extruder_index] = value_s;
         //not sure of what it does...
         for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
             m_time_processor.machines[i].extrude_factor_override_percentage = value_s;
@@ -3943,21 +4079,22 @@ void GCodeProcessor::process_M486(const GCodeReader::GCodeLine& line)
     if ( m_flavor != gcfMarlinLegacy && m_flavor != gcfMarlinFirmware && m_flavor != gcfRepRap)
         return;
 
-    //get object idx
+    // Marlin and RepRap use S-1 for outside and zero-based S values for
+    // object instances. Keep the same representation as the viewer result.
     float f_idx;
-    if (line.has_value('S', f_idx)) {
-        size_t idx = size_t(f_idx + 1.001);
-        if (idx < 32000) {
-            if (idx > 0 && this->m_current_object_id == 0) {
-                std::string object_id = format(_u8L("Object %1%"), std::to_string(idx - 1));
-                if (m_all_objects.find(object_id) == m_all_objects.end()) {
-                    m_all_objects[object_id] = m_all_objects.size();
+    if (line.has_value('S', f_idx) && std::isfinite(f_idx)) {
+        const long long object_id = std::llround(f_idx);
+        if (object_id >= -1 && object_id < 32000) {
+            if (object_id >= 0 && this->m_current_object_id == OBJECT_INSTANCE_ID_NONE) {
+                std::string object_name = format(_u8L("Object %1%"), std::to_string(object_id));
+                if (m_all_objects.find(object_name) == m_all_objects.end()) {
+                    m_all_objects[object_name] = static_cast<size_t>(object_id);
                 }
                 m_used_filaments.process_object_cache(this->m_extruder_id, this->m_current_object_id, this->m_extrusion_role);
-                m_current_object_id = m_all_objects[object_id];
-            } else if (idx == 0 && this->m_current_object_id > 0) {
+                m_current_object_id = m_all_objects[object_name];
+            } else if (object_id == -1 && this->m_current_object_id != OBJECT_INSTANCE_ID_NONE) {
                 m_used_filaments.process_object_cache(this->m_extruder_id, this->m_current_object_id, this->m_extrusion_role);
-                this->m_current_object_id = 0;
+                this->m_current_object_id = OBJECT_INSTANCE_ID_NONE;
             }
             return;
         }
@@ -4005,7 +4142,8 @@ void GCodeProcessor::process_T(const std::string_view command)
 {
     if (command.length() > 1) {
         int eid = 0;
-        if (!parse_number(command.substr(1), eid) || eid < 0 || eid > 255) {
+        if (!parse_number(command.substr(1), eid) ||
+            eid == EXTRUDER_ID_UNKNOWN || eid < EXTRUDER_ID_UNKNOWN) {
             // Specific to the MMU2 V2 (see https://www.help.prusa3d.com/en/article/prusa-specific-g-codes_112173):
             if ((m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware) && (command == "Tx" || command == "Tc" || command == "T?"))
                 return;
@@ -4015,31 +4153,39 @@ void GCodeProcessor::process_T(const std::string_view command)
                 BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid toolchange (" << command << ").";
         }
         else {
-            uint16_t id = static_cast<uint16_t>(eid);
-            if (m_extruder_id != id) {
-                if (((m_producer == EProducer::PrusaSlicer || m_producer == EProducer::Slic3rPE || m_producer == EProducer::Slic3r) && id >= m_result.extruders_count) ||
-                    ((m_producer != EProducer::PrusaSlicer && m_producer != EProducer::Slic3rPE && m_producer != EProducer::Slic3r) && id >= m_result.extruder_colors.size()))
+            const std::optional<extruder_index_t> id = checked_extruder_index(static_cast<int64_t>(eid));
+            if (!id) {
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid toolchange (" << command << ").";
+                return;
+            }
+            if (m_extruder_id != *id) {
+                if (((m_producer == EProducer::PrusaSlicer || m_producer == EProducer::Slic3rPE || m_producer == EProducer::Slic3r) && static_cast<size_t>(*id) >= m_result.extruders_count) ||
+                    ((m_producer != EProducer::PrusaSlicer && m_producer != EProducer::Slic3rPE && m_producer != EProducer::Slic3r) && static_cast<size_t>(*id) >= m_result.extruder_colors.size()))
                     BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid toolchange, maybe from a custom gcode (" << command << ").";
                 else
-                   process_toolchange(id);
+                   process_toolchange(*id);
             }
         }
     }
 }
 
-void GCodeProcessor::process_toolchange(uint16_t new_id)
+void GCodeProcessor::process_toolchange(extruder_index_t new_id)
 {
+    if (new_id == EXTRUDER_ID_UNKNOWN)
+        return;
+    if (new_id < EXTRUDER_ID_UNKNOWN)
+        throw Slic3r::InvalidArgument("GCodeProcessor received an invalid negative extruder ID.");
     if (m_extruder_id != new_id) {
-        unsigned char old_extruder_id = m_extruder_id;
+        const extruder_index_t old_extruder_id = m_extruder_id;
         process_filaments(CustomGCode::ToolChange);
         m_extruder_id = new_id;
-        m_cp_color.current = m_extruder_colors[new_id];
+        m_cp_color.current = m_extruder_colors[static_cast<size_t>(new_id)];
         // Specific to the MK3 MMU2:
         // The initial value of extruder_unloaded is set to true indicating
         // that the filament is parked in the MMU2 unit and there is nothing to be unloaded yet.
-        float extra_time = get_filament_unload_time(static_cast<size_t>(old_extruder_id));
+        float extra_time = get_filament_unload_time(old_extruder_id);
         m_time_processor.extruder_unloaded = false;
-        extra_time += get_filament_load_time(static_cast<size_t>(m_extruder_id));
+        extra_time += get_filament_load_time(m_extruder_id);
         extra_time += m_time_processor.time_toolchange;
         if (m_producer == EProducer::KissSlicer && m_flavor == gcfMarlinLegacy)
             extra_time += m_kissslicer_toolchange_time_correction;
@@ -4057,6 +4203,7 @@ void GCodeProcessor::process_toolchange(uint16_t new_id)
     }
 }
 
+// Rewrite the owned result file's timing/filament metadata from measured per-tool volumes and the wipe tower role weight; file ownership is scoped and I/O/binary-encoding failures throw.
 void GCodeProcessor::post_process()
 {
     FilePtr in{ boost::nowide::fopen(m_result.filename.c_str(), "rb") };
@@ -4086,7 +4233,11 @@ void GCodeProcessor::post_process()
         filament_total_cost += filament_cost[id];
     }
 
-    double total_g_wipe_tower = m_status_monitor->stats().total_wipe_tower_filament_weight;
+    // Filament weight (g) extruded with the wipe tower role, as measured while processing the moves.
+    const std::map<GCodeExtrusionRole, std::pair<double, double>>::const_iterator wipe_tower_filament =
+        m_result.print_statistics.used_filaments_per_role.find(GCodeExtrusionRole::WipeTower);
+    const double total_g_wipe_tower = wipe_tower_filament != m_result.print_statistics.used_filaments_per_role.end() ?
+        wipe_tower_filament->second.second : 0.;
 
     if (m_binarizer.is_enabled()) {
         // update print metadata
@@ -4418,8 +4569,10 @@ void GCodeProcessor::post_process()
                     m_statistics.add_line(out_line.length());
 #endif // NDEBUG
                     m_size += out_line.length();
+
                     // synchronize gcode lines map
-                    for (auto map_it = m_gcode_lines_map.rbegin(); map_it != m_gcode_lines_map.rbegin() + rev_it_dist - 1; ++map_it) {
+                    const auto map_end_it = rev_it_dist <= m_gcode_lines_map.size() ? m_gcode_lines_map.rbegin() + (rev_it_dist - 1) : m_gcode_lines_map.rend();
+                    for (auto map_it = m_gcode_lines_map.rbegin(); map_it != map_end_it; ++map_it) {
                         ++map_it->second;
                     }
 
@@ -4857,30 +5010,39 @@ void GCodeProcessor::post_process()
     }
 }
 
+// Copy current state into one result-owned vertex with the layer id capped to uint16; marker
+// types use that layer's tag, unlike retractions/tool changes. Noop asserts; result growth may throw.
 void GCodeProcessor::store_move_vertex(EMoveType type, bool internal_only)
 {
     m_last_line_id = (type == EMoveType::Color_change || type == EMoveType::Pause_Print || type == EMoveType::Custom_GCode) ?
         m_line_id + 1 :
         ((type == EMoveType::Seam) ? m_last_line_id : m_line_id);
     assert(type != EMoveType::Noop);
+    const uint16_t layer_id = current_viewer_layer_id();
+    float height = (m_height == 0 && m_forced_height > 0) ? m_forced_height : m_height;
+    // markers (not retractions nor tool changes) are drawn with the height of their layer's tag
+    if (type == EMoveType::Seam || type == EMoveType::Color_change || type == EMoveType::Pause_Print || type == EMoveType::Custom_GCode)
+        height = marker_height(layer_id, height);
     // push_back(GCodeProcessorResult::MoveVertex{})
     m_result.moves.emplace_back(
         m_last_line_id,
         type,
         m_extrusion_role,
-        uint8_t(m_extruder_id),
+        m_extruder_id,
         uint8_t(m_cp_color.current),
-        uint16_t(m_current_object_id),
-        Vec3f(m_end_position[X], m_end_position[Y], m_end_position[Z] - m_z_offset) + m_extruder_offsets[m_extruder_id],
+        m_current_object_id == OBJECT_INSTANCE_ID_NONE ?
+            GCodeProcessorResult::OBJECT_INSTANCE_ID_NONE :
+            static_cast<uint16_t>(m_current_object_id),
+        Vec3f(m_end_position[X], m_end_position[Y], m_end_position[Z] - m_z_offset) + m_extruder_offsets[static_cast<size_t>(m_extruder_id)],
         float(m_end_position[E] - m_start_position[E]), // delta_extruder
         m_feedrate,
         m_width,
-        (m_height == 0 && m_forced_height > 0) ? m_forced_height : m_height,
+        height,
         m_mm3_per_mm,
         m_fan_speed,
-        m_extruder_temps[m_extruder_id],
+        m_extruder_temps[static_cast<size_t>(m_extruder_id)],
         m_current_time[0], // note: m_time_processor.machines[0].time, is too slow to recompute. it will be updated when recomputed.
-        m_layer_id,
+        layer_id,
         internal_only
     );
 
@@ -4901,6 +5063,46 @@ void GCodeProcessor::store_move_vertex(EMoveType type, bool internal_only)
             machine.stop_times.push_back({ m_g1_line_id, 0.0f });
         }
     }
+}
+
+// Clamp m_layer_id to MoveVertex's uint16 range without changing processor state or allocating.
+uint16_t GCodeProcessor::current_viewer_layer_id() const
+{
+    return static_cast<uint16_t>(std::min<unsigned int>(m_layer_id, UINT16_MAX));
+}
+
+// Store the parsed finite positive tag under the capped viewer layer and flag it as
+// authoritative; result vectors own the values and growth failures propagate.
+void GCodeProcessor::set_layer_max_height_tag(float height)
+{
+    const uint16_t layer_id = current_viewer_layer_id();
+    if (layer_id >= m_result.layers_max_height.size())
+        m_result.layers_max_height.resize(size_t(layer_id) + 1, 0.f);
+    if (layer_id >= m_layer_max_height_tagged.size())
+        m_layer_max_height_tagged.resize(size_t(layer_id) + 1, false);
+    m_result.layers_max_height[layer_id] = height;
+    m_layer_max_height_tagged[layer_id] = true;
+}
+
+// Raise the capped viewer layer to a known extrusion HEIGHT unless its slot is tagged;
+// the result owns stored values and vector growth failures propagate.
+void GCodeProcessor::raise_layer_max_height(float extrusion_height)
+{
+    const uint16_t layer_id = current_viewer_layer_id();
+    if (layer_id < m_layer_max_height_tagged.size() && m_layer_max_height_tagged[layer_id])
+        return;
+    if (layer_id >= m_result.layers_max_height.size())
+        m_result.layers_max_height.resize(size_t(layer_id) + 1, 0.f);
+    m_result.layers_max_height[layer_id] = std::max(m_result.layers_max_height[layer_id], extrusion_height);
+}
+
+// Return the capped layer's tag or fallback without mutation or allocation. A true tag
+// flag implies that the matching result slot was grown before the flag was set.
+float GCodeProcessor::marker_height(uint16_t layer_id, float fallback) const
+{
+    if (layer_id < m_layer_max_height_tagged.size() && m_layer_max_height_tagged[layer_id])
+        return m_result.layers_max_height[layer_id];
+    return fallback;
 }
 
 void GCodeProcessor::set_extrusion_role(GCodeExtrusionRole role)
@@ -5009,24 +5211,28 @@ void GCodeProcessor::set_travel_acceleration(PrintEstimatedStatistics::ETimeMode
     }
 }
 
-float GCodeProcessor::get_filament_load_time(size_t extruder_id)
+float GCodeProcessor::get_filament_load_time(extruder_index_t extruder_id)
 {
     if (m_is_XL_printer)
         return 4.5f; // FIXME
+    assert(extruder_id != EXTRUDER_ID_UNKNOWN);
+    const size_t index = static_cast<size_t>(extruder_id);
     return (m_time_processor.filament_load_times.empty() || m_time_processor.extruder_unloaded) ?
         0.0f :
-        ((extruder_id < m_time_processor.filament_load_times.size()) ?
-            m_time_processor.filament_load_times[extruder_id] : m_time_processor.filament_load_times.front());
+        ((index < m_time_processor.filament_load_times.size()) ?
+            m_time_processor.filament_load_times[index] : m_time_processor.filament_load_times.front());
 }
 
-float GCodeProcessor::get_filament_unload_time(size_t extruder_id)
+float GCodeProcessor::get_filament_unload_time(extruder_index_t extruder_id)
 {
     if (m_is_XL_printer)
         return 0.f; // FIXME
+    assert(extruder_id != EXTRUDER_ID_UNKNOWN);
+    const size_t index = static_cast<size_t>(extruder_id);
     return (m_time_processor.filament_unload_times.empty() || m_time_processor.extruder_unloaded) ?
         0.0f :
-        ((extruder_id < m_time_processor.filament_unload_times.size()) ?
-            m_time_processor.filament_unload_times[extruder_id] : m_time_processor.filament_unload_times.front());
+        ((index < m_time_processor.filament_unload_times.size()) ?
+            m_time_processor.filament_unload_times[index] : m_time_processor.filament_unload_times.front());
 }
 
 void GCodeProcessor::process_custom_gcode_time(CustomGCode::Type code)
@@ -5088,11 +5294,17 @@ void GCodeProcessor::update_estimated_statistics()
     m_result.print_statistics.used_filaments_per_role   = m_used_filaments.filaments_per_role;
 
     m_result.object_names.clear();
-    m_result.object_names.resize(m_all_objects.size());
+    size_t object_count = 0;
+    for (const auto &[name, idx] : m_all_objects)
+        object_count = std::max(object_count, idx + 1);
+    m_result.object_names.resize(object_count);
     for (auto [name, idx] : m_all_objects) {
         assert(idx < m_result.object_names.size());
         m_result.object_names[idx] = name;
     }
+    for (size_t idx = 0; idx < m_result.object_names.size(); ++idx)
+        if (m_result.object_names[idx].empty())
+            m_result.object_names[idx] = format(_u8L("Object %1%"), std::to_string(idx));
 }
 
 double GCodeProcessor::extract_absolute_position_on_axis(Axis axis, const GCodeReader::GCodeLine& line, double area_filament_cross_section)
@@ -5112,5 +5324,5 @@ double GCodeProcessor::extract_absolute_position_on_axis(Axis axis, const GCodeR
         return m_start_position[axis];
 }
 
-} /* namespace Slic3r */
 
+} /* namespace Slic3r */

@@ -1,18 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Superslicer 2018-2023 Durand Rémi
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv, Filip Sykala @Jony01, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_BoundingBox_hpp_
 #define slic3r_BoundingBox_hpp_
 
+#include <vector>
+
 #include "libslic3r.h"
-#include "Exception.hpp"
+#include "NumericUtils.hpp"
 #include "Point.hpp"
-#include "Polygon.hpp"
+#include "TypeTraits.hpp"
 
 namespace Slic3r {
+class Polygon;
+class Line;
+class Polyline;
+
+namespace detail {
+[[noreturn]] void throw_empty_bounding_box3base();
+}
 
 template <typename PointType, typename APointsType = std::vector<PointType>>
 class BoundingBoxBase
@@ -38,12 +49,14 @@ public:
     {}
 
     void reset() { this->defined = false; this->min = PointType::Zero(); this->max = PointType::Zero(); }
+    bool empty() const { return min == max; }
     void merge(const PointType &point);
     void merge(const PointsType &points);
     void merge(const BoundingBoxBase<PointType, PointsType> &bb);
     void scale(double factor);
     PointType size() const;
     coordf_t radius() const;
+    double area() const { return double(this->max(0) - this->min(0)) * (this->max(1) - this->min(1));    } // BBS
     void translate(coordf_t x, coordf_t y) { assert(this->defined); PointType v(x, y); this->min += v; this->max += v; }
     void translate(const PointType &v) { this->min += v; this->max += v; }
     void offset(coordf_t delta);
@@ -108,7 +121,7 @@ public:
     template<class It, class = IteratorOnly<It> > BoundingBox3Base(It from, It to)
     {
         if (from == to)
-            throw Slic3r::InvalidArgument("Empty point set supplied to BoundingBox3Base constructor");
+            detail::throw_empty_bounding_box3base();
 
         auto it = from;
         this->min = it->template cast<typename PointType::Scalar>();
@@ -260,26 +273,6 @@ inline bool empty(const BoundingBox3Base<PointType> &bb)
     return ! bb.defined || bb.min.x() >= bb.max.x() || bb.min.y() >= bb.max.y() || bb.min.z() >= bb.max.z();
 }
 
-inline BoundingBox scaled(const BoundingBoxf &bb) { return {scaled(bb.min), scaled(bb.max)}; }
-
-template<class T = coord_t, class Tin>
-BoundingBoxBase<Vec<2, T>> scaled(const BoundingBoxBase<Vec<2, Tin>> &bb) { return {scaled<T>(bb.min), scaled<T>(bb.max)}; }
-
-template<class T = coord_t>
-BoundingBoxBase<Vec<2, T>> scaled(const BoundingBox &bb) { return {scaled<T>(bb.min), scaled<T>(bb.max)}; }
-
-template<class T = coord_t, class Tin>
-BoundingBox3Base<Vec<3, T>> scaled(const BoundingBox3Base<Vec<3, Tin>> &bb) { return {scaled<T>(bb.min), scaled<T>(bb.max)}; }
-
-template<class T = double, class Tin>
-BoundingBoxBase<Vec<2, T>> unscaled(const BoundingBoxBase<Vec<2, Tin>> &bb) { return {unscaled<T>(bb.min), unscaled<T>(bb.max)}; }
-
-template<class T = double>
-BoundingBoxBase<Vec<2, T>> unscaled(const BoundingBox &bb) { return {unscaled<T>(bb.min), unscaled<T>(bb.max)}; }
-
-template<class T = double, class Tin>
-BoundingBox3Base<Vec<3, T>> unscaled(const BoundingBox3Base<Vec<3, Tin>> &bb) { return {unscaled<T>(bb.min), unscaled<T>(bb.max)}; }
-
 template<class Tout, class Tin>
 auto cast(const BoundingBoxBase<Tin> &b)
 {
@@ -316,13 +309,13 @@ inline double bbox_point_distance_squared(const BoundingBox &bbox, const Point &
     if (pt.x() < bbox.min.x())
         return pt.y() < bbox.min.y() ? (bbox.min - pt).cast<double>().squaredNorm() :
                pt.y() > bbox.max.y() ? (Point(bbox.min.x(), bbox.max.y()) - pt).cast<double>().squaredNorm() :
-               Slic3r::sqr(double(bbox.min.x() - pt.x()));
+               coord_sqr(bbox.min.x() - pt.x());
     else if (pt.x() > bbox.max.x())
         return pt.y() < bbox.min.y() ? (Point(bbox.max.x(), bbox.min.y()) - pt).cast<double>().squaredNorm() :
                pt.y() > bbox.max.y() ? (bbox.max - pt).cast<double>().squaredNorm() :
-               Slic3r::sqr<double>(pt.x() - bbox.max.x());
+               coord_sqr(pt.x() - bbox.max.x());
     else
-        return Slic3r::sqr<double>(pt.y() < bbox.min.y() ? bbox.min.y() - pt.y() :
+        return coord_sqr(pt.y() < bbox.min.y() ? bbox.min.y() - pt.y() :
                                    pt.y() > bbox.max.y() ? pt.y() - bbox.max.y() :
                                    coord_t(0));
 }
@@ -339,15 +332,6 @@ BoundingBoxBase<Vec<2, Tout>> to_2d(const BoundingBox3Base<Vec<3, T>> &bb)
     return {to_2d(bb.min), to_2d(bb.max)};
 }
 
-
 } // namespace Slic3r
-
-// Serialization through the Cereal library
-namespace cereal {
-	template<class Archive> void serialize(Archive& archive, Slic3r::BoundingBox   &bb) { archive(bb.min, bb.max, bb.defined); }
-	template<class Archive> void serialize(Archive& archive, Slic3r::BoundingBox3  &bb) { archive(bb.min, bb.max, bb.defined); }
-	template<class Archive> void serialize(Archive& archive, Slic3r::BoundingBoxf  &bb) { archive(bb.min, bb.max, bb.defined); }
-	template<class Archive> void serialize(Archive& archive, Slic3r::BoundingBoxf3 &bb) { archive(bb.min, bb.max, bb.defined); }
-}
 
 #endif

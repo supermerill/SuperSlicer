@@ -1,23 +1,50 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Pavel Mikuš @Godrak, Roman Beránek @zavorka
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_PrintBase_hpp_
 #define slic3r_PrintBase_hpp_
 
-#include "libslic3r.h"
-#include <set>
-#include <vector>
-#include <string>
-#include <functional>
 #include <atomic>
-#include <mutex>
 #include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
-#include "ObjectID.hpp"
+#include "libslic3r.h"
 #include "Model.hpp"
+#include "ObjectID.hpp"
 #include "PlaceholderParser.hpp"
-#include "PrintConfig.hpp"
+#include "PrintStatus.hpp"
+#include "Config/PrintConfig.hpp"
+
+/*
+PrintBase supplies common model variables, output-name handling, warnings and
+cancellation to the concrete print implementations. PrintStateBase and the
+step-state templates track whether each processing result is fresh, running,
+complete, cancelled or invalidated.
+
+Start and finish a step through its state interface while holding the owning
+print's mutex. Invalidate a completed result when an input changes; clean its
+dependent data before treating it as fresh again. A transition number identifies
+a state change, not elapsed time and not permission to access another print.
+
+Common print state, warnings and cancellation for FFF/SLA implementations.
+Protect step transitions with the owning print's mutex.
+A timestamp is a transition number. One atomic counter supplies these numbers for all prints.
+*/
 
 namespace Slic3r {
 
@@ -78,7 +105,7 @@ public:
             bool invalidated = this->state == State::Started || this->state == State::Done;
             if (invalidated) {
                 this->state = this->state == State::Started ? State::Canceled : State::Invalidated;
-                this->timestamp = ++ g_last_timestamp;
+                this->timestamp = next_timestamp();
             }
             return invalidated;
         }
@@ -107,13 +134,14 @@ public:
     };
 
 protected:
-    //FIXME last timestamp is shared between Print & SLAPrint,
-    // and if multiple Print or SLAPrint instances are executed in parallel, modification of g_last_timestamp
-    // is not synchronized!
-    static size_t g_last_timestamp;
+    friend class Print;
+    // Return the next shared transition number. The relaxed atomic operation only allocates a number.
+    // It does not publish step results or replace the owning print's state mutex.
+    static TimeStamp next_timestamp() { return g_last_timestamp.fetch_add(1, std::memory_order_relaxed) + 1; }
+    static std::atomic<size_t> g_last_timestamp;
 };
 
-// To be instantiated over PrintStep or PrintObjectStep enums.
+// SLA and background-process state use their own step enums.
 template <class StepType, size_t COUNT>
 class PrintState : public PrintStateBase
 {
@@ -122,13 +150,13 @@ public:
 
     StateWithTimeStamp state_with_timestamp(StepType step, std::mutex &mtx) const {
         std::scoped_lock<std::mutex> lock(mtx);
-        StateWithTimeStamp state = m_state[step];
+        StateWithTimeStamp state = this->state_or_default(step);
         return state;
     }
 
     StateWithWarnings state_with_warnings(StepType step, std::mutex &mtx) const {
         std::scoped_lock<std::mutex> lock(mtx);
-        StateWithWarnings state = m_state[step];
+        StateWithWarnings state = this->state_or_default(step);
         return state;
     }
 
@@ -141,7 +169,7 @@ public:
     }
 
     StateWithTimeStamp state_with_timestamp_unguarded(StepType step) const { 
-        return m_state[step];
+        return this->state_or_default(step);
     }
 
     bool is_started_unguarded(StepType step) const {
@@ -153,12 +181,12 @@ public:
     }
 
     void enable_unguarded(StepType step, bool enable) {
-        m_state[step].enabled = enable;
+        this->state_for(step).enabled = enable;
     }
 
     void enable_all_unguarded(bool enable) {
-        for (size_t istep = 0; istep < COUNT; ++ istep)
-            m_state[istep].enabled = enable;
+        for (auto &step_and_state : m_state)
+            step_and_state.second.enabled = enable;
     }
 
     bool is_enabled_unguarded(StepType step) const {
@@ -188,13 +216,14 @@ public:
 //        for (int i = 0; i < int(COUNT); ++ i)
 //            assert(m_state[i].state != State::Started);
 #endif // NDEBUG
-        PrintStateBase::StateWithWarnings &state = m_state[step];
+        PrintStateBase::StateWithWarnings &state = this->state_for(step);
         if (! state.enabled || state.state == State::Done)
             return false;
         state.state = State::Started;
-        state.timestamp = ++ g_last_timestamp;
+        state.timestamp = next_timestamp();
         state.mark_warnings_non_current();
-        m_step_active = static_cast<int>(step);
+        m_step_active = step;
+        m_has_active_step = true;
         return true;
     }
 
@@ -208,12 +237,12 @@ public:
         std::scoped_lock<std::mutex> lock(mtx);
         // If canceled, throw before changing the step state.
         throw_if_canceled();
-        assert(m_state[step].state == State::Started);
-        assert(m_step_active == static_cast<int>(step));
-        PrintStateBase::StateWithWarnings &state = m_state[step];
+        assert(this->state_or_default(step).state == State::Started);
+        assert(m_has_active_step && m_step_active == step);
+        PrintStateBase::StateWithWarnings &state = this->state_for(step);
         state.state = State::Done;
-        state.timestamp = ++ g_last_timestamp;
-        m_step_active = -1;
+        state.timestamp = next_timestamp();
+        m_has_active_step = false;
         // Remove all non-current warnings.
     	auto it = std::remove_if(state.warnings.begin(), state.warnings.end(), [](const auto &w) { return ! w.current; });
     	bool update_warning_ui = false;
@@ -230,7 +259,7 @@ public:
     // processing by calling the cancel callback.
     template<typename CancelationCallback>
     bool invalidate(StepType step, CancelationCallback cancel) {
-        if (PrintStateBase::StateWithWarnings &state = m_state[step]; state.try_invalidate()) {
+        if (PrintStateBase::StateWithWarnings &state = this->state_for(step); state.try_invalidate()) {
 #if 0
             if (mtx.state != mtx.HELD) {
                 printf("Not held!\n");
@@ -244,7 +273,7 @@ public:
             // Now the worker thread should be stopped, therefore it cannot write into the warnings field.
             // It is safe to modify it.
             state.mark_warnings_non_current();
-            m_step_active = -1;
+            m_has_active_step = false;
             return true;
         } else
             return false;
@@ -254,7 +283,7 @@ public:
     bool invalidate_multiple(StepTypeIterator step_begin, StepTypeIterator step_end, CancelationCallback cancel) {
         bool invalidated = false;
         for (StepTypeIterator it = step_begin; it != step_end; ++ it)
-            if (m_state[*it].try_invalidate())
+            if (this->state_for(*it).try_invalidate())
                 invalidated = true;
         if (invalidated) {
 #if 0
@@ -270,8 +299,8 @@ public:
             // Now the worker thread should be stopped, therefore it cannot write into the warnings field.
             // It is safe to modify the warnings.
             for (StepTypeIterator it = step_begin; it != step_end; ++ it)
-                m_state[*it].mark_warnings_non_current();
-            m_step_active = -1;
+                this->state_for(*it).mark_warnings_non_current();
+            m_has_active_step = false;
         }
         return invalidated;
     }
@@ -283,16 +312,16 @@ public:
     template<typename CancelationCallback>
     bool invalidate_all(CancelationCallback cancel) {
         bool invalidated = false;
-        for (size_t i = 0; i < COUNT; ++ i)
-            if (m_state[i].try_invalidate())
+        for (auto &step_and_state : m_state)
+            if (step_and_state.second.try_invalidate())
                 invalidated = true;
         if (invalidated) {
             cancel();
             // Now the worker thread should be stopped, therefore it cannot write into the warnings field.
             // It is safe to modify the warnings.
-            for (size_t i = 0; i < COUNT; ++ i)
-                m_state[i].mark_warnings_non_current();
-            m_step_active = -1;
+            for (auto &step_and_state : m_state)
+                step_and_state.second.mark_warnings_non_current();
+            m_has_active_step = false;
         }
         return invalidated;
     }
@@ -300,7 +329,7 @@ public:
     // If the milestone is Canceled or Invalidated, return true and turn the state of the milestone to Fresh.
     // The caller is responsible for releasing the data of the milestone that is no more valid.
     bool query_reset_dirty_unguarded(StepType step) {
-        if (PrintStateBase::StateWithWarnings &state = m_state[step]; state.is_dirty()) {
+        if (PrintStateBase::StateWithWarnings &state = this->state_for(step); state.is_dirty()) {
             state.state = State::Fresh;
             return true;
         } else
@@ -311,10 +340,11 @@ public:
     // which in turn stops the background thread without adjusting state of the milestone being executed.
     // This method fixes the state of the canceled milestone by setting it to a Canceled state.
     void mark_canceled_unguarded() {
-        for (size_t i = 0; i < COUNT; ++ i) {
-            if (State &state = m_state[i].state; state == State::Started)
+        for (auto &step_and_state : m_state) {
+            if (State &state = step_and_state.second.state; state == State::Started)
                 state = State::Canceled;
         }
+        m_has_active_step = false;
     }
 
     // Update list of warnings of the current milestone with a new warning.
@@ -326,10 +356,10 @@ public:
     std::pair<StepType, bool> active_step_add_warning(PrintStateBase::WarningLevel warning_level, const std::string &message, int message_id, std::mutex &mtx)
     {
         std::scoped_lock<std::mutex> lock(mtx);
-        assert(m_step_active != -1);
-        StateWithWarnings &state = m_state[m_step_active];
+        assert(m_has_active_step);
+        StateWithWarnings &state = this->state_for(m_step_active);
         assert(state.state == State::Started);
-        std::pair<StepType, bool> retval(static_cast<StepType>(m_step_active), true);
+        std::pair<StepType, bool> retval(m_step_active, true);
         // Does a warning of the same level and message or message_id exist already?
 		auto it = (message_id == 0) ? 
             std::find_if(state.warnings.begin(), state.warnings.end(), [&message](const auto &w) { return w.message_id == 0 && w.message == message; }) :
@@ -352,11 +382,23 @@ public:
     }
 
 private:
-    StateWithWarnings   m_state[COUNT];
-    // Active class StepType or -1 if none is active.
+    using StateMap = std::map<StepType, StateWithWarnings>;
+
+    StateWithWarnings& state_for(StepType step) { return m_state[step]; }
+    const StateWithWarnings& state_or_default(StepType step) const {
+        typename StateMap::const_iterator it = m_state.find(step);
+        if (it != m_state.end())
+            return it->second;
+        static const StateWithWarnings default_state;
+        return default_state;
+    }
+
+    StateMap            m_state;
+    // Active class StepType, valid only if m_has_active_step is true.
     // If the background processing is canceled, m_step_active may not be resetted
-    // to -1, see the comment in this->set_started().
-    int                 m_step_active = -1;
+    // see the comment in this->set_started().
+    StepType            m_step_active {};
+    bool                m_has_active_step { false };
 };
 
 class PrintBase;
@@ -433,7 +475,8 @@ public:
         // Some of the Print / PrintObject / PrintObjectInstance data was changed,
         // but no result was invalidated (only data influencing not yet calculated results were changed).
         APPLY_STATUS_CHANGED,
-        // Some data was changed, which in turn invalidated already calculated steps.
+        // Previously computed results need replay, even if the inputs match
+        // because a host invalidation or a failed cleanup was already pending.
         APPLY_STATUS_INVALIDATED,
     };
     virtual ApplyStatus     apply(const Model &model, DynamicPrintConfig config) = 0;
@@ -457,103 +500,55 @@ public:
     // Clean up after process() finished, either with success, error or if canceled.
     // The adjustments on the Print / PrintObject data due to set_task() are to be reverted here.
     virtual void            finalize() = 0;
-    // Clean up print step / print object step data after
-    // 1) some print step / print object step was invalidated inside PrintBase::apply() while holding the milestone mutex locked.
-    // 2) background thread finished being canceled.
-    virtual void            cleanup() = 0;
+    using SlicingStatus = PrintStatus::SlicingStatus;
+    using PendingStatusBatch = PrintStatus::PendingBatch;
+    using status_callback_type = PrintStatus::callback_type;
+    using status_wakeup_callback_type = PrintStatus::wakeup_callback_type;
 
-    struct SlicingStatus {
-        SlicingStatus(int percent, const std::string& text, unsigned int flags = 0) : percent(percent), main_text(text), flags(flags) {}
-        SlicingStatus(int percent, const std::string& text, const std::vector<std::string>& args, unsigned int flags = 0) 
-            : percent(percent), main_text(text), args(args), flags(flags) {}
-        SlicingStatus(const PrintBase &print, int warning_step) : 
-            flags(UPDATE_PRINT_STEP_WARNINGS), warning_object_id(print.id()), warning_step(warning_step) {}
-        SlicingStatus(const PrintObjectBase &print_object, int warning_step) : 
-            flags(UPDATE_PRINT_OBJECT_STEP_WARNINGS), warning_object_id(print_object.id()), warning_step(warning_step) {}
-        int                         percent { -1 };
-        std::string                 main_text;
-        std::vector<std::string>    args;
-        // Bitmap of flags.
-        enum FlagBits : uint16_t {
-            DEFAULT                             = 0,
-            RELOAD_SCENE                        = 1 << 1,
-            RELOAD_SLA_SUPPORT_POINTS           = 1 << 2,
-            RELOAD_SLA_PREVIEW                  = 1 << 3,
-            // UPDATE_PRINT_STEP_WARNINGS is mutually exclusive with UPDATE_PRINT_OBJECT_STEP_WARNINGS.
-            UPDATE_PRINT_STEP_WARNINGS          = 1 << 4,
-            UPDATE_PRINT_OBJECT_STEP_WARNINGS   = 1 << 5,
-            SLICING_ENDED                       = 1 << 6,
-            GCODE_ENDED                         = 1 << 7,
-            MAIN_STATE                          = 1 << 8,
-            SECONDARY_STATE                     = 1 << 9,
-            FORCE_SHOW                          = 1 << 10
-        };
-        // Bitmap of FlagBits
-        unsigned int    flags;
-        // set to an ObjectID of a Print or a PrintObject based on flags
-        // (whether UPDATE_PRINT_STEP_WARNINGS or UPDATE_PRINT_OBJECT_STEP_WARNINGS is set).
-        ObjectID        warning_object_id;
-        // For which Print or PrintObject step a new warning is being issued?
-        int             warning_step { -1 };
-    };
-    typedef std::function<void(const SlicingStatus&)>  status_callback_type;
-    // Default status console print out in the form of percent => message.
-    void                    set_status_default() { m_status_callback = nullptr; }
-    // No status output or callback whatsoever, useful mostly for automatic tests.
-    void                    set_status_silent() { m_status_callback = [](const SlicingStatus&){}; }
-    // Register a custom status callback.
-    void                    set_status_callback(status_callback_type cb) { m_status_callback = cb; }
-    // Calls a registered callback to update the status, or print out the default message.
-    void                    set_status(int percent, const std::string& message, unsigned int flags = SlicingStatus::DEFAULT) const {
-        set_status(percent, message, {}, flags);
-    }
-    void                    set_status(int percent, const std::string& message, const std::vector<std::string>& args, unsigned int flags = SlicingStatus::DEFAULT) const {
-        //check if it need an update. Avoid doing a gui update each ms.
-        {
-            std::lock_guard<std::mutex> lock(m_last_status_mutex);
-            if ((flags & SlicingStatus::FORCE_SHOW) == 0 && (flags & SlicingStatus::SECONDARY_STATE) != 0 &&
-                message != m_last_status_message) {
-                std::chrono::time_point<std::chrono::system_clock> current_time = std::chrono::system_clock::now();
-                if ((static_cast<std::chrono::duration<double>>(current_time - PrintBase::m_last_status_update))
-                            .count() > 0.002 &&
-                    PrintBase::m_last_status_percent != percent) {
-                    PrintBase::m_last_status_update  = current_time;
-                    PrintBase::m_last_status_percent = percent;
-                } else {
-                    // don't update if it's for the secondary and already done in less than 200ms
-                    return;
-                }
-            } else {
-                PrintBase::m_last_status_percent = -1;
-            }
-            m_last_status_message = message;
-        }
-        if ((flags & SlicingStatus::FlagBits::MAIN_STATE) == 0 && (flags & SlicingStatus::FlagBits::SECONDARY_STATE) == 0)
-            flags = flags | SlicingStatus::FlagBits::MAIN_STATE;
-        if (m_status_callback) {
-            if (args.empty())
-                m_status_callback(SlicingStatus(percent, message, flags));
-            else
-                m_status_callback(SlicingStatus(percent, message, args, flags));
-        } else {
-            printf("%d => ", percent);
-            if(args.empty())
-                printf("%s", message.c_str());
-            else if (args.size()==1)
-                printf(message.c_str(), args.front().c_str());
-            else if (args.size()==2)
-                printf(message.c_str(), args.front().c_str(), args.back().c_str());
-            printf("\n");
-        }
-    }
+    // New code publishes through this composed object. The forwarding methods
+    // below keep historical producers source-compatible while they migrate.
+    PrintStatus       &status()       { return m_status; }
+    const PrintStatus &status() const { return m_status; }
 
-    void secondary_status_counter_reset() {
-        m_secondary_state_counter = 0;
-        m_secondary_state_max = 0;
+    void set_status_default() { m_status.set_default(); }
+    void set_status_silent() { m_status.set_silent(); }
+    void set_status_callback(status_callback_type callback) { m_status.set_callback(std::move(callback)); }
+    void set_gui_status_wakeup_callback(status_wakeup_callback_type callback)
+    {
+        m_status.set_gui_wakeup_callback(std::move(callback));
     }
-    void secondary_status_counter_add_max(int32_t max_incr) { m_secondary_state_max += max_incr; }
-    int32_t secondary_status_counter_get_max() { return m_secondary_state_max; }
-    int32_t secondary_status_counter_increment(int32_t incr = 1) { return m_secondary_state_counter.fetch_add(incr); }
+    uint64_t reset_pending_gui_statuses() { return m_status.reset_pending(); }
+    uint64_t gui_status_generation() const { return m_status.generation(); }
+    PendingStatusBatch take_pending_gui_statuses(uint64_t generation, bool include_control_events)
+    {
+        return m_status.take_pending(generation, include_control_events);
+    }
+    void request_pending_gui_status_delivery() const { m_status.request_pending_delivery(); }
+    void set_status(int percent,
+                    const std::string &message,
+                    unsigned int flags = SlicingStatus::DEFAULT) const
+    {
+        m_status.set(percent, message, flags);
+    }
+    void set_status(int percent,
+                    const std::string &message,
+                    const std::vector<std::string> &args,
+                    unsigned int flags = SlicingStatus::DEFAULT) const
+    {
+        m_status.set(percent, message, args, flags);
+    }
+    void set_status_percent(int percent, bool secondary) const
+    {
+        m_status.set_percent(
+            percent, secondary ? PrintStatus::Channel::Secondary : PrintStatus::Channel::Main);
+    }
+    void secondary_status_counter_reset() { m_status.counter_reset(); }
+    void secondary_status_counter_add_max(int32_t increment) { m_status.counter_add_max(increment); }
+    int32_t secondary_status_counter_get_max() const { return m_status.counter_max(); }
+    int32_t secondary_status_counter_increment(int32_t increment = 1)
+    {
+        return m_status.counter_increment(increment);
+    }
 
 
     typedef std::function<void()>  cancel_callback_type;
@@ -587,9 +582,16 @@ public:
     DynamicPrintConfig&        physical_printer_config() { return m_physical_printer_config; }
 
     virtual std::string        output_filename(const std::string &filename_base = std::string()) const = 0;
+    // Format an output name with an exporter-specific extension through the legacy virtual by default.
+    virtual std::string        output_filename(const std::string &filename_base,
+                                               const std::string &default_extension) const;
     // If the filename_base is set, it is used as the input for the template processing. In that case the path is expected to be the directory (may be empty).
     // If filename_set is empty, than the path may be a file or directory. If it is a file, then the macro will not be processed.
     std::string                output_filepath(const std::string &path, const std::string &filename_base = std::string()) const;
+    // Resolve automatic, directory-based, or explicit output paths using the supplied default extension.
+    std::string                output_filepath(const std::string &path,
+                                               const std::string &filename_base,
+                                               const std::string &default_extension) const;
 
     // If the background processing stop was requested, throw CanceledException.
     // To be called by the worker thread and its sub-threads (mostly launched on the TBB thread pool) regularly.
@@ -614,23 +616,13 @@ protected:
     // Wrapper around this->throw_if_canceled(), so that throw_if_canceled() may be passed to a function without making throw_if_canceled() public.
     PrintTryCancel         make_try_cancel() const { return PrintTryCancel(this); }
 
-    // To be called by this->output_filename() with the format string pulled from the configuration layer.
+    // Expand the configured format and filter filename text while preserving late variables and the extension.
     std::string            output_filename(const std::string &format, const std::string &default_ext, const std::string &filename_base, const DynamicConfig *config_override = nullptr) const;
 
 	Model                                   m_model;
 	DynamicPrintConfig						m_full_print_config;
     DynamicPrintConfig						m_physical_printer_config;
     PlaceholderParser                       m_placeholder_parser;
-
-    // Callback to be evoked regularly to update state of the UI thread.
-    status_callback_type                    m_status_callback;
-
-    //for gui status update
-    inline static std::chrono::time_point<std::chrono::system_clock>
-                                            m_last_status_update = {};
-    inline static int                       m_last_status_percent = -1;
-    inline static std::string               m_last_status_message = "";
-    inline static std::mutex                m_last_status_mutex;
 
 private:
     std::atomic<CancelStatus>               m_cancel_status;
@@ -642,8 +634,7 @@ private:
     // The mutex will be used to guard the worker thread against entering a stage
     // while the data influencing the stage is modified.
     mutable std::mutex                      m_state_mutex;
-    std::atomic_int32_t                     m_secondary_state_counter;
-    std::atomic_int32_t                     m_secondary_state_max;
+    PrintStatus                             m_status;
 
     friend PrintTryCancel;
 };
@@ -694,8 +685,15 @@ protected:
 
     // After calling the apply() function, set_task() may be called to limit the task to be processed by process().
     template<typename PrintObject>
-    void set_task_impl(const TaskParams &params, std::vector<PrintObject*> &print_objects)
+    static PrintObject *object_ptr(PrintObject *object) { return object; }
+
+    template<typename PrintObject, typename Deleter>
+    static PrintObject *object_ptr(std::unique_ptr<PrintObject, Deleter> &object) { return object.get(); }
+
+    template<typename PrintObjectContainer>
+    void set_task_impl(const TaskParams &params, PrintObjectContainer &print_objects)
     {
+        using PrintObject = std::remove_pointer_t<decltype(object_ptr(print_objects.front()))>;
         static constexpr const auto PrintObjectStepEnumSize = int(PrintObject::PrintObjectStepEnumSize);
         using                       PrintObjectStepEnum     = typename PrintObject::PrintObjectStepEnum;
         // Grab the lock for the Print / PrintObject milestones.
@@ -711,7 +709,7 @@ protected:
             size_t       idx_print_object = 0;
             for (; idx_print_object < print_objects.size(); ++ idx_print_object)
                 if (print_objects[idx_print_object]->model_object()->id() == params.single_model_object) {
-                    print_object = print_objects[idx_print_object];
+                    print_object = object_ptr(print_objects[idx_print_object]);
                     break;
                 }
             assert(print_object != nullptr);
@@ -733,9 +731,9 @@ protected:
             // Now the background process is either stopped, or it is inside one of the print object steps to be calculated anyway.
             if (params.single_model_instance_only) {
                 // Suppress all the steps of other instances.
-                for (PrintObject *po : print_objects)
+                for (auto &po_ref : print_objects)
                     for (size_t istep = 0; istep < PrintObjectStepEnumSize; ++ istep)
-                        po->enable_step_unguarded(PrintObjectStepEnum(istep), false);
+                        object_ptr(po_ref)->enable_step_unguarded(PrintObjectStepEnum(istep), false);
             } else if (! running) {
                 // Swap the print objects, so that the selected print_object is first in the row.
                 // At this point the background processing must be stopped, so it is safe to shuffle print objects.
@@ -750,7 +748,8 @@ protected:
         } else {
             // Slicing all objects.
             bool running = false;
-            for (PrintObject *print_object : print_objects)
+            for (auto &print_object_ref : print_objects) {
+                PrintObject *print_object = object_ptr(print_object_ref);
                 for (int istep = 0; istep < n_object_steps; ++ istep) {
                     if (! print_object->is_step_enabled_unguarded(PrintObjectStepEnum(istep))) {
                         // Step may have been skipped. Restart.
@@ -763,10 +762,12 @@ protected:
                         goto loop_end;
                     }
                 }
+            }
         loop_end:
             if (! running)
                 this->call_cancel_callback();
-            for (PrintObject *po : print_objects) {
+            for (auto &po_ref : print_objects) {
+                PrintObject *po = object_ptr(po_ref);
                 for (int istep = 0; istep < n_object_steps; ++ istep)
                     po->enable_step_unguarded(PrintObjectStepEnum(istep), true);
                 for (int istep = n_object_steps; istep < PrintObjectStepEnumSize; ++ istep)
@@ -787,13 +788,13 @@ protected:
     // Execution of all milestones is enabled in case some of them were suppressed for the last background execution.
     // Also if the background processing was canceled, the current milestone that was just abandoned 
     // in Started state is to be reset to Canceled state.
-    template<typename PrintObject>
-    void finalize_impl(std::vector<PrintObject*> &print_objects)
+    template<typename PrintObjectContainer>
+    void finalize_impl(PrintObjectContainer &print_objects)
     {
         // Grab the lock for the Print / PrintObject milestones.
         std::scoped_lock<std::mutex> lock(this->state_mutex());
-        for (auto *po : print_objects)
-            po->finalize_impl();
+        for (auto &po : print_objects)
+            object_ptr(po)->finalize_impl();
         m_state.enable_all_unguarded(true);
         m_state.mark_canceled_unguarded();
     }

@@ -1,21 +1,28 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "SL1_SVG.hpp"
-#include "SLA/RasterBase.hpp"
-#include "libslic3r/LocalesUtils.hpp"
-#include "libslic3r/ClipperUtils.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <string_view>
+
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Format/ZipperArchiveImport.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/PointUtils.hpp"
+
+#include "SLA/RasterBase.hpp"
 
 #define NANOSVG_IMPLEMENTATION
 #include "nanosvg/nanosvg.h"
 
-#include <limits>
-#include <cstdint>
-#include <algorithm>
-#include <string_view>
 using namespace std::literals;
 
 namespace Slic3r {
@@ -135,8 +142,8 @@ public:
         // scaled coordinates. All the exported polygons will be in these scaled
         // coordinates but svg rendering software will interpret them correctly
         // in mm due to the header's definition.
-        std::string wf = float_to_string_decimal_point(unscaled<float>(m_bb.size().x()));
-        std::string hf = float_to_string_decimal_point(unscaled<float>(m_bb.size().y()));
+        std::string wf = float_to_string_decimal_point(float(unscaled(m_bb.size().x())));
+        std::string hf = float_to_string_decimal_point(float(unscaled(m_bb.size().y())));
         std::string w  = coord2str(coord_t(m_res.width_px));
         std::string h  = coord2str(coord_t(m_res.height_px));
 
@@ -219,7 +226,7 @@ std::unique_ptr<sla::RasterBase> SL1_SVGArchive::create_raster() const
         std::swap(res_x, res_y);
     }
 
-    BoundingBox svgarea{{0, 0}, {scaled(w), scaled(h)}};
+    BoundingBox svgarea{{0, 0}, {scale_i(w), scale_i(h)}};
 
     sla::RasterBase::Trafo tr{orientation, mirror};
 
@@ -293,7 +300,7 @@ ConfigSubstitutions SL1_SVGReader::read(std::vector<ExPolygons> &slices,
                 Polygon p;
                 for (int i = 0; i < path->npts; ++i) {
                     size_t c = 2 * i;
-                    p.points.emplace_back(scaled(Vec2f(path->pts[c], path->pts[c + 1])));
+                    p.points.emplace_back(scale_p(Vec2f(path->pts[c], path->pts[c + 1])));
                 }
                 polys.emplace_back(p);
             }

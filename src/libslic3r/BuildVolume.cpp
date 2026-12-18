@@ -1,14 +1,22 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Filip Sykala @Jony01
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "BuildVolume.hpp"
-#include "ClipperUtils.hpp"
-#include "Geometry/ConvexHull.hpp"
-#include "GCode/GCodeProcessor.hpp"
-#include "Point.hpp"
 
 #include <boost/log/trivial.hpp>
+
+#include <admesh/stl.h>
+
+#include "libslic3r/PointUtils.hpp"
+
+#include "ClipperUtils.hpp"
+#include "GCode/GCodeProcessor.hpp"
+#include "Geometry/ConvexHull.hpp"
+#include "Point.hpp"
 
 namespace Slic3r {
 
@@ -26,7 +34,7 @@ BuildVolume::BuildVolume(const std::vector<Vec2d> &bed_shape, const double max_p
     BoundingBoxf bboxf = get_extents(bed_shape);
     m_bboxf = BoundingBoxf3{ to_3d(bboxf.min, 0.), to_3d(bboxf.max, max_print_height) };
 
-    if (bed_shape.size() >= 4 && std::abs((m_area - double(m_bbox.size().x()) * double(m_bbox.size().y()))) < sqr(SCALED_EPSILON)) {
+    if (bed_shape.size() >= 4 && std::abs((m_area - double(m_bbox.size().x()) * double(m_bbox.size().y()))) < (SCALED_EPSILON*SCALED_EPSILON)) {
         // Square print bed, use the bounding box for collision detection.
         m_type = Type::Rectangle;
         m_circle.center = 0.5 * (m_bbox.min.cast<double>() + m_bbox.max.cast<double>());
@@ -57,22 +65,22 @@ BuildVolume::BuildVolume(const std::vector<Vec2d> &bed_shape, const double max_p
         }
         if (is_circle) {
             m_type = Type::Circle;
-            m_circle.center = scaled<double>(m_circle.center);
-            m_circle.radius = scaled<double>(m_circle.radius);
+            m_circle.center = scale_p<double>(m_circle.center);
+            m_circle.radius = scale_d(m_circle.radius);
         }
     }
 
     if (bed_shape.size() >= 3 && m_type == Type::Invalid) {
         // Circle check is not used for Convex / Custom shapes, fill it with something reasonable.
         m_circle = Geometry::smallest_enclosing_circle_welzl(m_convex_hull.points);
-        m_type   = (m_convex_hull.area() - m_area) < sqr(SCALED_EPSILON) ? Type::Convex : Type::Custom;
+        m_type   = (m_convex_hull.area() - m_area) < (SCALED_EPSILON*SCALED_EPSILON) ? Type::Convex : Type::Custom;
         // Initialize the top / bottom decomposition for inside convex polygon check. Do it with two different epsilons applied.
         auto convex_decomposition = [](const Polygon &in, double epsilon) {
             Polygon src = expand(in, float(epsilon)).front();
             std::vector<Vec2d> pts;
             pts.reserve(src.size());
             for (const Point &pt : src.points)
-                pts.emplace_back(unscaled<double>(pt.cast<double>().eval()));
+                pts.emplace_back(unscale_p(pt.cast<double>().eval()));
             return Geometry::decompose_convex_polygon_top_bottom(pts);
         };
         m_top_bottom_convex_hull_decomposition_scene = convex_decomposition(m_convex_hull, SceneEpsilon);
@@ -292,7 +300,7 @@ BuildVolume::ObjectState BuildVolume::object_state(const indexed_triangle_set& i
     }
     case Type::Circle:
     {
-        Geometry::Circlef circle { unscaled<float>(m_circle.center), unscaled<float>(m_circle.radius + SceneEpsilon) };
+        Geometry::Circlef circle { unscale_p(m_circle.center).cast<float>(), float(unscaled(m_circle.radius + SceneEpsilon)) };
         return m_max_print_height == 0.0 ? 
             object_state_templ(its, trafo, may_be_below_bed, [circle](const Vec3f &pt) { return circle.contains(to_2d(pt)); }) :
             object_state_templ(its, trafo, may_be_below_bed, [circle, z = m_max_print_height + SceneEpsilon](const Vec3f &pt) { return pt.z() < z && circle.contains(to_2d(pt)); });
@@ -341,8 +349,8 @@ bool BuildVolume::all_paths_inside(const GCodeProcessorResult& paths, const Boun
     }
     case Type::Circle:
     {
-        const Vec2f c = unscaled<float>(m_circle.center);
-        const float r = unscaled<double>(m_circle.radius) + epsilon;
+        const Vec2f c = unscale_p(m_circle.center).cast<float>();
+        const float r = unscaled(m_circle.radius) + epsilon;
         const float r2 = sqr(r);
         return m_max_print_height == 0.0 ? 
             std::all_of(paths.moves.begin(), paths.moves.end(), [move_valid, c, r2](const GCodeProcessorResult::MoveVertex &move)
@@ -391,8 +399,8 @@ bool BuildVolume::all_paths_inside_vertices_and_normals_interleaved(const std::v
     }
     case Type::Circle:
     {
-        const Vec2f c = unscaled<float>(m_circle.center);
-        const float r = unscaled<double>(m_circle.radius) + float(epsilon);
+        const Vec2f c = unscale_p(m_circle.center).cast<float>();
+        const float r = unscaled(m_circle.radius) + float(epsilon);
         const float r2 = sqr(r);
         return m_max_print_height == 0.0 ?
             all_inside_vertices_normals_interleaved(paths, [c, r2](Vec3f p) { return (to_2d(p) - c).squaredNorm() <= r2; }) :

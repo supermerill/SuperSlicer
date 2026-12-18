@@ -1,10 +1,14 @@
-//Copyright (c) 2021 Ultimaker B.V.
-//CuraEngine is released under the terms of the AGPLv3 or higher.
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/ Copyright (c) 2021 Ultimaker B.V.
+///|/ CuraEngine is released under the terms of the AGPLv3 or higher.
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
 
 #include "TreeNode.hpp"
 
-#include "../../Geometry.hpp"
-#include "../../Thread.hpp"
+#include "libslic3r/EdgeGrid.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/Thread.hpp"
 
 namespace Slic3r::FillLightning {
 
@@ -151,8 +155,10 @@ bool lineSegmentPolygonsIntersection(const Point& a, const Point& b, const EdgeG
             for (auto it_contour_and_segment = cell_data_range.first; it_contour_and_segment != cell_data_range.second; ++it_contour_and_segment) {
                 // End points of the line segment and their vector.
                 auto segment = grid.segment(*it_contour_and_segment);
-                if (Vec2d ip; Geometry::segment_segment_intersection(segment.first.cast<double>(), segment.second.cast<double>(), this->line_a, this->line_b, ip))
-                    if (double d = (this->intersection_pt - this->line_b).squaredNorm(); d < d2min) {
+                if (Vec2d ip; line_alg::intersection(
+                        Linef(segment.first.cast<double>(), segment.second.cast<double>()),
+                        Linef(this->line_a, this->line_b), &ip))
+                    if (double d = (ip - this->line_b).squaredNorm(); d < d2min) {
                         this->d2min = d;
                         this->intersection_pt = ip;
                     }
@@ -255,7 +261,7 @@ Node::RectilinearJunction Node::straighten(
             const NodeSPtr& parent_node = m_parent.lock();
             if (parent_node &&
                 (child_p->m_p - parent_node->m_p).cast<int64_t>().squaredNorm() < max_remove_colinear_dist2 &&
-                Line::distance_to_squared(m_p, parent_node->m_p, child_p->m_p) < close_enough * close_enough) {
+                Line::distance_to_squared_abp(parent_node->m_p, child_p->m_p, m_p) < close_enough * close_enough) {
                 child_p->m_parent = m_parent;
                 for (auto& sibling : parent_node->m_children)
                 { // find this node among siblings

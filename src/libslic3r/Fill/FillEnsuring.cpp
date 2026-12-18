@@ -1,31 +1,36 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Lukáš Hejl @hejllukas
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../ClipperUtils.hpp"
-#include "../ShortestPath.hpp"
-#include "../Arachne/WallToolPaths.hpp"
 
-#include "AABBTreeLines.hpp"
-#include "Algorithm/PathSorting.hpp"
-#include "BoundingBox.hpp"
-#include "ExPolygon.hpp"
 #include "FillEnsuring.hpp"
-#include "KDTreeIndirect.hpp"
-#include "Line.hpp"
-#include "Point.hpp"
-#include "Polygon.hpp"
-#include "Polyline.hpp"
-#include "SVG.hpp"
-#include "libslic3r.h"
 
 #include <algorithm>
-#include <boost/log/trivial.hpp>
 #include <functional>
 #include <string>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
+
+#include <boost/log/trivial.hpp>
+
+#include "libslic3r/Arachne/WallToolPaths.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ShortestPath.hpp"
+
+#include "AABBTreeLines.hpp"
+#include "Algorithm/PathSorting.hpp"
+#include "BoundingBox.hpp"
+#include "ExPolygon.hpp"
+#include "KDTreeIndirect.hpp"
+#include "libslic3r.h"
+#include "Line.hpp"
+#include "Point.hpp"
+#include "Polygon.hpp"
+#include "Polyline.hpp"
+#include "SVG.hpp"
 
 namespace Slic3r {
 
@@ -50,7 +55,7 @@ ThickPolylines FillEnsuring::make_fill_polylines(
                (bhigh >= alow && bhigh <= ahigh);
     };
     assert(get_spacing() >= 0);
-    const coord_t           scaled_spacing                      = scale_t(this->get_spacing());
+    const coord_t           scaled_spacing                      = scale_i(this->get_spacing());
     double                  distance_limit_reconnection         = 2.0 * double(scaled_spacing);
     double                  squared_distance_limit_reconnection = distance_limit_reconnection * distance_limit_reconnection;
     Polygons                filled_area                         = to_polygons(surface->expolygon);
@@ -62,7 +67,7 @@ ThickPolylines FillEnsuring::make_fill_polylines(
     Polygons inner_area = stop_vibrations ? intersection(filled_area, opening(filled_area, 2 * scaled_spacing, 3 * scaled_spacing)) :
                                             filled_area;
     
-    inner_area = shrink(inner_area, scaled_spacing * 0.5 - scaled<double>(this->overlap));
+    inner_area = shrink(inner_area, scaled_spacing * 0.5 - scale_d(this->overlap));
     
     AABBTreeLines::LinesDistancer<Line> area_walls{to_lines(inner_area)};
 
@@ -107,7 +112,7 @@ ThickPolylines FillEnsuring::make_fill_polylines(
             std::vector<std::pair<int, int>> neighbours{};
         };
 
-        coord_t length_filter     = scale_(4);
+        coord_t length_filter     = scale_i(4);
         size_t  skips_allowed     = 2;
         size_t  min_removal_conut = 5;
         for (int section_idx = 0; section_idx < int(polygon_sections.size()); ++ section_idx) {
@@ -285,7 +290,7 @@ ThickPolylines FillEnsuring::make_fill_polylines(
         reconstructed_area                     = union_safety_offset(reconstructed_area);
         ExPolygons gaps_for_additional_filling = diff_ex(filled_area, reconstructed_area);
         if (this->overlap != 0) {
-            gaps_for_additional_filling = offset_ex(gaps_for_additional_filling, scaled<float>(this->overlap));
+            gaps_for_additional_filling = offset_ex(gaps_for_additional_filling, scale_d(this->overlap));
         }
 
         // BoundingBox bbox = get_extents(filled_area);

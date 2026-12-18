@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Enrico Turri @enricoturri1966
 ///|/ Copyright (c) 2021 Jurriaan Pruis
 ///|/
@@ -6,20 +7,21 @@
 ///|/ Copyright (c) Slic3r 2013 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_Preferences_hpp_
 #define slic3r_Preferences_hpp_
+
+#include <map>
+#include <vector>
+
+#include <wx/dialog.h>
+#include <wx/timer.h>
 
 #include "GUI.hpp"
 #include "GUI_Utils.hpp"
 #include "wxExtensions.hpp"
-
-#include <wx/dialog.h>
-#include <wx/timer.h>
-#include <vector>
-#include <map>
-#include <vector>
-
 class wxColourPickerCtrl;
 class wxBookCtrlBase;
 class wxSlider;
@@ -125,7 +127,8 @@ protected:
 								int def_val,
 								ConfigOptionMode mode = ConfigOptionMode::comNone,
 								int32_t min = std::numeric_limits<int32_t>::min(),
-								int32_t max = std::numeric_limits<int32_t>::max());
+								int32_t max = std::numeric_limits<int32_t>::max(),
+                                const std::string &side_text = std::string());
 	
 	void append_color_option( std::shared_ptr<ConfigOptionsGroup> optgroup,
 								const t_config_option_key& opt_key,

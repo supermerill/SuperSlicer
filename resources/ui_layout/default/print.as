@@ -2,12 +2,10 @@
 
 int s_overhangs_get()
 {
-	if (is_enabled("overhangs_width")) {
-		float width = get_float("overhangs_width");
-		bool percent = is_percent("overhangs_width");
-		if((percent && width > 50.f) || ((!percent) && width > 0.2f)) return 1;
-	}
-	if (!is_enabled("overhangs_width_speed") || get_float("overhangs_width_speed") == 0) {
+	if (is_enabled("overhangs_flow_ratio")) {
+		if (is_enabled("overhangs_speed")) {
+			return 1;
+		}
 		return 0;
 	}
 	return -1;
@@ -15,26 +13,8 @@ int s_overhangs_get()
 
 void s_overhangs_set(bool is_set)
 {
-	if (is_set) {
-		if (!is_enabled("overhangs_width")) {
-			set_enabled("overhangs_width", true);
-		}
-		if (!is_enabled("overhangs_width_speed")) {
-			set_enabled("overhangs_width_speed", true);
-		}
-		if (get_float("overhangs_width") == 0) {
-			float width = get_float("overhangs_width");
-			bool percent = is_percent("overhangs_width");
-			if((percent && width < 50.f) || ((!percent) && width < 0.2f))
-				set_percent("overhangs_width", 75.f);
-		}
-		if (get_float("overhangs_width_speed") == 0) {
-			set_percent("overhangs_width_speed", 55.f);
-		}
-	} else {
-		set_enabled("overhangs_width", false);
-		set_enabled("overhangs_width_speed", false);
-	}
+	set_enabled("overhangs_flow_ratio", true);
+	set_enabled("overhangs_speed", true);
 }
 
 // "not thick bridge" like in prusaslicer
@@ -92,37 +72,31 @@ void s_not_thick_bridge_set(bool set)
 	}
 }
 
-// seam position
-//    spRandom [spNearest] spAligned spRear [spCustom] spCost
-// ("Cost-based") ("Random") ("Aligned") ("Rear")
-// -> Corners Nearest Random Aligned Rear Custom
+// Seam position choices in print.ui: Corners, Nearest, Scattered, Random, Aligned, Contiguous, Custom.
+// Remembered custom cost weights in percent; 60/50 starts outside both the Corners and Nearest ranges.
+float user_angle = 60;
+float user_travel = 50;
 
-//    spRandom spAllRandom [spNearest] spAligned spExtrAligned spRear [spCustom] spCost
-// ("Cost-based") ("Scattered") ("Random") ("Aligned") ("Contiguous") ("Rear")
-// -> Corners Nearest Scattered Random  Aligned Contiguous Rear Custom
-float user_angle = 0;
-float user_travel = 0;
-
+// Return the combo index and remember non-preset cost weights as percentages.
 int s_seam_position_get(string &out get_val)
 {
 	int pos = get_int("seam_position");
-	string seam_pos;
-	get_string("seam_position", seam_pos);
-	if(pos < 7){
+	if(pos < 5){
 		if (pos == 0) return 2;// Scattered
 		if (pos == 1) return 3;// Random
 		return pos + 1;
-	} else {
+	} else if (pos == 7) {
 		float angle = get_float("seam_angle_cost");
 		float travel = get_float("seam_travel_cost");
 		if(angle >= 1. && travel <= 0.8) return 0; //corner
 		if(angle <= 1. && travel >= 1.0) return 1; //nearest
-		user_angle = angle;
-		user_travel = travel;
+		user_angle = angle * 100;
+		user_travel = travel * 100;
 	}
-	return 7;
+	return 6;
 }
 
+// Apply the selected seam mode and set preset or remembered weights for cost-based placement.
 void s_seam_position_set(string &in set_val, int idx)
 {
 	if (idx == 2 ) {
@@ -133,8 +107,6 @@ void s_seam_position_set(string &in set_val, int idx)
 		set_int("seam_position", 3); // Aligned
 	} else if (idx == 5) {
 		set_int("seam_position", 4); // Contiguous
-	} else if (idx == 6) {
-		set_int("seam_position", 5); // Rear
 	} else if (idx <= 1) {
 		set_int("seam_position", 7);
 		if (idx == 0) { //corner
@@ -146,13 +118,8 @@ void s_seam_position_set(string &in set_val, int idx)
 		}
 	} else {
 		set_int("seam_position", 7); // custom
-		if(user_angle > 0 || user_travel > 0){
-			set_percent("seam_angle_cost", user_angle);
-			set_percent("seam_travel_cost", user_travel);
-		} else {
-			back_initial_value("seam_angle_cost");
-			back_initial_value("seam_travel_cost");
-		}
+		set_percent("seam_angle_cost", user_angle);
+		set_percent("seam_travel_cost", user_travel);
 	}
 }
 

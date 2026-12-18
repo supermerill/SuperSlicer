@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, David Kocík @kocikdav, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2019 John Drake @foxox
 ///|/ Copyright (c) 2019 Sijmen Schoon
@@ -9,30 +10,48 @@
 ///|/ Copyright (c) Slic3r 2012 - 2016 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_Model_hpp_
 #define slic3r_Model_hpp_
 
-#include "libslic3r.h"
-#include "enum_bitmask.hpp"
-#include "Geometry.hpp"
-#include "ObjectID.hpp"
-#include "Point.hpp"
-#include "PrintConfig.hpp"
-#include "Slicing.hpp"
-#include "SLA/SupportPoint.hpp"
-#include "SLA/Hollowing.hpp"
-#include "TriangleMesh.hpp"
-#include "CustomGCode.hpp"
-#include "TextConfiguration.hpp"
-#include "EmbossShape.hpp"
-
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
-#include <optional>
+
+#include <cereal/types/map.hpp>
+
+#include "ContainerUtils.hpp"
+#include "CustomGCode.hpp"
+#include "DataTreeFwd.hpp"
+#include "EmbossShape.hpp"
+#include "enum_bitmask.hpp"
+#include "Geometry.hpp"
+#include "libslic3r.h"
+#include "ObjectID.hpp"
+#include "Point.hpp"
+#include "Config/PrintConfig.hpp"
+#include "SLA/DrainHole.hpp"
+#include "SLA/SupportPoint.hpp"
+#include "Slicing.hpp"
+#include "TextConfiguration.hpp"
+#include "TriangleMesh.hpp"
+
+/*
+Model owns the scene's objects; each object owns its volumes and instances.
+Load a model or add objects, then edit their geometry and local configuration.
+Editing helpers return model-owned objects; callers decide when to remove sources.
+
+A volume contains geometry and local settings within one ModelObject. An instance
+places that object in the scene; several instances can reuse its volumes. Loading
+or add_object() creates model-owned objects. Editing may create another object
+without removing its sources, so the caller decides when the scene should replace
+them and when any previously borrowed object pointers stop being usable.
+*/
 
 namespace cereal {
 	class BinaryInputArchive;
@@ -341,6 +360,13 @@ enum class ModelVolumeType : int {
     SEAM_POSITION_INSIDE, //TODO
     BRIM_PATCH,
     BRIM_NEGATIVE,
+    // Non-printing mesh that asks for sparse support inside it, even where no surface asks for support.
+    SUPPORT_COLUMN,
+    // Non-printing mesh that forbids support inside it, whatever created that support.
+    NO_SUPPORT_ZONE,
+    // Non-printing mesh that asks for dense interface support inside it, like SUPPORT_COLUMN asks for sparse support.
+    SUPPORT_INTERFACE_COLUMN,
+    NO_TRAVEL,
 };
 
 // A printable object, possibly having multiple print volumes (each with its own set of parameters and materials),
@@ -476,7 +502,7 @@ public:
     /// It operates on the total size by duplicating the object according to all the instances.
     /// \param size Sizef3 the size vector
     void scale_to_fit(const Vec3d &size);
-    /// Rotate the model along its internal position (does not take its position into account)
+    /// Rotate the model along its internal position (does not take it&s position into account)
     void rotate(double angle, Axis axis);
     void rotate(double angle, const Vec3d& axis);
     void mirror(Axis axis);
@@ -523,6 +549,7 @@ public:
     bool has_sla_drain_holes() const { return !sla_drain_holes.empty(); }
     bool is_cut() const { return cut_id.id().valid(); }
     bool has_connectors() const;
+    ~ModelObject();
 
 private:
     friend class Model;
@@ -539,7 +566,6 @@ private:
         assert(this->config.id().invalid());
         assert(this->layer_height_profile.id().invalid());
     }
-	~ModelObject();
 	void assign_new_unique_ids_recursive() override;
 
     // To be able to return an object from own copy / clone methods. Hopefully the compiler will do the "Copy elision"
@@ -728,8 +754,10 @@ public:
     // After deserializing the last triangle, shrink data to fit.
     void shrink_to_fit() { m_data.first.shrink_to_fit(); m_data.second.shrink_to_fit(); }
 
-private:
-    // Constructors to be only called by derived classes.
+    // FacetsAnnotation used to be stored only as three fixed ModelVolume
+    // members. Generic seam-like painting stores it inside standard containers,
+    // so the constructors are public to let std::map copy, move and deserialize
+    // entries normally.
     // Default constructor to assign a unique ID.
     explicit FacetsAnnotation() = default;
     // Constructor with ignored int parameter to assign an invalid ID, to be replaced
@@ -744,6 +772,7 @@ private:
     FacetsAnnotation& operator=(const FacetsAnnotation &rhs) = default;
     FacetsAnnotation& operator=(FacetsAnnotation &&rhs) = default;
 
+private:
     friend class cereal::access;
     friend class UndoRedo::StackImpl;
 
@@ -838,9 +867,6 @@ public:
     // List of mesh facets to be supported/unsupported.
     FacetsAnnotation    supported_facets;
 
-    // List of seam enforcers/blockers.
-    FacetsAnnotation    seam_facets;
-
     // List of mesh facets painted for MM segmentation.
     FacetsAnnotation    mm_segmentation_facets;
 
@@ -861,11 +887,21 @@ public:
 	bool                is_modifier()           const { return m_type == ModelVolumeType::PARAMETER_MODIFIER; }
 	bool                is_support_enforcer()   const { return m_type == ModelVolumeType::SUPPORT_ENFORCER; }
 	bool                is_support_blocker()    const { return m_type == ModelVolumeType::SUPPORT_BLOCKER; }
+    // Support-demand modifiers: they add or remove object surfaces that ask for support.
     bool                is_support_modifier()   const { return m_type == ModelVolumeType::SUPPORT_BLOCKER || m_type == ModelVolumeType::SUPPORT_ENFORCER; }
+    bool                is_support_column()     const { return m_type == ModelVolumeType::SUPPORT_COLUMN; }
+    bool                is_no_support_zone()    const { return m_type == ModelVolumeType::NO_SUPPORT_ZONE; }
+    bool                is_support_interface_column() const { return m_type == ModelVolumeType::SUPPORT_INTERFACE_COLUMN; }
+    // Support-geometry modifiers: they add to or remove from the support itself, not from its demand.
+    bool                is_support_geometry_modifier() const { return is_support_column() || is_no_support_zone() || is_support_interface_column(); }
+    // Any of the four support helper volumes; all of them only affect the support steps.
+    bool                is_support_volume()     const { return is_support_modifier() || is_support_geometry_modifier(); }
     bool                is_seam_position()      const { return m_type == ModelVolumeType::SEAM_POSITION_CENTER || m_type == ModelVolumeType::SEAM_POSITION_CENTER_Z || m_type == ModelVolumeType::SEAM_POSITION_INSIDE_CENTER || m_type == ModelVolumeType::SEAM_POSITION_INSIDE; }
     bool                is_brim_patch()         const { return m_type == ModelVolumeType::BRIM_PATCH; }
     bool                is_brim_negative()      const { return m_type == ModelVolumeType::BRIM_NEGATIVE; }
     bool                is_brim()               const { return m_type == ModelVolumeType::BRIM_PATCH || m_type == ModelVolumeType::BRIM_NEGATIVE; }
+    // Identify non-printing geometry reserved for travel avoidance.
+    bool                is_no_travel()          const { return m_type == ModelVolumeType::NO_TRAVEL; }
     bool                is_text()               const { return text_configuration.has_value(); }
     bool                is_svg() const { return emboss_shape.has_value()  && !text_configuration.has_value(); }
     bool                is_the_only_one_part() const; // behave like an object
@@ -950,13 +986,29 @@ public:
         ObjectBase::set_new_unique_id();
         this->config.set_new_unique_id();
         this->supported_facets.set_new_unique_id();
-        this->seam_facets.set_new_unique_id();
         this->mm_segmentation_facets.set_new_unique_id();
+        for (std::pair<const std::string, FacetsAnnotation> &kvp : m_generic_facets_annotations)
+            kvp.second.set_new_unique_id();
     }
 
     bool is_fdm_support_painted() const { return !this->supported_facets.empty(); }
-    bool is_seam_painted() const { return !this->seam_facets.empty(); }
+    bool is_seam_painted() const { return this->has_facets_annotation("builtin:seam"); }
     bool is_mm_painted() const { return !this->mm_segmentation_facets.empty(); }
+
+    // Generic facet annotations cover seam-like tools: two meaningful values
+    // (enforcer/blocker) plus no selection. The stable string key is stored
+    // with the model so a plugin annotation can still be recognized even if
+    // plugin load order changes between application runs.
+    bool has_facets_annotation(const std::string &key) const;
+    // Return the keys of non-empty painting entries in alphabetical order.
+    // This list excludes support painting.
+    // It also excludes multi-material painting.
+    std::vector<std::string> facets_annotation_keys() const;
+    const FacetsAnnotation *facets_annotation(const std::string &key) const;
+    FacetsAnnotation &facets_annotation_mutable(const std::string &key);
+    void reset_facets_annotation(const std::string &key);
+    void assign_generic_facets_annotations(const ModelVolume &rhs);
+    bool facets_annotation_timestamp_matches(const ModelVolume &rhs, const std::string &key) const;
 
     bool operator!=(const ModelVolume& mm) const;
 
@@ -991,17 +1043,18 @@ private:
     //      0   ->   is not splittable
     //      1   ->   is splittable
     mutable int               		m_is_splittable{ -1 };
+    std::map<std::string, FacetsAnnotation> m_generic_facets_annotations;
 
     inline bool check() {
         assert(this->id().valid());
         assert(this->config.id().valid());
         assert(this->supported_facets.id().valid());
-        assert(this->seam_facets.id().valid());
         assert(this->mm_segmentation_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
-        assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mm_segmentation_facets.id());
+        for (const std::pair<const std::string, FacetsAnnotation> &kvp : m_generic_facets_annotations)
+            assert(this->id() != kvp.second.id());
         return true;
     }
 
@@ -1027,22 +1080,20 @@ private:
         ObjectBase(other),
         name(other.name), source(other.source), m_mesh(other.m_mesh), m_convex_hull(other.m_convex_hull),
         config(other.config), m_type(other.m_type), object(object), m_transformation(other.m_transformation),
-        supported_facets(other.supported_facets), seam_facets(other.seam_facets), mm_segmentation_facets(other.mm_segmentation_facets),
+        supported_facets(other.supported_facets), mm_segmentation_facets(other.mm_segmentation_facets),
+        m_generic_facets_annotations(other.m_generic_facets_annotations),
         cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape)
     {
-		assert(this->id().valid()); 
+        assert(this->id().valid());
         assert(this->config.id().valid()); 
         assert(this->supported_facets.id().valid());
-        assert(this->seam_facets.id().valid());
         assert(this->mm_segmentation_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
-        assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mm_segmentation_facets.id());
 		assert(this->id() == other.id());
         assert(this->config.id() == other.config.id());
         assert(this->supported_facets.id() == other.supported_facets.id());
-        assert(this->seam_facets.id() == other.seam_facets.id());
         assert(this->mm_segmentation_facets.id() == other.mm_segmentation_facets.id());
         this->set_material_id(other.material_id());
     }
@@ -1051,14 +1102,12 @@ private:
         name(other.name), source(other.source), config(other.config), object(object), m_mesh(new TriangleMesh(std::move(mesh))), m_type(other.m_type), m_transformation(other.m_transformation),
         cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape)
     {
-		assert(this->id().valid()); 
-        assert(this->config.id().valid()); 
+        assert(this->id().valid());
+        assert(this->config.id().valid());
         assert(this->supported_facets.id().valid());
-        assert(this->seam_facets.id().valid());
         assert(this->mm_segmentation_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
-        assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mm_segmentation_facets.id());
 		assert(this->id() != other.id());
         assert(this->config.id() == other.config.id());
@@ -1069,11 +1118,10 @@ private:
 		assert(this->config.id().valid()); 
         assert(this->config.id() != other.config.id()); 
         assert(this->supported_facets.id() != other.supported_facets.id());
-        assert(this->seam_facets.id() != other.seam_facets.id());
         assert(this->mm_segmentation_facets.id() != other.mm_segmentation_facets.id());
         assert(this->id() != this->config.id());
         assert(this->supported_facets.empty());
-        assert(this->seam_facets.empty());
+        assert(this->m_generic_facets_annotations.empty());
         assert(this->mm_segmentation_facets.empty());
     }
 
@@ -1082,22 +1130,25 @@ private:
 	friend class cereal::access;
 	friend class UndoRedo::StackImpl;
 	// Used for deserialization, therefore no IDs are allocated.
-	ModelVolume() : ObjectBase(-1), config(-1), supported_facets(-1), seam_facets(-1), mm_segmentation_facets(-1), object(nullptr) {
+	ModelVolume() : ObjectBase(-1), config(-1), supported_facets(-1), mm_segmentation_facets(-1), object(nullptr) {
 		assert(this->id().invalid());
         assert(this->config.id().invalid());
         assert(this->supported_facets.id().invalid());
-        assert(this->seam_facets.id().invalid());
         assert(this->mm_segmentation_facets.id().invalid());
 	}
 	template<class Archive> void load(Archive &ar) {
 		bool has_convex_hull;
+        FacetsAnnotation legacy_seam_facets(-1);
         ar(name, source, m_mesh, m_type, m_material_id, m_transformation, m_is_splittable, has_convex_hull, cut_info);
         cereal::load_by_value(ar, supported_facets);
-        cereal::load_by_value(ar, seam_facets);
+        cereal::load_by_value(ar, legacy_seam_facets);
         cereal::load_by_value(ar, mm_segmentation_facets);
         cereal::load_by_value(ar, config);
         cereal::load(ar, text_configuration);
         cereal::load(ar, emboss_shape);
+        cereal::load(ar, m_generic_facets_annotations);
+        if (!legacy_seam_facets.empty() && this->facets_annotation("builtin:seam") == nullptr)
+            this->facets_annotation_mutable("builtin:seam").assign(std::move(legacy_seam_facets));
 		assert(m_mesh);
 		if (has_convex_hull) {
 			cereal::load_optional(ar, m_convex_hull);
@@ -1109,13 +1160,16 @@ private:
 	}
 	template<class Archive> void save(Archive &ar) const {
 		bool has_convex_hull = m_convex_hull.get() != nullptr;
+        FacetsAnnotation empty_seam_facets;
+        const FacetsAnnotation *seam_facets = this->facets_annotation("builtin:seam");
         ar(name, source, m_mesh, m_type, m_material_id, m_transformation, m_is_splittable, has_convex_hull, cut_info);
         cereal::save_by_value(ar, supported_facets);
-        cereal::save_by_value(ar, seam_facets);
+        cereal::save_by_value(ar, seam_facets != nullptr ? *seam_facets : empty_seam_facets);
         cereal::save_by_value(ar, mm_segmentation_facets);
         cereal::save_by_value(ar, config);
         cereal::save(ar, text_configuration);
         cereal::save(ar, emboss_shape);
+        cereal::save(ar, m_generic_facets_annotations);
 		if (has_convex_hull)
 			cereal::save_optional(ar, m_convex_hull);
 	}
@@ -1170,6 +1224,12 @@ public:
     void set_rotation(const Vec3d& rotation) { m_transformation.set_rotation(rotation); }
     void set_rotation(Axis axis, double rotation) { m_transformation.set_rotation(axis, rotation); }
 
+    void rotate(Matrix3d rotation_matrix) {
+        auto rotation = m_transformation.get_rotation_matrix();
+        rotation      = rotation_matrix * rotation;
+        set_rotation(Geometry::Transformation(rotation).get_rotation());
+    }
+    
     Vec3d get_scaling_factor() const { return m_transformation.get_scaling_factor(); }
     double get_scaling_factor(Axis axis) const { return m_transformation.get_scaling_factor(axis); }
 
@@ -1275,14 +1335,15 @@ public:
     // Materials are owned by a model and referenced by objects through t_model_material_id.
     // Single material may be shared by multiple models.
     ModelMaterialMap    materials;
-    // Objects are owned by a model. Each model may have multiple instances, each instance having its own transformation (shift, scale, rotation).
-    ModelObjectPtrs     objects;
     // Wipe tower object.
     ModelWipeTower	    wipe_tower;
 
     // Extensions for color print
     CustomGCode::Info custom_gcode_per_print_z;
-    
+
+    // Properties from loading, can be used to save.
+    bool baked_transformation = true;
+
     // Default constructor assigns a new ID to the model.
     Model() { assert(this->id().valid()); }
     ~Model() { this->clear_objects(); this->clear_materials(); }
@@ -1296,9 +1357,17 @@ public:
 
     OBJECTBASE_DERIVED_COPY_MOVE_CLONE(Model)
 
+    ModelObjectRefs       objects() { return make_ref_view<ModelObject>(m_objects); }
+    ModelObjectCRefs      objects() const { return make_ref_view<ModelObject>(m_objects); }
+    ModelObject&          get_object(size_t idx) { return *m_objects[idx]; }
+    const ModelObject&    get_object(size_t idx) const { return *m_objects[idx]; }
+    ModelObjectPtrs       object_ptrs();
+    ModelObjectPtrs       object_ptrs() const;
+
     enum class LoadAttribute : int {
         AddDefaultInstances,
-        CheckVersion
+        CheckVersion,
+        UnbakeTransformation
     };
     using LoadAttributes = enum_bitmask<LoadAttribute>;
 
@@ -1307,10 +1376,24 @@ public:
         DynamicPrintConfig* config = nullptr, ConfigSubstitutionContext* config_substitutions = nullptr,
         LoadAttributes options = LoadAttribute::AddDefaultInstances, std::optional<std::pair<double, double>> step_deflections = std::nullopt);
         
+    // Read a project archive (3MF or ".zip.amf") and return its model. The configuration found in the archive is added to
+    // config and the substituted values are recorded in config_substitutions; both must not be null.
+    // profile_sections, when not null, receives the text of the profile sections of the project (see
+    // PresetBundle::project_profile_sections()); it is left untouched when the archive has none.
+    // Throws a RuntimeError when the file extension is unknown or when the archive cannot be loaded.
     static Model read_from_archive(
         const std::string& input_file, 
         DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions,
-        LoadAttributes options = LoadAttribute::AddDefaultInstances);
+        LoadAttributes options = LoadAttribute::AddDefaultInstances,
+        std::string* profile_sections = nullptr);
+
+    // Finalize newly decoded volumes after all their painting data is known.
+    // Unpainted volumes use import repair; painted volumes keep their face data.
+    // Remaining defects are logged with object and volume names.
+    void repair_imported_meshes(size_t first_object = 0);
+    // Inspect current volumes and return one diagnostic per invalid volume,
+    // without changing geometry or painting. GUI callers may display these warnings.
+    std::vector<std::string> mesh_validation_warnings() const;
 
     bool equals(const Model& rhs) const;
 
@@ -1319,10 +1402,20 @@ public:
     ModelObject* add_object(const char *name, const char *path, const TriangleMesh &mesh);
     ModelObject* add_object(const char *name, const char *path, TriangleMesh &&mesh);
     ModelObject* add_object(const ModelObject &other);
+    ModelObject* add_object(ModelObjectUPtr object);
+    // Copy each source's first instance into a new object owned by this model.
+    // Keep its placement on the platter and the copied volumes' IDs. Sources are not removed.
+    // Requires a non-empty source list. Each source must have an instance.
+    // The first source defining a setting wins. Identical height ranges also keep the first value.
+    // full_volume_sort sorts all volumes by type. Otherwise, only support blockers/enforcers
+    // are moved after the other volumes; the other volumes keep their relative order.
+    ModelObject* merge_objects_into_multipart(const ModelObjectPtrs &sources,
+        const std::string &name, bool full_volume_sort);
     void         delete_object(size_t idx);
     bool         delete_object(ObjectID id);
     bool         delete_object(ModelObject* object);
     void         clear_objects();
+    void         swap_objects(size_t idx1, size_t idx2);
 
     ModelMaterial* add_material(t_model_material_id material_id);
     ModelMaterial* add_material(t_model_material_id material_id, const ModelMaterial &other);
@@ -1345,7 +1438,7 @@ public:
     unsigned int  update_print_volume_state(const BuildVolume &build_volume);
     // Returns true if any ModelObject was modified.
     bool 		  center_instances_around_point(const Vec2d &point);
-    void 		  translate(coordf_t x, coordf_t y, coordf_t z) { for (ModelObject *o : this->objects) o->translate(x, y, z); }
+    void 		  translate(coordf_t x, coordf_t y, coordf_t z) { for (ModelObjectUPtr &o : this->m_objects) o->translate(x, y, z); }
     TriangleMesh  mesh() const;
     
     // Croaks if the duplicated objects do not fit the print bed.
@@ -1362,7 +1455,7 @@ public:
     // Ensures that the min z of the model is not negative
     void 		  adjust_min_z();
 
-    void 		  print_info() const { for (const ModelObject *o : this->objects) o->print_info(); }
+    void 		  print_info() const { for (const ModelObjectUPtr &o : this->m_objects) o->print_info(); }
 
     // Propose an output file name & path based on the first printable object's name and source input file's path.
     std::string   propose_export_file_name_and_path() const;
@@ -1377,6 +1470,9 @@ public:
     bool          is_mm_painted() const;
 
 private:
+    friend class Print;
+    friend class SLAPrint;
+
     explicit Model(int) : ObjectBase(-1) { assert(this->id().invalid()); }
 	void assign_new_unique_ids_recursive();
 	void update_links_bottom_up_recursive();
@@ -1385,8 +1481,12 @@ private:
 	friend class UndoRedo::StackImpl;
 	template<class Archive> void serialize(Archive &ar) {
 		Internal::StaticSerializationWrapper<ModelWipeTower> wipe_tower_wrapper(wipe_tower);
-		ar(materials, objects, wipe_tower_wrapper);
+		ar(materials, m_objects, wipe_tower_wrapper);
     }
+
+    // Objects are owned by a model. Stored as unique_ptr to make ownership explicit;
+    // callers should use objects()/get_object() and consume ModelObject references.
+    ModelObjectUPtrs    m_objects;
 };
 
 ENABLE_ENUM_BITMASK_OPERATORS(Model::LoadAttribute)

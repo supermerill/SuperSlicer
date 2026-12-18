@@ -1,25 +1,28 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "TextLines.hpp"
 
 #include <GL/glew.h>
 
-#include "libslic3r/Model.hpp"
-
-#include "libslic3r/Emboss.hpp"
-#include "libslic3r/TriangleMeshSlicer.hpp"
-#include "libslic3r/Tesselate.hpp"
-
 #include "libslic3r/AABBTreeLines.hpp"
-#include "libslic3r/ExPolygonsIndex.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Emboss.hpp"
+#include "libslic3r/ExPolygonsIndex.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
 
-#include "slic3r/GUI/Selection.hpp"
+#include "slic3r/GUI/3DScene.hpp"
+#include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GLModel.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/Camera.hpp"
-#include "slic3r/GUI/3DScene.hpp"
-
+#include "slic3r/GUI/Selection.hpp"
+#include "slic3r/Utils/EmbossStyleManager.hpp"
 using namespace Slic3r;
 using namespace Slic3r::Emboss;
 using namespace Slic3r::GUI;
@@ -41,7 +44,7 @@ indexed_triangle_set its_create_torus(const Slic3r::Polygon &polygon, float radi
     std::vector<Vec2f> points_d;
     points_d.reserve(count);
     for (const Point &point : polygon.points)
-        points_d.push_back(unscale(point).cast<float>());
+        points_d.push_back(unscale_p(point).cast<float>());
 
     // pre calculate normalized line directions
     auto calc_line_norm = [](const Vec2f &f, const Vec2f &s) -> Vec2f { return  (s - f).normalized(); };    

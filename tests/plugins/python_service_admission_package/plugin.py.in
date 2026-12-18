@@ -1,0 +1,29 @@
+"""Register service tables for activation checks, without executing the services."""
+
+from steps.bridge_detector import BridgeDetectorPlugin
+from steps.gcode_firmware import GCodeFirmwarePlugin
+from steps.gcode_reader import GCodeReaderPlugin
+from steps.gcode_thumbnail import GCodeThumbnailPlugin
+from steps.seam_placer import SeamPlacerPlugin
+from steps.wipe_tower import WipeTowerWipePlugin
+
+
+class MaskThumbnail(GCodeThumbnailPlugin):
+    """Use a package-selected mask to test which tables the loader publishes."""
+
+    def _slic3r_thumbnail_hooks(self):
+        """Return the invalid mask or its corrected image-capable value."""
+        return @thumbnail_mask@
+
+
+def register_plugin(api):
+    """Give both package variants identical tables and distinct plugin IDs."""
+    return [
+        SeamPlacerPlugin("@fixture_id@.seam"),
+        BridgeDetectorPlugin("@fixture_id@.bridge"),
+        GCodeFirmwarePlugin("@fixture_id@.firmware"),
+        GCodeReaderPlugin("@fixture_id@.reader"),
+        GCodeThumbnailPlugin("@fixture_id@.thumbnail"),
+        WipeTowerWipePlugin("@fixture_id@.wipe"),
+        MaskThumbnail("@fixture_id@.masked_thumbnail"),
+    ]

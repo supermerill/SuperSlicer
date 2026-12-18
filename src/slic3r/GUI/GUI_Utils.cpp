@@ -1,18 +1,22 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, David Kocík @kocikdav, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "GUI_Utils.hpp"
-#include "GUI_App.hpp"
-#include "format.hpp"
 
 #include <algorithm>
-#include <boost/lexical_cast.hpp>
-#include <boost/format.hpp>
 
+#include <boost/format.hpp>
+#include <boost/lexical_cast.hpp>
+
+#include "format.hpp"
+#include "GUI_App.hpp"
 #ifdef _WIN32
     #include <Windows.h>
-    #include "libslic3r/AppConfig.hpp"
+    #include "libslic3r/Config/AppConfig.hpp"
     #include <wx/msw/registry.h>
 #endif // _WIN32
 
@@ -23,7 +27,7 @@
 #include <wx/font.h>
 #include <wx/fontutil.h>
 
-#include "libslic3r/Config.hpp"
+#include "libslic3r/Config/ConfigOption.hpp"
 
 namespace Slic3r {
 namespace GUI {
@@ -143,18 +147,21 @@ wxFont get_default_font_for_dpi(const wxWindow *window, int dpi)
         NONCLIENTMETRICS nm;
         memset(&nm, 0, sizeof(NONCLIENTMETRICS));
         nm.cbSize = sizeof(NONCLIENTMETRICS);
-        if (SystemParametersInfoForDpi_fn(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICS), &nm, 0, dpi))
-            return wxFont(wxNativeFontInfo(nm.lfMessageFont, window));
+        if (SystemParametersInfoForDpi_fn(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICS), &nm, 0, dpi)) {
+            wxNativeFontInfo fontinfo(nm.lfMessageFont, window);
+            fontinfo.SetFaceName(wxGetApp().normal_font().GetFaceName());
+             return wxFont(fontinfo);
+        }
     }
     // Then try to guesstimate the font DPI scaling on Windows 8.
     // Let's hope that the font returned by the SystemParametersInfo(), which is used by wxWidgets internally, makes sense.
     int dpi_primary = get_dpi_for_window(nullptr);
     if (dpi_primary != dpi) {
         // Rescale the font.
-        return wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT).Scaled(float(dpi) / float(dpi_primary));
+        return wxGetApp().normal_font().Scaled(float(dpi) / float(dpi_primary));
     }
 #endif
-    return wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+    return wxGetApp().normal_font();
 }
 
 bool check_dark_mode() {

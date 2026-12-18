@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Lukáš Hejl @hejllukas, David Kocík @kocikdav, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Vojtěch Král @vojtechkral
 ///|/
 ///|/ ported from lib/Slic3r/GUI/OptionsGroup.pm:
@@ -8,23 +9,30 @@
 ///|/ Copyright (c) 2011 Richard Goodwin
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_OptionsGroup_hpp_
 #define slic3r_OptionsGroup_hpp_
 
-#include <wx/stattext.h>
-#include <wx/settings.h>
-
-#include <map>
+#include <exception>
 #include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
-#include "libslic3r/Config.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include <wx/settings.h>
+#include <wx/stattext.h>
+
+#include "libslic3r/Config/ConfigDef.hpp"
 
 #include "Field.hpp"
 #include "I18N.hpp"
 
-// Translate the ifdef 
+// Translate the ifdef
 #ifdef __WXOSX__
     #define wxOSX true
 #else
@@ -38,7 +46,12 @@
 
 #define BORDER(a, b) ((wxOSX ? a : b))
 
-namespace Slic3r { namespace GUI {
+namespace Slic3r {
+
+class DynamicPrintConfig;
+class ModelConfig;
+
+namespace GUI {
 
 // Thrown if the building of a parameter page is canceled.
 class UIBuildCanceled : public std::exception {};
@@ -64,6 +77,7 @@ struct Option
 
     bool operator==(const Option &rhs) const { return (rhs.opt_key == this->opt_key && rhs.opt_idx == this->opt_idx); }
 
+    // Copy the borrowed setting description and prepare its display tooltip, preserving verbatim text; allocations may throw.
     Option(const ConfigOptionDef &_opt, int32_t idx = -1);
 };
 using t_option = std::unique_ptr<Option>;	//!
@@ -96,8 +110,12 @@ public:
 	void append_widget(const widget_t widget) {
 		m_extra_widgets.push_back(widget);
     }
-	Line(wxString label, wxString tooltip) :
-		label(_(label)), label_tooltip(_(tooltip)) {}
+	// Distinguish already-translated display text from source text with a typed flag.
+	enum class TextState { Source, Resolved };
+	// Store display text unchanged, or translate source text through the default catalogue.
+	Line(wxString label, wxString tooltip, TextState text_state = TextState::Source) :
+		label(text_state == TextState::Resolved ? label : _(label)),
+		label_tooltip(text_state == TextState::Resolved ? tooltip : _(tooltip)) {}
 	Line() : m_is_separator(true) {}
 
 	Line(const std::string& opt_key, const wxString& label, const wxString& tooltip) :
@@ -147,12 +165,16 @@ public:
     std::function<void(wxWindow* win)> rescale_near_label_widget { nullptr };
 
     std::function<void(const OptionKeyIdx& opt_key_idx)> edit_custom_gcode { nullptr };
-    
-    wxFont			sidetext_font {wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT) };
-    wxFont			label_font {wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT) };
-    int             sidetext_width{ -1 };
-    int             label_width{ -1 };
-	//int				sublabel_width{ -1 }; //never set
+
+    // Build the explanation appended to the tooltip of a field disabled by the
+    // GUI activation rules. Empty when no rule applies.
+    std::function<wxString(const OptionKeyIdx& opt_key_idx)> m_disabled_reason_provider { nullptr };
+
+    wxFont sidetext_font;
+    wxFont label_font;
+    int    sidetext_width{ -1 };
+    int    label_width{ -1 };
+    //int    sublabel_width{ -1 }; //never set
 
     /// Returns a copy of the pointer of the parent wxWindow.
     /// Accessor function is because users are not allowed to change the parent
@@ -161,8 +183,9 @@ public:
 
     wxWindow*   ctrl_parent() const;
 
+	// Copy the borrowed window-layout line and prepare its tooltip using each setting's translation policy; allocations may throw.
 	void		append_line(const Line& line);
-	// create controls for the option group
+	// Create group-owned controls for the supplied line, preserving verbatim labels; allocation failures propagate.
 	void		activate_line(Line& line);
 
 	// create all controls for the option group from the m_lines
@@ -173,6 +196,7 @@ public:
 	// ask for each script option to recompute their value. If init is true, it will ask for get/set even if the Field isn't created.
 	void		update_script_presets(bool init = false);
 
+    // Return an owned window-layout line from borrowed setting data, preserving verbatim labels/tooltips; allocations may throw.
     Line		create_single_option_line(const Option& option, const std::string& path = std::string()) const;
     void		append_single_option_line(const Option& option, const std::string& path = std::string()) { append_line(create_single_option_line(option, path)); }
 	void		append_separator();
@@ -181,6 +205,16 @@ public:
     inline Field*	get_field(const OptionKeyIdx& id) const{
 							if (m_fields.find(id) == m_fields.end()) return nullptr;
 							return m_fields.at(id).get();
+    }
+
+    // Keys of every field currently built on this group. The GUI uses them to
+    // evaluate only the activation rules of the settings it displays.
+    std::vector<OptionKeyIdx> field_keys() const {
+        std::vector<OptionKeyIdx> out;
+        out.reserve(m_fields.size());
+        for (const std::pair<const OptionKeyIdx, t_field> &entry : m_fields)
+            out.push_back(entry.first);
+        return out;
     }
 
     inline Line*	get_line(const t_config_option_key& id) {

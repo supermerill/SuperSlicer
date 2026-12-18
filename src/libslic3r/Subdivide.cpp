@@ -1,9 +1,15 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 Pavel Mikuš @Godrak
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Subdivide.hpp"
-#include "Point.hpp"
+
+#include <cmath>
+#include <map>
+#include <queue>
+#include <tuple>
 
 namespace Slic3r{
 

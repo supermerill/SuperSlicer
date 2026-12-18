@@ -1,67 +1,80 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros
 ///|/ Copyright (c) 2020 Henner Zeller
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "bbs_3mf.hpp"
 
-#include "../libslic3r.h"
-#include "../Exception.hpp"
-#include "../Model.hpp"
-#include "../Preset.hpp"
-#include "../Utils.hpp"
-#include "../LocalesUtils.hpp"
-#include "../GCode.hpp"
-#include "../GCode/GCodeProcessor.hpp"
-#include "../GCode/ThumbnailData.hpp"
-#include "../Geometry.hpp"
-#include "../Semver.hpp"
-#include "../Time.hpp"
-#include "BBConfig.hpp"
-
-#include "../I18N.hpp"
-
-
+#include <iomanip>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <iomanip>
 
-#include <boost/assign.hpp>
-#include <boost/bimap.hpp>
-#include <boost/algorithm/string/classification.hpp>
-#include <boost/algorithm/string/split.hpp>
-#include <boost/algorithm/string/predicate.hpp>
-#include <boost/algorithm/string/replace.hpp>
-#include <boost/filesystem/operations.hpp>
-#include <boost/nowide/fstream.hpp>
-#include <boost/nowide/cstdio.hpp>
-#include <boost/spirit/include/karma.hpp>
-#include <boost/spirit/include/qi_int.hpp>
-#include <boost/log/trivial.hpp>
-#include <boost/beast/core/detail/base64.hpp>
-#include <boost/property_tree/ptree.hpp>
-#include <boost/property_tree/xml_parser.hpp>
-#include <boost/foreach.hpp>
-//#include <openssl/md5.h>
-
-namespace pt = boost::property_tree;
-
+#include <Eigen/Dense>
+#include <expat.h>
+#include <fast_float/fast_float.h>
+#include <nlohmann/json.hpp>
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/parallel_reduce.h>
 
-#include <expat.h>
-#include <Eigen/Dense>
-#include "miniz_extension.hpp"
-#include "nlohmann/json.hpp"
+#include <boost/algorithm/string/classification.hpp>
+#include <boost/algorithm/string/predicate.hpp>
+#include <boost/algorithm/string/replace.hpp>
+#include <boost/algorithm/string/split.hpp>
+#include <boost/assign.hpp>
+#include <boost/beast/core/detail/base64.hpp>
+#include <boost/bimap.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/foreach.hpp>
+#include <boost/log/trivial.hpp>
+#include <boost/nowide/cstdio.hpp>
+#include <boost/nowide/fstream.hpp>
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
+#include <boost/spirit/include/karma.hpp>
+#include <boost/spirit/include/qi_int.hpp>
+
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/I18N.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/Preset.hpp"
+#include "libslic3r/Semver.hpp"
+#include "libslic3r/Time.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "BBConfig.hpp"
+
+/*
+Provides archive, model and plate helpers for Bambu-style 3MF projects. Import
+reads mesh XML separately from plate metadata and serialized settings; BBConfig
+translates the latter into native configuration options. Plate metadata callbacks
+run synchronously and borrow the full reader's substitution context so unavailable
+selector values follow its compatibility policy. Metadata-only reads have no
+caller context and use a local context that permits substitutions.
+    load_bbs_3mf() -> create the importer and fill the supplied model and settings
+        load_model_from_file() -> lend the substitution context during parsing
+            _handle_start_config_metadata() -> deserialize plate settings
+*/
+
+//#include <openssl/md5.h>
+
+namespace pt = boost::property_tree;
 
 //#include "TextConfiguration.hpp" //Susi_not_impl
 //#include "EmbossShape.hpp" //Susi_not_impl
 //#include "ExPolygonSerialize.hpp"  //Susi_not_impl
 
 //#include "NSVGUtils.hpp"
-
-#include <fast_float/fast_float.h>
 
 // Slightly faster than sprintf("%.9g"), but there is an issue with the karma floating point formatter,
 // https://github.com/boostorg/spirit/pull/586
@@ -682,7 +695,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     std::vector<float>        m_filament_densities          = result->filament_densities;
     auto get_used_filament_from_volume = [m_filament_diameters, m_filament_densities](double volume, int extruder_id) {
         double                    koef = 0.001;
-        std::pair<double, double> ret = {koef * volume / (PI * sqr(0.5 * m_filament_diameters[extruder_id])), volume * m_filament_densities[extruder_id] * 0.001};
+        double                    section_area = PI * sqr(0.5 * m_filament_diameters[extruder_id]);
+        std::pair<double, double> ret = {section_area < EPSILON ? 0 : (koef * volume / section_area), volume * m_filament_densities[extruder_id] * 0.001};
         return ret;
     };
 
@@ -1136,6 +1150,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool m_parsing_slice_info { false };
         PlateDataMaps m_plater_data;
         PlateData* m_curr_plater;
+        // Borrowed during the full model load; metadata-only reads use a local substitution context.
+        ConfigSubstitutionContext *m_config_substitutions = nullptr;
         CurrentInstance m_curr_instance;
 
         int m_current_color_group{-1};
@@ -1145,8 +1161,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         _BBS_3MF_Importer();
         ~_BBS_3MF_Importer();
 
-        //BBS: add plate data related logic
-        // add backup & restore logic
+        // Fill the supplied model, settings and output lists from the archive, including backup/restore modes.
+        // Borrow the substitution context while parsing; reported archive failures return false and exceptions propagate.
         bool load_model_from_file(const std::string& filename, Model& model, PlateDataPtrs& plate_data_list, std::vector<Preset*>& project_presets, DynamicPrintConfig& config,
             ConfigSubstitutionContext& config_substitutions, LoadStrategy strategy, bool& is_bbl_3mf, Semver& file_version, Import3mfProgressFn proFn = nullptr, /*BBLProject *project = nullptr,*/ int plate_id = 0);
         bool get_thumbnail(const std::string &filename, std::string &data);
@@ -1265,6 +1281,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool _handle_end_config_volume();
         bool _handle_end_config_volume_mesh();
 
+        // Apply metadata to its current owner, using the reader's substitution policy
+        // for unavailable selector values; parsed strings are copied into owned options.
         bool _handle_start_config_metadata(const char** attributes, unsigned int num_attributes);
         bool _handle_end_config_metadata();
 
@@ -1406,7 +1424,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         //else {
         //    m_backup_path = model.get_backup_path();
         //}
+        m_config_substitutions = &config_substitutions;
         bool result = _load_model_from_file(filename, model, plate_data_list, project_presets, config, config_substitutions, proFn, /*project,*/ plate_id);
+        m_config_substitutions = nullptr;
         is_bbl_3mf = m_is_bbl_3mf;
         if (m_bambuslicer_generator_version)
             file_version = *m_bambuslicer_generator_version;
@@ -1980,11 +2000,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             // split the object in as many objects as instances
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format(", found 3mf from other vendor, split as instance");
             for (const IdToModelObjectMap::value_type& object : m_objects) {
-                if (object.second >= int(m_model->objects.size())) {
+                if (object.second >= int(m_model->objects().size())) {
                     add_error("3rd 3mf, invalid object, id: "+std::to_string(object.first.second));
                     return false;
                 }
-                ModelObject* model_object = m_model->objects[object.second];
+                ModelObject* model_object = &m_model->objects()[object.second];
                 if (model_object->instances.size() > 1) {
                     IdToCurrentObjectMap::const_iterator current_object = m_current_objects.find(object.first);
                     if (current_object == m_current_objects.end()) {
@@ -2045,7 +2065,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             }
         }
         for (const IdToModelObjectMap::value_type& object : m_objects) {
-            if (object.second >= int(m_model->objects.size())) {
+            if (object.second >= int(m_model->objects().size())) {
                 add_error("invalid object, id: "+std::to_string(object.first.second));
                 return false;
             }
@@ -2057,7 +2077,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     continue;
                 }
             }
-            ModelObject* model_object = m_model->objects[object.second];
+            ModelObject* model_object = &m_model->objects()[object.second];
             /*IdToGeometryMap::const_iterator obj_geometry = m_geometries.find(object.first);
             if (obj_geometry == m_geometries.end()) {
                 add_error("Unable to find object geometry");
@@ -2166,8 +2186,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // If instances contain a single volume, the volume offset should be 0,0,0
         // This equals to say that instance world position and volume world position should match
         // Correct all instances/volumes for which this does not hold
-        for (int obj_id = 0; obj_id < int(model.objects.size()); ++obj_id) {
-            ModelObject *o = model.objects[obj_id];
+        for (int obj_id = 0; obj_id < int(model.objects().size()); ++obj_id) {
+            ModelObject *o = &model.objects()[obj_id];
             if (o->volumes.size() == 1) {
                 ModelVolume *                           v                 = o->volumes.front();
                 const Slic3r::Geometry::Transformation &first_inst_trafo  = o->instances.front()->get_transformation();
@@ -2187,7 +2207,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
 
         int object_idx = 0;
-        for (ModelObject* o : model.objects) {
+        for (ModelObject &object : model.objects()) {
+            ModelObject* o = &object;
             int volume_idx = 0;
             for (ModelVolume* v : o->volumes) {
                 if (v->source.input_file.empty() && v->type() == ModelVolumeType::MODEL_PART) {
@@ -2204,7 +2225,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         const ConfigOptionStrings* filament_ids_opt = config.option<ConfigOptionStrings>("filament_settings_id");
         int max_filament_id = filament_ids_opt ? filament_ids_opt->size() : std::numeric_limits<int>::max();
-        for (ModelObject* mo : m_model->objects) {
+        for (ModelObject &object : m_model->objects()) {
+            ModelObject* mo = &object;
             const ConfigOptionInt* extruder_opt = dynamic_cast<const ConfigOptionInt*>(mo->config.option("extruder"));
             int extruder_id = 0;
             if (extruder_opt != nullptr)
@@ -2303,12 +2325,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 }
                 obj_index = object_item->second;
 
-                if (obj_index >= m_model->objects.size()) {
+                if (obj_index >= m_model->objects().size()) {
                     BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ":" << __LINE__ << boost::format("invalid object id %1%\n")%obj_index;
                     map_it++;
                     continue;
                 }
-                ModelObject* obj =  m_model->objects[obj_index];
+                ModelObject* obj = &m_model->objects()[obj_index];
                 if (inst_index >= obj->instances.size()) {
                     BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ":" << __LINE__ << boost::format("invalid instance id %1%\n")%inst_index;
                     map_it++;
@@ -2323,8 +2345,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         if ((plate_id > 0) && (plate_id <= m_plater_data.size())) {
             //remove the no need objects
             std::vector<size_t> delete_ids;
-            for (int index = 0; index < m_model->objects.size(); index++) {
-                ModelObject* obj =  m_model->objects[index];
+            for (int index = 0; index < m_model->objects().size(); index++) {
+                ModelObject* obj = &m_model->objects()[index];
                 if (obj->volumes.size() == 0) {
                     //remove this model objects
                     delete_ids.push_back(index);
@@ -3374,11 +3396,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         // deletes all non-built or non-instanced objects
         for (const IdToModelObjectMap::value_type& object : m_objects) {
-            if (object.second >= int(m_model->objects.size())) {
+            if (object.second >= int(m_model->objects().size())) {
                 add_error("Unable to find object");
                 return false;
             }
-            ModelObject *model_object = m_model->objects[object.second];
+            ModelObject *model_object = &m_model->objects()[object.second];
             if (model_object != nullptr && model_object->instances.size() == 0)
                 m_model->delete_object(model_object);
         }
@@ -3391,8 +3413,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         if (!m_is_bbl_3mf) {
             // if the 3mf was not produced by OrcaSlicer and there is only one object,
             // set the object name to match the filename
-            if (m_model->objects.size() == 1)
-                m_model->objects.front()->name = m_name;
+            if (m_model->objects().size() == 1)
+                m_model->objects().front().name = m_name;
         }
 
         // applies instances' matrices
@@ -3991,7 +4013,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         if (object_item == m_objects.end()) {
             //add object
             CurrentObject& current_object = it->second;
-            int object_index =  (int)m_model->objects.size();
+            int object_index = (int)m_model->objects().size();
             ModelObject* model_object = m_model->add_object();
             if (model_object == nullptr) {
                 add_error("Unable to create object for builditem, id " + std::to_string(object_id));
@@ -4001,7 +4023,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             current_object.model_object_idx = object_index;
             current_object.object = model_object;
 
-            ModelInstance* instance = m_model->objects[object_index]->add_instance();
+            ModelInstance* instance = m_model->objects()[object_index].add_instance();
             if (instance == nullptr) {
                 add_error("error when add object instance for id " + std::to_string(object_id));
                 return false;
@@ -4033,7 +4055,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
         else {
             //add instance
-            ModelInstance* instance = m_model->objects[object_item->second]->add_instance();
+            ModelInstance* instance = m_model->objects()[object_item->second].add_instance();
             if (instance == nullptr) {
                 add_error("error when add object instance for id " + std::to_string(object_id));
                 return false;
@@ -4052,7 +4074,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 return false;
             }
             else {
-                ModelInstance* instance = m_model->objects[object_item->second]->add_instance();
+                ModelInstance* instance = m_model->objects()[object_item->second].add_instance();
                 if (instance == nullptr) {
                     add_error("Unable to add object instance");
                     return false;
@@ -4238,10 +4260,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 //PrintSequence print_sequence = PrintSequence::ByLayer;
                 //ConfigOptionEnum<PrintSequence>::from_string(value, print_sequence);
                 //m_curr_plater->config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(print_sequence));
+                ConfigSubstitutionContext local_substitutions(ForwardCompatibilitySubstitutionRule::Enable);
+                ConfigSubstitutionContext &substitutions = m_config_substitutions != nullptr ? *m_config_substitutions : local_substitutions;
                 if (value == "by layer")
-                    m_curr_plater->config.set_key_value("complete_objects", new ConfigOptionBool(false));
+                    m_curr_plater->config.set_deserialize("print_plan_builder", "ordering.plan_builder.by_layer", substitutions);
                 else if (value == "by object")
-                    m_curr_plater->config.set_key_value("complete_objects", new ConfigOptionBool(true));
+                    m_curr_plater->config.set_deserialize("print_plan_builder", "ordering.plan_builder.by_object", substitutions);
                 else
                     assert(false);
             }
@@ -4495,8 +4519,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         Transform3d transform = bbs_get_transform_from_3mf_specs_string(bbs_get_attribute_value_string(attributes, num_attributes, TRANSFORM_ATTR));
         Vec3d ofs2ass = bbs_get_offset_from_3mf_specs_string(bbs_get_attribute_value_string(attributes, num_attributes, OFFSET_ATTR));
-        if (object_id < m_model->objects.size()) {
-            if (instance_id < m_model->objects[object_id]->instances.size()) {
+        if (object_id < m_model->objects().size()) {
+            if (instance_id < m_model->objects()[object_id].instances.size()) {
                 //m_model->objects[object_id]->instances[instance_id]->set_assemble_from_transform(transform); //Susi_not_impl
                 //m_model->objects[object_id]->instances[instance_id]->set_offset_to_assembly(ofs2ass); //Susi_not_impl
             }
@@ -4815,21 +4839,27 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             // recreate custom supports, seam and mmu segmentation from previously loaded attribute
             {
                 volume->supported_facets.reserve(triangles_count);
-                volume->seam_facets.reserve(triangles_count);
                 volume->mm_segmentation_facets.reserve(triangles_count);
+                FacetsAnnotation *seam_facets = nullptr;
                 for (size_t i=0; i<triangles_count; ++i) {
                     assert(i < sub_object->geometry.custom_supports.size());
                     assert(i < sub_object->geometry.custom_seam.size());
                     assert(i < sub_object->geometry.mmu_segmentation.size());
                     if (! sub_object->geometry.custom_supports[i].empty())
                         volume->supported_facets.set_triangle_from_string(i, sub_object->geometry.custom_supports[i]);
-                    if (! sub_object->geometry.custom_seam[i].empty())
-                        volume->seam_facets.set_triangle_from_string(i, sub_object->geometry.custom_seam[i]);
+                    if (! sub_object->geometry.custom_seam[i].empty()) {
+                        if (seam_facets == nullptr) {
+                            seam_facets = &volume->facets_annotation_mutable("builtin:seam");
+                            seam_facets->reserve(triangles_count);
+                        }
+                        seam_facets->set_triangle_from_string(i, sub_object->geometry.custom_seam[i]);
+                    }
                     if (! sub_object->geometry.mmu_segmentation[i].empty())
                         volume->mm_segmentation_facets.set_triangle_from_string(i, sub_object->geometry.mmu_segmentation[i]);
                 }
                 volume->supported_facets.shrink_to_fit();
-                volume->seam_facets.shrink_to_fit();
+                if (seam_facets != nullptr)
+                    seam_facets->shrink_to_fit();
                 volume->mm_segmentation_facets.shrink_to_fit();
                 volume->mm_segmentation_facets.touch();
             }
@@ -4985,8 +5015,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             // recreate custom supports, seam and mmu segmentation from previously loaded attribute
             volume->supported_facets.reserve(triangles_count);
-            volume->seam_facets.reserve(triangles_count);
             volume->mmu_segmentation_facets.reserve(triangles_count);
+            FacetsAnnotation *seam_facets = nullptr;
             for (size_t i=0; i<triangles_count; ++i) {
                 size_t index = volume_data.first_triangle_id + i;
                 assert(index < geometry.custom_supports.size());
@@ -4994,13 +5024,19 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 assert(index < geometry.mmu_segmentation.size());
                 if (! geometry.custom_supports[index].empty())
                     volume->supported_facets.set_triangle_from_string(i, geometry.custom_supports[index]);
-                if (! geometry.custom_seam[index].empty())
-                    volume->seam_facets.set_triangle_from_string(i, geometry.custom_seam[index]);
+                if (! geometry.custom_seam[index].empty()) {
+                    if (seam_facets == nullptr) {
+                        seam_facets = &volume->facets_annotation_mutable("builtin:seam");
+                        seam_facets->reserve(triangles_count);
+                    }
+                    seam_facets->set_triangle_from_string(i, geometry.custom_seam[index]);
+                }
                 if (! geometry.mmu_segmentation[index].empty())
                     volume->mmu_segmentation_facets.set_triangle_from_string(i, geometry.mmu_segmentation[index]);
             }
             volume->supported_facets.shrink_to_fit();
-            volume->seam_facets.shrink_to_fit();
+            if (seam_facets != nullptr)
+                seam_facets->shrink_to_fit();
             volume->mmu_segmentation_facets.shrink_to_fit();
 
             volume->set_type(volume_data.part_type);
@@ -8366,8 +8402,11 @@ bool load_bbs_3mf(const char* path, DynamicPrintConfig* config, ConfigSubstituti
     // All import should use "C" locales for number formatting.
     CNumericLocalesSetter locales_setter;
     _BBS_3MF_Importer importer;
+    const size_t first_object = model->objects().size();
     bool res = importer.load_model_from_file(path, *model, *plate_data_list, *project_presets, *config, *config_substitutions, strategy, *is_bbl_3mf, *file_version, proFn, /*project,*/ plate_id);
     importer.log_errors();
+    if (res)
+        model->repair_imported_meshes(first_object);
     //BBS: remove legacy project logic currently
     //handle_legacy_project_loaded(importer.version(), *config);
     return res;

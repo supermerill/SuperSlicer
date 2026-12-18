@@ -1,0 +1,5 @@
+[plugin]
+id = @fixture_id@
+name = Python service admission test
+description = Check activation against the service declarations in the package manifest.
+slicer = SuperSlicer

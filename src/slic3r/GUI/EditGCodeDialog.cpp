@@ -1,30 +1,36 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "EditGCodeDialog.hpp"
 
-#include <vector>
 #include <string>
+#include <vector>
 
+#include <wx/button.h>
+#include <wx/html/htmlwin.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
-#include <wx/button.h>
 #include <wx/wupdlock.h>
-#include <wx/html/htmlwin.h>
-
-#include "GUI.hpp"
-#include "GUI_App.hpp"
-#include "MainFrame.hpp"
-#include "format.hpp"
-#include "Tab.hpp"
-#include "wxExtensions.hpp"
-#include "BitmapCache.hpp"
-#include "ExtraRenderers.hpp"
-#include "MsgDialog.hpp"
-#include "Plater.hpp"
 
 #include "libslic3r/PlaceholderParser.hpp"
-#include "libslic3r/Preset.hpp"
+#include "libslic3r/Config/Preset.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 
+#include "BitmapCache.hpp"
+#include "ExtraRenderers.hpp"
+#include "format.hpp"
+#include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "MainFrame.hpp"
+#include "MsgDialog.hpp"
+#include "Plater.hpp"
+#include "Tab.hpp"
+#include "wxExtensions.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -161,6 +167,7 @@ static ParamType get_type(const ConfigOption *optptr) {
     }
 }
 
+// Build the placeholder tree for one script name, showing global read-only states once and appending non-global entries; the dialog owns the created rows and invalid definitions are skipped.
 void EditGCodeDialog::init_params_list(const std::string& custom_gcode_name)
 {
     const auto& custom_gcode_placeholders = custom_gcode_specific_placeholders();
@@ -232,7 +239,7 @@ void EditGCodeDialog::init_params_list(const std::string& custom_gcode_name)
         // TRN: The argument is the name of currently edited custom gcode. The string starts a section of placeholders only available in this gcode.
         wxDataViewItem group = m_params_list->AppendGroup(format_wxstr(_L("Specific for %1%"), custom_gcode_name), "custom-gcode_gcode");
         for (const auto& opt_key : specific_params)
-            if (custom_gcode_specific_config_def.has(opt_key)) {
+            if (!cgp_ro_slicing_states_config_def.has(opt_key) && custom_gcode_specific_config_def.has(opt_key)) {
                 auto def = custom_gcode_specific_config_def.get(opt_key);
                 m_params_list->AppendParam(group, get_type(opt_key, *def), opt_key);
             }
@@ -250,14 +257,17 @@ void EditGCodeDialog::init_params_list(const std::string& custom_gcode_name)
 
 wxDataViewItem EditGCodeDialog::add_presets_placeholders()
 {
-    auto get_set_from_vec = [](const std::vector<std::string>&vec) {
-        return std::set<std::string>(vec.begin(), vec.end());
-    };
 
     const bool                  is_fff           = wxGetApp().plater()->printer_technology() == ptFFF;
-    const std::set<std::string> print_options    = get_set_from_vec(is_fff ? Preset::print_options()    : Preset::sla_print_options());
-    const std::set<std::string> material_options = get_set_from_vec(is_fff ? Preset::filament_options() : Preset::sla_material_options());
-    const std::set<std::string> printer_options  = get_set_from_vec(is_fff ? Preset::printer_options()  : Preset::sla_printer_options());
+    const std::set<std::string> print_options    = (
+        is_fff ? PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_FFF_PRINT) :
+                 PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_SLA_PRINT));
+    const std::set<std::string> material_options = (
+        is_fff ? PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_FFF_FILAMENT) :
+                 PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_SLA_MATERIAL));
+    const std::set<std::string> printer_options = (
+        is_fff ? PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_FFF_PRINTER) :
+                 PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_SLA_PRINTER));
 
     const auto&full_config = wxGetApp().preset_bundle->full_config();
 
@@ -310,7 +320,10 @@ void EditGCodeDialog::selection_changed(wxDataViewEvent& evt)
         const ConfigOptionDef*    def     { nullptr };
 
         const auto& full_config = wxGetApp().preset_bundle->full_config();
-        if (const ConfigDef* config_def = full_config.def(); config_def && config_def->has(opt_key)) {
+        if (cgp_ro_slicing_states_config_def.has(opt_key)) {
+            def = cgp_ro_slicing_states_config_def.get(opt_key);
+        }
+        else if (const ConfigDef* config_def = full_config.def(); config_def && config_def->has(opt_key)) {
             def = config_def->get(opt_key);
         }
         else {
@@ -348,11 +361,14 @@ void EditGCodeDialog::selection_changed(wxDataViewEvent& evt)
 
             label = (!def || (def->full_label.empty() && def->label.empty()) ) ? format_wxstr("%1%\n(%2%)", opt_key, type_str) :
                     (!def->full_label.empty() && !def->label.empty() ) ?
-                    format_wxstr("%1% > %2%\n(%3%)", _(def->full_label), _(def->label), type_str) :
-                    format_wxstr("%1%\n(%2%)", def->label.empty() ? _(def->full_label) : _(def->label), type_str);
+                    format_wxstr("%1% > %2%\n(%3%)", I18N::translate_in_domain(def->full_label, def->translation_domain, def->untranslated),
+                                 I18N::translate_in_domain(def->label, def->translation_domain, def->untranslated), type_str) :
+                    format_wxstr("%1%\n(%2%)", def->label.empty() ?
+                                 I18N::translate_in_domain(def->full_label, def->translation_domain, def->untranslated) :
+                                 I18N::translate_in_domain(def->label, def->translation_domain, def->untranslated), type_str);
 
             if (def)
-                description = get_wraped_wxString(_(def->tooltip), 120);
+                description = get_wraped_wxString(I18N::translate_in_domain(def->tooltip, def->translation_domain, def->untranslated), 120);
         }
         else
             label = "Undef optptr";

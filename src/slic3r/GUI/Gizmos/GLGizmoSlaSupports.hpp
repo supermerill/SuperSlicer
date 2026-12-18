@@ -1,21 +1,30 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GLGizmoSlaSupports_hpp_
 #define slic3r_GLGizmoSlaSupports_hpp_
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <cereal/types/vector.hpp>
+
+#include <wx/dialog.h>
+
+#include "libslic3r/ObjectID.hpp"
+#include "libslic3r/SLA/SupportPoint.hpp"
 
 #include "GLGizmoSlaBase.hpp"
 #include "slic3r/GUI/GLSelectionRectangle.hpp"
 #include "slic3r/GUI/I18N.hpp"
-
-#include "libslic3r/SLA/SupportPoint.hpp"
-#include "libslic3r/ObjectID.hpp"
-#include <wx/dialog.h>
-
-#include <cereal/types/vector.hpp>
-
-
 namespace Slic3r {
 
 class ConfigOption;

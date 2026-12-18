@@ -1,22 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "Klipper.hpp"
 
 #include <algorithm>
-#include <sstream>
 #include <exception>
+#include <sstream>
+
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
-#include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
-#include <boost/algorithm/string/predicate.hpp>
+#include <boost/property_tree/ptree.hpp>
 
 #include <wx/progdlg.h>
 #include <wx/string.h>
 
-#include "slic3r/GUI/I18N.hpp"
+#include "libslic3r/Updater/Http.hpp"
 #include "slic3r/GUI/GUI.hpp"
-#include "Http.hpp"
-
-
+#include "slic3r/GUI/I18N.hpp"
 namespace fs = boost::filesystem;
 namespace pt = boost::property_tree;
 

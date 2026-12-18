@@ -3,20 +3,34 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* G-code display owns rendering buffers and translucent model shells. Tower
+   toolpaths come from parsed G-code; their shells are square-plus-brim proxies
+   derived from effective configuration, with no generated tower-cache input. */
 #ifndef slic3r_GCodeViewer_hpp_
 #define slic3r_GCodeViewer_hpp_
 
-#include "3DScene.hpp"
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 #include "libslic3r/ExtrusionRole.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+
+#include "3DScene.hpp"
 #include "GLModel.hpp"
-
-#include <cfloat>
-#include <cstdint>
-#include <set>
-#include <unordered_set>
-
 namespace Slic3r {
 
 class Print;
@@ -452,7 +466,7 @@ class GCodeViewer
         float temperature{ 0.0f };
         float volumetric_rate{ 0.0f };
         float volumetric_flow{ 0.0f };
-        unsigned char extruder_id{ 0 };
+        extruder_index_t extruder_id{ 0 };
         unsigned char cp_color_id{ 0 };
         uint16_t object_id {0};
         std::vector<Sub_Path> sub_paths;
@@ -894,10 +908,12 @@ private:
     std::vector<ColorRGBA> m_tool_colors;
     std::vector<ColorRGBA> m_filament_colors;
     Layers m_layers;
+    // Opening MoveVertex layer ID for each displayed layer in m_layers order.
+    std::vector<uint16_t> m_layers_layer_ids;
     std::array<unsigned int, 2> m_layers_z_range;
     std::vector<GCodeExtrusionRole> m_roles;
     size_t m_extruders_count;
-    std::vector<unsigned char> m_extruder_ids;
+    std::vector<extruder_index_t> m_extruder_ids;
     size_t m_objects_count;
     std::vector<std::string> m_objects_ids;
     std::vector<float> m_filament_diameters;
@@ -952,6 +968,7 @@ public:
     }
     void update_shells_color_by_extruder(const DynamicPrintConfig* config);
 
+    // Clear display buffers, layer metadata, ranges, and statistics before loading new paths.
     void reset();
     void render();
     void render_cog() { m_cog.render(); }
@@ -975,6 +992,8 @@ public:
         return m_max_bounding_box;
     }
     const std::vector<double>& get_layers_zs() const { return m_layers.get_zs(); }
+    // Return heights for loaded viewer layers, using opening move IDs and the retained result's per-layer data.
+    std::vector<double> get_layers_max_heights() const;
 
     const SequentialView& get_sequential_view() const { return m_sequential_view; }
     void update_sequential_view_current(unsigned int first, unsigned int last);
@@ -1017,7 +1036,9 @@ public:
     void load_shells(const Print& print);
 
 private:
+    // Build viewer paths and layer ranges from ordered moves, recording the opening ID of each displayed layer.
     void load_toolpaths(const GCodeProcessorResult& gcode_result);
+    // Append translucent generic shells for all configured towers.
     void load_wipetower_shell(const Print& print);
     void render_toolpaths();
     void render_shells();

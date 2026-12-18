@@ -19,34 +19,91 @@
 ///|/ Copyright (c) 2011 Richard Goodwin
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "Exception.hpp"
-#include "Print.hpp"
-#include "BoundingBox.hpp"
-#include "Brim.hpp"
-#include "ClipperUtils.hpp"
-#include "clipper/clipper_z.hpp"
-#include "Extruder.hpp"
-#include "Flow.hpp"
-#include "Fill/FillBase.hpp"
-#include "Geometry/ConvexHull.hpp"
-#include "I18N.hpp"
-#include "ShortestPath.hpp"
-#include "Thread.hpp"
-#include "GCode.hpp"
-#include "GCode/WipeTower.hpp"
-#include "GCode/ConflictChecker.hpp"
-#include "Utils.hpp"
-#include "BuildVolume.hpp"
-#include "format.hpp"
+/*
+Print represents one FFF slicing job. It owns the applied configuration, sliced
+objects and processing state. Applying a model updates that state and marks
+affected results for recomputation; the pipeline then produces geometry, a
+printing plan and the G-code used by the preview. Exporting a file consumes
+those results rather than transferring ownership of the sliced objects.
 
-#include <cfloat>
+The model describes source geometry and placements. PrintObject holds the
+corresponding sliced data; the printing plan places generated extrusion paths
+in print order. Placement checks and measured statistics serve different parts
+of that lifecycle and must not be confused with generated geometry.
+
+Print owns slicing state and validates placement. Tower envelopes are config-only
+square-plus-brim polygons; instance towers follow ModelInstance translations
+without rotation. They contribute to the export-time hull and owner clearance;
+the cached first-layer hull contains only slicing geometry. Slicing also caches
+tool ordering for preview ticks and legacy export. Statistics use measured
+export totals and the wipe-tower share for sidebar and placeholders.
+Validation checks print-level active settings against their selected plugin
+group providers; object/region overrides are not inspected by that guard.
+By object clearance checks fill warning contours without rejecting close or tall
+copies. The warnings vector carries close-copy notices to GUI notifications.
+XY object ordering compares transformed hull edges above the bed, translated for
+each physical copy. Bounds are computed once per object; tied edges retain source order.
+It also warns when lift_min exceeds the printer ceiling; motion generation clamps
+that floor without making the print invalid. Its warning token has an independent
+GUI notification so other warnings and their action links remain visible.
+Zero scaled height lead remains invalid, with or without a height step.
+Adhesion winding normalization reads stored contours before ordering. It preserves
+entries, properties and ordering permissions, and reports fragmented event phases
+that cannot be reversed under the generation contract.
+After adhesion and finalization, normal skirt layers are linked by overlapping
+islands on successive Z levels. Plate-wide layers, layers shared by copies of
+an object and layers owned by a single copy each form a separate stack.
+
+Representative direct calls (branches are not a timeline):
+
+    Print::skirt()
+        `-- collect_lowest_auxiliary_layer_extrusions(): rebuild the owned cache
+            from global layers of the normal skirt at the lowest print Z
+
+    Print::skirt_first_layer()
+        |-- has_auxiliary_layer(): check for global first-layer-only skirt
+        |-- collect_auxiliary_layer_extrusions(): copy the extra loops
+        `-- collect_lowest_auxiliary_layer_extrusions(): append the lowest normal loops
+
+    Print::process()
+        |-- slice()
+        |-- this->sort_object_instances_by_model_order()
+        |-- chain_print_object_instances()
+        `-- assign_custom_gcodes()
+
+    Print::validate()
+        |-- Steps::unsupported_active_setting()
+        |-- sequential_print_horizontal_clearance_valid()
+        |-- PrintObject::update_layer_height_profile()
+        |-- generate_object_layers()
+        `-- PrintRegion::collect_object_printing_extruders()
+
+    ApiInternal::PrintAccess::normalize_skirt_brim_direction()
+        |-- visit_matching_auxiliary_layer_extrusions() [select adhesion layers]
+        `-- ExtrusionDirectionSetter::default_use()
+            `-- normalize_generation_winding() [preserve scopes and report deferred contours]
+
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph()
+        |-- Layer::detach_overlap_links(): clear old links, including those on former skirts
+        `-- link_skirt_level_pair(): merge the links across each adjacent pair of Z levels
+            `-- Layer::build_up_down_graph(): intersect one layer from each level
+*/
+#include "Print.hpp"
+#include "WipeTowerFootprint.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
@@ -54,405 +111,709 @@
 
 #include <oneapi/tbb/parallel_for.h>
 
+#include "BoundingBox.hpp"
+#include "NativeAdhesionLayerHelpers.hpp"
+#include "Api/internal/PrintAccess.hpp"
+#include "Api/internal/PrintObjectAccess.hpp"
+#include "Api/host/Orchestrator.hpp"
+#include "Api/host/Plugin.hpp"
+#include "Brim.hpp"
+#include "BuildVolume.hpp"
+#include <clipper/clipper_z.hpp>
+#include "ClipperUtils.hpp"
+#include "Exception.hpp"
+#include "Extruder.hpp"
+#include "ExtrusionEntityVisitors.hpp"
+#include "ExtrusionGenerationWinding.hpp"
+#include "Fill/FillBase.hpp"
+#include "Flow.hpp"
+#include "format.hpp"
+#include "GCode.hpp"
+#include "GCode/ConflictChecker.hpp"
+#include "GCode/GCodeProcessor.hpp"
+#include "GCode/ToolOrdering.hpp"
+#include "Geometry/ConvexHull.hpp"
+#include "I18N.hpp"
+#include "PluginProperty.hpp"
+#include "PrintObject.hpp"
+#include "PrintObjectRegion.hpp"
+#include "PrintRegion.hpp"
+#include "Printing/PrintingPlan.hpp"
+#include "ShortestPath.hpp"
+#include "Steps/StepPipeline.hpp"
+#include "Thread.hpp"
+#include "Utils.hpp"
+
 namespace Slic3r {
 
-template class PrintState<PrintStep, psCount>;
-template class PrintState<PrintObjectStep, posCount>;
+namespace {
 
-PrintRegion::PrintRegion(const PrintRegionConfig& config) : PrintRegion(config, config.hash()) {}
-PrintRegion::PrintRegion(PrintRegionConfig&& config) : PrintRegion(std::move(config), config.hash()) {}
+// Link every layer of one Z level to every layer of the next level.
+// If linking throws, clear the directions already written for that pair so nothing stays half-linked.
+void link_skirt_level_pair(const std::vector<Layer *> &below, const std::vector<Layer *> &above);
 
-void Print::clear() 
+} // namespace
+
+// Read the optional object step from borrowed configuration; absent settings mean zero.
+static double object_step_height(const Print &print);
+
+Print::Print() : m_pipeline_progress(this->status())
 {
-    std::scoped_lock<std::mutex> lock(this->state_mutex());
-    // The following call should stop background processing if it is running.
-    this->invalidate_all_steps();
-	for (PrintObject *object : m_objects)
-		delete object;
-	m_objects.clear();
-    m_print_regions.clear();
-    m_model.clear_objects();
+    // Create config hierarchy.
+    m_default_object_config.parent = &m_config;
+    m_default_region_config.parent = &m_default_object_config;
+    this->reset_step_execution_plan_all();
 }
 
-// Called by Print::apply().
-// This method only accepts PrintConfig option keys. Not PrintObjectConfig or PrintRegionConfig, go to PrintObject for these
-bool Print::invalidate_state_by_config_options(const ConfigOptionResolver& /* new_config */, const std::vector<t_config_option_key> &opt_keys)
+Print::~Print()
 {
+    try {
+        this->clear();
+    } catch (const std::exception &error) {
+        BOOST_LOG_TRIVIAL(error) << "Print cleanup failed during destruction: " << error.what();
+    }
+}
+
+Printing::PrintingPlan &Print::mutable_printing_plan()
+{
+    // STEP_ORDERING owns this work copy for the current process() run. Create
+    // it lazily so tests and legacy code that do not run ordering do not pay
+    // for an empty plan allocation.
+    if (!m_printing_plan)
+        m_printing_plan = std::make_unique<Printing::PrintingPlan>();
+    return *m_printing_plan;
+}
+
+void Print::reset_printing_plan()
+{
+    m_printing_plan.reset();
+    clear_ordering_checkpoint();
+}
+
+void Print::release_live_printing_plan()
+{
+    m_printing_plan.reset();
+}
+
+void Print::set_keep_ordering_checkpoint(const bool keep)
+{
+    if (m_keep_ordering_checkpoint == keep)
+        return;
+    m_keep_ordering_checkpoint = keep;
+    if (!keep)
+        clear_ordering_checkpoint();
+}
+
+bool Print::save_ordering_checkpoint()
+{
+    if (!m_keep_ordering_checkpoint || m_printing_plan == nullptr) {
+        clear_ordering_checkpoint();
+        return false;
+    }
+
+    m_ordering_checkpoint = m_printing_plan->clone();
+    return true;
+}
+
+bool Print::has_ordering_checkpoint() const
+{
+    return m_keep_ordering_checkpoint && m_ordering_checkpoint != nullptr;
+}
+
+bool Print::restore_ordering_checkpoint()
+{
+    if (!has_ordering_checkpoint())
+        return false;
+
+    // Clone rather than consume the copy so another invalidation can restore
+    // the same checkpoint after this working copy has been edited.
+    m_printing_plan = m_ordering_checkpoint->clone();
+    return true;
+}
+
+void Print::clear_ordering_checkpoint()
+{
+    // The copy's layer and region-island pointers borrow from this Print.
+    // Release it before its source objects can be replaced.
+    m_ordering_checkpoint.reset();
+}
+
+// Take ownership of path and reader ID strings for a completed readable export;
+// no file is opened or retained here, and invalidation clears both values.
+void Print::set_gcode_reader_source_path(std::string path, std::string reader_plugin_id)
+{
+    m_gcode_reader_source_path = std::move(path);
+    m_gcode_reader_plugin_id = std::move(reader_plugin_id);
+}
+
+void Print::save_metadata_checkpoint(const Steps::Checkpoint checkpoint)
+{
+    assert(checkpoint == Steps::Checkpoint::None || checkpoint == Steps::Checkpoint::Slicing);
+    std::unique_ptr<CheckpointMetadataSnapshot> snapshot = std::make_unique<CheckpointMetadataSnapshot>();
+    snapshot->records = m_records.capture();
+    for (const PrintObject &object : this->objects())
+        snapshot->object_properties.emplace(&object, static_cast<const PluginPropertyContainer &>(object));
+    // Publish only a complete copy; a failed capture must not replace the retry baseline.
+    (checkpoint == Steps::Checkpoint::None ? m_none_metadata_checkpoint : m_slicing_metadata_checkpoint) = std::move(snapshot);
+}
+
+bool Print::has_metadata_checkpoint(const Steps::Checkpoint checkpoint) const
+{
+    assert(checkpoint == Steps::Checkpoint::None || checkpoint == Steps::Checkpoint::Slicing);
+    return (checkpoint == Steps::Checkpoint::None ? m_none_metadata_checkpoint : m_slicing_metadata_checkpoint) != nullptr;
+}
+
+void Print::restore_metadata_checkpoint(const Steps::Checkpoint checkpoint)
+{
+    assert(checkpoint == Steps::Checkpoint::None || checkpoint == Steps::Checkpoint::Slicing);
+    const CheckpointMetadataSnapshot *snapshot =
+        (checkpoint == Steps::Checkpoint::None ? m_none_metadata_checkpoint : m_slicing_metadata_checkpoint).get();
+    // Without a checkpoint baseline, leave current metadata untouched.
+    if (snapshot == nullptr)
+        return;
+    m_records.restore(snapshot->records);
+    for (PrintObject &object : this->objects()) {
+        const std::map<const PrintObject *, PluginPropertyContainer>::const_iterator it = snapshot->object_properties.find(&object);
+        // Objects absent from this baseline have no properties to preserve.
+        if (it == snapshot->object_properties.end())
+            object.clear_properties();
+        else
+            object.copy_properties_from(it->second);
+    }
+}
+
+void Print::forget_metadata_checkpoint_object(const PrintObject *object)
+{
+    // Erase before deletion so a new object at the same address cannot inherit an old baseline.
+    if (m_none_metadata_checkpoint != nullptr)
+        m_none_metadata_checkpoint->object_properties.erase(object);
+    if (m_slicing_metadata_checkpoint != nullptr)
+        m_slicing_metadata_checkpoint->object_properties.erase(object);
+}
+
+// Clear the owned path and reader ID without removing the producer's file;
+// future reads require a fresh publication and no ownership is transferred.
+void Print::reset_gcode_reader_source_path()
+{
+    m_gcode_reader_source_path.clear();
+    m_gcode_reader_plugin_id.clear();
+}
+
+// Own complete immutable snapshots until clear(). The mutex serializes only
+// registry lookup/insertion; apply/clear and changes to defaults require idle workers.
+const PrintRegion &Print::register_print_region(const PrintRegionConfig &config)
+{
+    const size_t hash = config.hash();
+    std::lock_guard<std::mutex> lock(m_region_registry_mutex);
+    std::vector<std::unique_ptr<const PrintRegion>> &bucket = m_region_registry[hash];
+    for (const std::unique_ptr<const PrintRegion> &region : bucket)
+        if (region->config() == config)
+            return *region;
+    bucket.push_back(std::make_unique<const PrintRegion>(config, hash));
+    return *bucket.back();
+}
+
+// Validation and copying finish before interning, so a rejected partial config
+// cannot leave a partially populated snapshot in the registry.
+const PrintRegion *Print::register_print_region_config(const ConfigBase &config)
+{
+    PrintRegionConfig complete = m_default_region_config;
+    for (const std::string &key : config.keys()) {
+        const ConfigOption *source = config.optptr(key);
+        ConfigOption *target = complete.optptr(key, true);
+        if (source == nullptr || target == nullptr || source->type() != target->type())
+            return nullptr;
+        target->set(*source);
+    }
+    return &register_print_region(complete);
+}
+
+// Registered historical configurations are deliberately absent here. Traverse
+// active associations in model order, with the hidden auxiliary object last.
+void Print::rebuild_active_print_regions()
+{
+    m_print_regions.clear();
+    std::set<const PrintRegion*> seen;
+    const auto append_object = [this, &seen](const PrintObject &object) {
+        for (const PrintRegion &region : object.all_regions())
+            if (seen.insert(&region).second)
+                m_print_regions.push_back(&region);
+    };
+    for (const PrintObjectUPtr &object : m_objects)
+        if (object->shared_regions() != nullptr)
+            append_object(*object);
+    if (m_auxiliary_object != nullptr)
+        append_object(*m_auxiliary_object);
+}
+
+PrintObject &Print::mutable_auxiliary_object()
+{
+    if (m_auxiliary_object)
+        return *m_auxiliary_object;
+
+    /*
+    Print-level helper geometry needs an Object owner because Layer, LayerRegion
+    and LayerIsland are all object-scoped. The auxiliary object is deliberately
+    hidden from m_objects, so normal model slicing and GUI object counts do not
+    see it. Plugins reach it through an explicit data-tree API.
+    */
+    std::shared_ptr<PrintObjectRegions> shared_regions = std::make_shared<PrintObjectRegions>();
+    shared_regions->all_regions.push_back(&register_print_region(m_default_region_config));
+    for (const PrintRegion *region : m_print_regions)
+        if (region != shared_regions->all_regions.front())
+            shared_regions->all_regions.push_back(region);
+
+    /*
+    The hidden object covers the print bed in XY for diagnostics and future
+    placement logic. The auxiliary layers themselves are still built from their
+    explicit 2D subjects, not from this bounding box.
+    */
+    const Points bed_shape = get_bed_shape(m_config);
+    const BoundingBox bed_bbox = bed_shape.empty() ? BoundingBox{} : get_extents(bed_shape);
+    const Vec3crd size(
+        bed_bbox.size().x(),
+        bed_bbox.size().y(),
+        scale_i(m_config.max_print_height.value));
+
+    m_auxiliary_object.reset(new PrintObject(this, size, std::move(shared_regions)));
+    rebuild_active_print_regions();
+    return *m_auxiliary_object;
+}
+
+void Print::reset_auxiliary_object()
+{
+    m_auxiliary_object.reset();
+    rebuild_active_print_regions();
+}
+
+void Print::set_task(const TaskParams &)
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    this->call_cancel_callback();
+}
+
+void Print::finalize() {}
+
+void Print::clear() {
+    std::unique_lock<std::mutex> lock(this->state_mutex());
+    // Stop the worker before releasing the outputs it can borrow.
+    this->call_cancel_callback();
+    // The worker is already stopped; reset its bookkeeping before destroying the retained owners.
+    // Plans borrow islands and layers; release them before their owners.
+    this->reset_printing_plan();
+    this->reset_gcode_reader_source_path();
+    // The request owns a configuration copy and a GUI callback: it must not outlive the print it was made for.
+    m_export_request.reset();
+    m_export_result = ExportResult();
+    m_print_statistics.statistics_available = false;
+    this->reset_step_execution_plan_all_unguarded();
+    m_pipeline_state.clear();
+    m_running_step.store(STEP_NONE, std::memory_order_release);
+    m_none_metadata_checkpoint.reset();
+    m_slicing_metadata_checkpoint.reset();
+    m_objects.clear();
+    this->reset_auxiliary_object();
+    m_print_regions.clear();
+    m_model.clear_objects();
+    m_records.clear();
+    m_host_invalidation_pending = false;
+    std::lock_guard<std::mutex> registry_lock(m_region_registry_mutex);
+    m_region_registry.clear();
+}
+
+bool Print::request_replay_from(const Steps::Checkpoint checkpoint)
+{
+    if (checkpoint == Steps::Checkpoint::GCode)
+        return false;
+    // The stop callback may clear the running step while it releases this mutex.
+    const slicing_step_t running = running_step();
+    const bool running_affected = running != STEP_NONE &&
+        !Steps::executes_before(running, Steps::checkpoint_resume_step(checkpoint));
+    // The worker does not lock the step set or snapshot pointer; wait for it before touching either.
+    this->call_cancel_callback();
+    const bool affected = this->request_steps_after(checkpoint);
+    m_host_invalidation_pending = true;
+    if (checkpoint == Steps::Checkpoint::None)
+        for (PrintObjectUPtr &object : m_objects)
+            // apply() publishes new objects before creating their lazy slicing parameters.
+            if (object->m_slicing_params != nullptr)
+                object->m_slicing_params->valid = false;
+    return affected || running_affected;
+}
+
+bool Print::request_replay_from_worker(const Steps::Checkpoint checkpoint)
+{
+    if (checkpoint == Steps::Checkpoint::GCode)
+        return false;
+    // Protect state readers without invoking the UI callback that would wait for this same worker.
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    return this->request_steps_after(checkpoint);
+}
+
+Steps::Checkpoint Print::current_checkpoint() const
+{
+    for (const slicing_step_t step : Steps::execution_order()) {
+        if (!should_execute_step(step))
+            continue;
+        const Steps::Checkpoint checkpoint = Steps::checkpoint_before_step(step);
+        // Both plan checkpoints need their plan: the retained Ordering copy, or
+        // the live plan that STEP_GCODE reads. Without it, rebuild the plan
+        // from the frozen Print data tree.
+        if (checkpoint == Steps::Checkpoint::Ordering && !has_ordering_checkpoint())
+            return Steps::Checkpoint::Print;
+        if (checkpoint == Steps::Checkpoint::Plan && m_printing_plan == nullptr)
+            return Steps::Checkpoint::Print;
+        return checkpoint;
+    }
+    return Steps::Checkpoint::GCode;
+}
+
+void Print::prepare_checkpoint_resume()
+{
+    Steps::Checkpoint checkpoint;
+    {
+        std::scoped_lock<std::mutex> lock(this->state_mutex());
+        checkpoint = current_checkpoint();
+        if (checkpoint == Steps::Checkpoint::GCode)
+            return;
+        // Claim only the invalidation this resume is taking over. Do not clear a
+        // later control request that arrives while outputs are being rebuilt.
+        this->request_steps_after(checkpoint);
+        m_host_invalidation_pending = false;
+    }
+    // Also discard partial outputs from a stopped run or invalidation outside apply().
+    Steps::StepPipeline::clear_checkpoint_outputs(*this, checkpoint);
+    if (checkpoint == Steps::Checkpoint::None || checkpoint == Steps::Checkpoint::Slicing)
+        this->restore_metadata_checkpoint(checkpoint);
+    if (checkpoint == Steps::Checkpoint::Ordering) {
+        const bool restored = this->restore_ordering_checkpoint();
+        assert(restored);
+        (void)restored;
+    }
+}
+
+bool Print::running_step_may_edit(const slicing_step_t last_editor_step) const
+{
+    const slicing_step_t running = running_step();
+    return running == STEP_NONE || !Steps::executes_before(last_editor_step, running);
+}
+
+bool Print::request_steps_after(const Steps::Checkpoint checkpoint)
+{
+    assert(checkpoint != Steps::Checkpoint::GCode);
+    // Drop the saved Ordering copy, but keep the live plan and its borrowed data until replay.
+    if (checkpoint <= Steps::Checkpoint::Print)
+        this->clear_ordering_checkpoint();
+    if (checkpoint == Steps::Checkpoint::None)
+        m_slicing_metadata_checkpoint.reset();
+    return this->mark_step_and_dependents_for_execution_unguarded(Steps::checkpoint_resume_step(checkpoint));
+}
+
+void Print::mark_step_for_execution(slicing_step_t step)
+{
+    std::scoped_lock<std::mutex> lock(state_mutex());
+    mark_step_for_execution_unguarded(step);
+}
+
+bool Print::mark_step_for_execution_unguarded(slicing_step_t step)
+{
+    if (step == STEP_NONE)
+        return false;
+    // Every invalidation of STEP_GCODE by the step plan (config change, replay, full reset) goes through here;
+    // the measured statistics describe the old G-code and are no longer usable. Print::clear() and
+    // PrintStatistics::clear() also lower the availability flag.
+    if (step == STEP_GCODE)
+        m_print_statistics.statistics_available = false;
+    return this->queue_step_unguarded(step);
+}
+
+// Queue one step while state_mutex() is held without marking the source of the request.
+// Return whether a done or running step could have supplied the discarded result.
+bool Print::queue_step_unguarded(slicing_step_t step)
+{
+    PipelineStepState &state = m_pipeline_state[step];
+    const bool affected = state.done || running_step() == step;
+    const bool warnings_changed = std::any_of(state.warnings.begin(), state.warnings.end(),
+        [](const PrintStateBase::Warning &warning) { return warning.current; });
+    if (state.done || warnings_changed) {
+        state.done = false;
+        for (PrintStateBase::Warning &warning : state.warnings)
+            warning.current = false;
+        state.timestamp = PrintStateBase::next_timestamp();
+    }
+    m_steps_to_execute.insert(step);
+    return affected;
+}
+
+// Build a request owned by the caller: copy m_full_print_config and keep the thumbnail renderer. The copy is taken under
+// state_mutex(), which this function locks itself (the caller must not hold it), so that a concurrent apply() cannot
+// replace the configuration while it is read. The Print is not modified.
+Print::ExportRequest Print::make_export_request(ThumbnailsGeneratorCallback thumbnails) const
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    ExportRequest request;
+    request.config     = m_full_print_config;
+    request.thumbnails = std::move(thumbnails);
+    return request;
+}
+
+// Store the request (replacing an unconsumed one), forget the result of the previous export and queue STEP_EXPORT, all under
+// state_mutex(), which this function locks itself. Only queue_step_unguarded() is used, never the generic marking: the
+// host invalidation stays unarmed, because the export only reads the reference and a later apply() must not stop the worker
+// for it. The Print owns the request until take_export_request() or clear().
+void Print::request_export(ExportRequest request)
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    m_export_request = std::move(request);
+    m_export_result = ExportResult();
+    // Queueing an export does not invalidate slicing output.
+    this->queue_step_unguarded(STEP_EXPORT);
+}
+
+// Move the pending request out of the Print under state_mutex() (locked here), leaving none: a request serves one attempt.
+// Return an empty optional when nothing was deposited or when it was already taken. STEP_EXPORT stays queued.
+std::optional<Print::ExportRequest> Print::take_export_request()
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    std::optional<ExportRequest> request = std::move(m_export_request);
+    m_export_request.reset();
+    return request;
+}
+
+// Return the reference path when STEP_GCODE is done and not running, or an empty string. The step state is read under
+// state_mutex() (locked here), but the path itself is written without that lock by set_gcode_reader_source_path() and
+// reset_gcode_reader_source_path(): it is safe to read only from the thread that produces or consumes the reference
+// (the worker, or the thread that runs the pipeline), never concurrently with its regeneration.
+std::string Print::ready_gcode_reference_path() const
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    const std::map<slicing_step_t, PipelineStepState>::const_iterator found = m_pipeline_state.find(STEP_GCODE);
+    const bool ready = found != m_pipeline_state.end() && found->second.done && running_step() != STEP_GCODE;
+    return ready ? m_gcode_reader_source_path : std::string();
+}
+
+// Return a copy, read under state_mutex() (locked here), of the result reported by the last export. It is valid until the
+// next export, request_export() or clear(): an invalidation of STEP_GCODE does not clear it, because it may name a file that
+// the export already published and that its caller may still have to remove.
+Print::ExportResult Print::export_result() const
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    return m_export_result;
+}
+
+// Record the result reported by the exporter, under state_mutex() (locked here). Called while the exporter runs, as soon as
+// it reports, so that no later check can lose it.
+void Print::set_export_result(ExportResult result)
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    m_export_result = std::move(result);
+}
+
+void Print::mark_step_and_dependents_for_execution(slicing_step_t step)
+{
+    std::scoped_lock<std::mutex> lock(state_mutex());
+    mark_step_and_dependents_for_execution_unguarded(step);
+}
+
+bool Print::mark_step_and_dependents_for_execution_unguarded(slicing_step_t step)
+{
+    if (step == STEP_NONE)
+        return false;
+    if (step == STEP_ANY) {
+        bool affected = running_step() != STEP_NONE;
+        for (const std::pair<const slicing_step_t, PipelineStepState> &entry : m_pipeline_state)
+            affected |= entry.second.done;
+        this->reset_step_execution_plan_all_unguarded();
+        return affected;
+    }
+
+    bool affected = this->mark_step_for_execution_unguarded(step);
+    for (slicing_step_t dependent : Steps::dependent_steps_closure(step))
+        affected |= this->mark_step_for_execution_unguarded(dependent);
+    return affected;
+}
+
+bool Print::should_execute_step(slicing_step_t step) const
+{
+    return m_steps_to_execute.find(step) != m_steps_to_execute.end();
+}
+
+void Print::mark_step_executed(slicing_step_t step)
+{
+    bool removed_warnings = false;
+    {
+        std::scoped_lock<std::mutex> lock(state_mutex());
+        this->throw_if_canceled();
+        PipelineStepState &state = m_pipeline_state[step];
+        const size_t count = state.warnings.size();
+        state.warnings.erase(std::remove_if(state.warnings.begin(), state.warnings.end(),
+            [](const PrintStateBase::Warning &warning) { return !warning.current; }), state.warnings.end());
+        removed_warnings = count != state.warnings.size();
+        if (!state.done || removed_warnings)
+            state.timestamp = PrintStateBase::next_timestamp();
+        state.done = true;
+        m_steps_to_execute.erase(step);
+    }
+    // Notification callbacks may read the state again, so the mutex is released first.
+    if (removed_warnings)
+        status_update_warnings(int(step), PrintStateBase::WarningLevel::NON_CRITICAL, std::string());
+}
+
+void Print::reset_step_execution_plan_all()
+{
+    std::scoped_lock<std::mutex> lock(state_mutex());
+    reset_step_execution_plan_all_unguarded();
+}
+
+void Print::reset_step_execution_plan_all_unguarded()
+{
+    m_pipeline_progress.reset();
+    clear_ordering_checkpoint();
+    m_slicing_metadata_checkpoint.reset();
+    m_steps_to_execute.clear();
+    // The export is never queued by a reset: only request_export() does, when a destination exists.
+    for (slicing_step_t step : Steps::execution_order())
+        if (step != STEP_EXPORT)
+            mark_step_for_execution_unguarded(step);
+}
+
+void Print::set_running_step(slicing_step_t step)
+{
+    // Freeze checks can borrow the atomic step while control paths already own this mutex.
+    std::scoped_lock<std::mutex> lock(state_mutex());
+    const slicing_step_t previous = running_step();
+    if (step != STEP_NONE) {
+        PipelineStepState &state = m_pipeline_state[step];
+        state.done = false;
+        for (PrintStateBase::Warning &warning : state.warnings)
+            warning.current = false;
+        state.timestamp = PrintStateBase::next_timestamp();
+        m_freeze_diagnostic_claimed.store(false, std::memory_order_relaxed);
+    } else if (previous != STEP_NONE) {
+        m_pipeline_state.at(previous).timestamp = PrintStateBase::next_timestamp();
+    }
+    m_running_step.store(step, std::memory_order_release);
+}
+
+PrintStateBase::StateWithWarnings Print::step_state_with_warnings(slicing_step_t step) const
+{
+    std::scoped_lock<std::mutex> lock(state_mutex());
+    PrintStateBase::StateWithWarnings result;
+    const std::map<slicing_step_t, PipelineStepState>::const_iterator it = m_pipeline_state.find(step);
+    if (it != m_pipeline_state.end()) {
+        result.state = it->second.done ? PrintStateBase::State::Done : PrintStateBase::State::Fresh;
+        result.timestamp = it->second.timestamp;
+        result.warnings = it->second.warnings;
+    }
+    if (step != STEP_NONE && running_step() == step)
+        result.state = PrintStateBase::State::Started;
+    return result;
+}
+
+bool Print::slices_ready() const
+{
+    return is_step_done(STEP_FINALIZE_SLICING);
+}
+
+void Print::add_step_warning(PrintStateBase::WarningLevel level, const std::string &message, int message_id)
+{
+    slicing_step_t step;
+    bool changed = false;
+    {
+        std::scoped_lock<std::mutex> lock(state_mutex());
+        step = running_step();
+        assert(step != STEP_NONE);
+        PipelineStepState &state = m_pipeline_state.at(step);
+        std::vector<PrintStateBase::Warning>::iterator it = std::find_if(state.warnings.begin(), state.warnings.end(),
+            [&](const PrintStateBase::Warning &warning) {
+                return message_id == 0 ? warning.message_id == 0 && warning.message == message : warning.message_id == message_id;
+            });
+        if (it == state.warnings.end()) {
+            state.warnings.push_back({level, true, message, message_id});
+            changed = true;
+        } else if (!it->current || it->level != level || it->message != message) {
+            *it = {level, true, message, message_id};
+            changed = true;
+        }
+        if (changed)
+            state.timestamp = PrintStateBase::next_timestamp();
+    }
+    // Warning delivery can synchronously invoke a state reader.
+    if (changed)
+        status_update_warnings(int(step), level, message);
+}
+
+const PrintObject *Print::get_print_object_by_model_object_id(ObjectID object_id) const {
+    auto it = std::find_if(m_objects.begin(), m_objects.end(), [object_id](const PrintObjectUPtr &obj) {
+        return obj->model_object()->id() == object_id;
+    });
+    return (it == m_objects.end()) ? nullptr : it->get();
+}
+
+const PrintObject *Print::get_object(ObjectID object_id) const {
+    auto it = std::find_if(m_objects.begin(), m_objects.end(),
+                           [object_id](const PrintObjectUPtr &obj) { return obj->id() == object_id; });
+    return (it == m_objects.end()) ? nullptr : it->get();
+}
+
+// Request the replay of each changed key from its checkpoint (Steps::config_option_replay_checkpoint)
+// and return true if finished or running work is affected. Keys without a replay are skipped.
+bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* new_config */,
+                                               const std::vector<t_config_option_key> &opt_keys) {
     if (opt_keys.empty())
         return false;
 
-
-    // Cache the plenty of parameters, which influence the G-code generator only,
-    // or they are only notes not influencing the generated G-code.
-    static std::unordered_set<std::string> steps_gcode = {
-        "allow_empty_layers",
-        "autoemit_temperature_commands",
-        "avoid_crossing_perimeters",
-        "avoid_crossing_perimeters_max_detour",
-        "avoid_crossing_not_first_layer",
-        "bed_shape",
-        "bed_temperature",
-        "before_layer_gcode",
-        "between_objects_gcode",
-        "binary_gcode",
-        "bridge_fan_speed",
-        "chamber_temperature",
-        "color_change_gcode",
-        "colorprint_heights",
-        "complete_objects_sort",
-        "complete_objects_one_brim",
-        //"cooling",
-        "default_fan_speed",
-        "deretract_speed",
-        "disable_fan_first_layers",
-        "duplicate_distance",
-        "overhangs_dynamic_fan_speed",
-        "filament_pressure_advance",
-        "enforce_retract_first_layer",
-        "end_gcode",
-        "end_filament_gcode",
-        "external_perimeter_fan_speed",
-        "extrusion_axis",
-        "extruder_clearance_height",
-        "extruder_clearance_radius",
-        "extruder_colour",
-        "extruder_extrusion_multiplier_speed",
-        "extruder_offset",
-        "extruder_fan_offset"
-        "extruder_pressure_factor"
-        "extruder_temperature_offset",
-        "extrusion_multiplier",
-        "fan_below_layer_time",
-        "fan_kickstart",
-        "fan_speedup_overhangs",
-        "fan_speedup_time",
-        "feature_gcode",
-        "fan_percentage",
-        "fan_printer_min_speed",
-        "filament_colour",
-        "filament_compressibility_factor",
-        "filament_custom_variables",
-        "filament_diameter",
-        "filament_density",
-        "filament_fill_top_flow_ratio",
-        "filament_first_layer_flow_ratio",
-        "filament_load_time",
-        "filament_notes",
-        "filament_cost",
-        "filament_spool_weight",
-        "filament_unload_time",
-        "filament_wipe_advanced_pigment",
-        "first_layer_bed_temperature",
-        "full_fan_speed_layer",
-        "gap_fill_fan_speed",
-        "gcode_ascii",
-        "gcode_command_buffer",
-        "gcode_comments",
-        "gcode_filename_illegal_char",
-        "gcode_label_objects",
-        "gcode_line_number",
-        "gcode_min_length",
-        "gcode_no_comment",
-        "gcode_precision_xyz",
-        "gcode_precision_e",
-        "gcode_substitutions",
-        "infill_fan_speed",
-        "internal_bridge_fan_speed",
-        "layer_gcode",
-        "lift_min",
-        "max_fan_speed",
-        "max_gcode_per_second",
-        "max_print_height",
-        "max_print_speed",
-        "max_speed_reduction",
-        "max_volumetric_speed",
-        "min_print_speed",
-        "milling_diameter",
-        "milling_toolchange_end_gcode",
-        "milling_toolchange_start_gcode",
-        "max_volumetric_extrusion_rate_slope_positive",
-        "max_volumetric_extrusion_rate_slope_negative",
-        "notes",
-        "only_retract_when_crossing_perimeters",
-        "output_filename_format",
-        "overhangs_fan_speed",
-        "parallel_objects_step",
-        "pause_print_gcode",
-        "post_process",
-        "print_custom_variables",
-        "print_bed_temperature",
-        "print_first_layer_bed_temperature",
-        "printer_custom_variables",
-        "perimeter_fan_speed",
-        "printer_notes",
-        "remaining_times",
-        "remaining_times_type",
-        "split_extrusion_acceleration",
-        "travel_ramping_lift",
-        "travel_initial_part_length",
-        "travel_slope",
-        // "travel_max_lift",
-        "travel_lift_before_obstacle",
-        "retract_before_travel",
-        "retract_before_wipe",
-        "retract_layer_change",
-        "retract_length",
-        "retract_length_toolchange",
-        "retract_lift",
-        "retract_lift_above",
-        "retract_lift_below",
-        "retract_lift_first_layer",
-        "retract_lift_top",
-        "retract_lift_before_travel",
-        "retract_restart_extra",
-        "retract_restart_extra_toolchange",
-        "retract_speed",
-        "second_layer_flow_ratio",
-        "silent_mode",
-        "single_extruder_multi_material_priming",
-        "slowdown_below_layer_time",
-        "solid_infill_fan_speed",
-        "support_material_acceleration",
-        "support_material_fan_speed",
-        "support_material_interface_acceleration",
-        "support_material_interface_fan_speed",
-        "standby_temperature_delta",
-        "start_gcode",
-        "start_gcode_manual",
-        "start_filament_gcode",
-        "template_custom_gcode",
-        "thumbnails",
-        "thumbnails_color",
-        "thumbnails_custom_color",
-        "thumbnails_end_file",
-        "thumbnails_format",
-        "thumbnails_tag_format",
-        "thumbnails_with_bed",
-        "time_estimation_compensation",
-        "time_cost",
-        "time_start_gcode",
-        "time_toolchange",
-        "tool_name",
-        "toolchange_gcode",
-        "top_fan_speed",
-        "threads",
-        "use_firmware_retraction",
-        "use_relative_e_distances",
-        "use_volumetric_e",
-        "variable_layer_height",
-        "wipe",
-        "wipe_advanced",
-        "wipe_advanced_algo",
-        "wipe_advanced_multiplier",
-        "wipe_advanced_nozzle_melted_volume",
-        "wipe_extra_perimeter",
-        "wipe_inside_depth",
-        "wipe_inside_end",
-        "wipe_inside_start",
-        "wipe_lift",
-        "wipe_lift_length",
-        "wipe_min",
-        "wipe_only_crossing",
-        "wipe_speed",
-    };
-
-    static std::unordered_set<std::string> steps_ignore;
-
-    std::vector<PrintStep> steps;
-    std::vector<PrintObjectStep> osteps;
     bool invalidated = false;
-
     for (const t_config_option_key &opt_key : opt_keys) {
-        //this one isn't even use in slicing, only for import.
-        if (opt_key == "init_z_rotate")
-            continue;
-        if (steps_gcode.find(opt_key) != steps_gcode.end()) {
-            // These options only affect G-code export or they are just notes without influence on the generated G-code,
-            // so there is nothing to invalidate.
-            steps.emplace_back(psGCodeExport);
-        } else if (steps_ignore.find(opt_key) != steps_ignore.end()) {
-            // These steps have no influence on the G-code whatsoever. Just ignore them.
-        } else if (
-            opt_key == "complete_objects_one_skirt"
-            || opt_key == "draft_shield"
-            || opt_key == "min_skirt_length"
-            || opt_key == "ooze_prevention"
-            || opt_key == "skirts"
-            || opt_key == "skirt_brim"
-            || opt_key == "skirt_distance"
-            || opt_key == "skirt_distance_from_brim"
-            || opt_key == "skirt_extrusion_width"
-            || opt_key == "skirt_height"
-            || opt_key == "wipe_tower_x"
-            || opt_key == "wipe_tower_y"
-            || opt_key == "wipe_tower_rotation_angle"
-            ) {
-            steps.emplace_back(psSkirtBrim);
-        } else if (
-               opt_key == "bridge_precision"
-            || opt_key == "filament_shrink"
-            || opt_key == "nozzle_diameter"
-            || opt_key == "resolution"
-            || opt_key == "resolution_internal"
-            // Spiral Vase forces different kind of slicing than the normal model:
-            // In Spiral Vase mode, holes are closed and only the largest area contour is kept at each layer.
-            // Therefore toggling the Spiral Vase on / off requires complete reslicing.
-            || opt_key == "spiral_vase"
-            || opt_key == "z_step") {
-            osteps.emplace_back(posSlice);
-        } else if (
-               opt_key == "complete_objects"
-            || opt_key == "filament_type"
-            || opt_key == "filament_loading_speed"
-            || opt_key == "filament_loading_speed_start"
-            || opt_key == "filament_unloading_speed"
-            || opt_key == "filament_unloading_speed_start"
-            || opt_key == "filament_toolchange_delay"
-            || opt_key == "filament_cooling_moves"
-            || opt_key == "filament_max_wipe_tower_speed"
-            || opt_key == "filament_minimal_purge_on_wipe_tower"
-            || opt_key == "filament_cooling_initial_speed"
-            || opt_key == "filament_cooling_final_speed"
-            || opt_key == "filament_ramming_parameters"
-            || opt_key == "filament_max_speed"
-            || opt_key == "filament_max_volumetric_speed"
-            || opt_key == "filament_multitool_ramming"
-            || opt_key == "filament_multitool_ramming_volume"
-            || opt_key == "filament_multitool_ramming_flow"
-            || opt_key == "filament_use_skinnydip"        // skinnydip params start
-            || opt_key == "filament_use_fast_skinnydip"
-            || opt_key == "filament_skinnydip_distance"
-            || opt_key == "filament_melt_zone_pause"
-            || opt_key == "filament_cooling_zone_pause"
-            || opt_key == "filament_toolchange_temp"
-            || opt_key == "filament_enable_toolchange_temp"
-            || opt_key == "filament_enable_toolchange_part_fan"
-            || opt_key == "filament_toolchange_part_fan_speed"
-            || opt_key == "filament_dip_insertion_speed"
-            || opt_key == "filament_dip_extraction_speed"    //skinnydip params end	
-            || opt_key == "first_layer_temperature"
-            || opt_key == "gcode_flavor"
-            || opt_key == "high_current_on_filament_swap"
-            || opt_key == "priming_position"
-            || opt_key == "single_extruder_multi_material"
-            || opt_key == "temperature"
-            || opt_key == "idle_temperature"
-            || opt_key == "wipe_tower"
-            || opt_key == "wipe_tower_width"
-            || opt_key == "wipe_tower_brim_width"
-            || opt_key == "wipe_tower_cone_angle"
-            || opt_key == "wipe_tower_bridging"
-            || opt_key == "wipe_tower_extra_spacing"
-            || opt_key == "wipe_tower_extrusion_width"
-            || opt_key == "wipe_tower_no_sparse_layers"
-            || opt_key == "wipe_tower_extruder"
-            || opt_key == "wipe_tower_per_color_wipe"
-            || opt_key == "wipe_tower_speed"
-            || opt_key == "wipe_tower_wipe_starting_speed"
-            || opt_key == "wiping_volumes_extruders"
-            || opt_key == "wiping_volumes_matrix"
-            || opt_key == "parking_pos_retraction"
-            || opt_key == "cooling_tube_retraction"
-            || opt_key == "cooling_tube_length"
-            || opt_key == "extra_loading_move"
-            || opt_key == "travel_speed"
-            || opt_key == "travel_speed_z"
-            || opt_key == "z_offset") {
-            steps.emplace_back(psWipeTower);
-            steps.emplace_back(psSkirtBrim);
-        } else if (opt_key == "filament_soluble") {
-            steps.emplace_back(psWipeTower);
-            // Soluble support interface / non-soluble base interface produces non-soluble interface layers below soluble interface layers.
-            // Thus switching between soluble / non-soluble interface layer material may require recalculation of supports.
-            //FIXME Killing supports on any change of "filament_soluble" is rough. We should check for each object whether that is necessary.
-            osteps.emplace_back(posSupportMaterial);
-        } else if (
-            opt_key == "arc_fitting"
-            || opt_key == "arc_fitting_resolution"
-            || opt_key == "arc_fitting_tolerance"
-            || opt_key == "min_layer_height"
-            || opt_key == "max_layer_height"
-            || opt_key == "filament_max_overlap"
-            || opt_key == "gcode_min_resolution") {
-            osteps.emplace_back(posPerimeters);
-            osteps.emplace_back(posInfill);
-            osteps.emplace_back(posSimplifyPath);
-            osteps.emplace_back(posSupportMaterial);
-            steps.emplace_back(psSkirtBrim);
-        } else if (opt_key == "seam_gap" || opt_key == "seam_gap_external") {
-            osteps.emplace_back(posInfill);
-        }
-        else if (opt_key == "avoid_crossing_curled_overhangs")
-            osteps.emplace_back(posEstimateCurledExtrusions);
-        else if (opt_key == "posSlice")
-            osteps.emplace_back(posSlice);
-        else if (opt_key == "posPerimeters")
-            osteps.emplace_back(posPerimeters);
-        else if (opt_key == "posPrepareInfill")
-            osteps.emplace_back(posPrepareInfill);
-        else if (opt_key == "posInfill")
-            osteps.emplace_back(posInfill);
-        else if (opt_key == "posSupportMaterial")
-            osteps.emplace_back(posSupportMaterial);
-        else if (opt_key == "posCount")
-            osteps.emplace_back(posCount);
-        else {
-            // for legacy, if we can't handle this option let's invalidate all steps
-            //FIXME invalidate all steps of all objects as well?
-            invalidated |= this->invalidate_all_steps();
-            // Continue with the other opt_keys to possibly invalidate any object specific steps.
-        }
+        const std::optional<Steps::Checkpoint> checkpoint = Steps::config_option_replay_checkpoint(opt_key);
+        if (checkpoint.has_value())
+            invalidated |= this->request_replay_from(*checkpoint);
     }
-
-    sort_remove_duplicates(steps);
-    for (PrintStep step : steps)
-        invalidated |= this->invalidate_step(step);
-    sort_remove_duplicates(osteps);
-    for (PrintObjectStep ostep : osteps)
-        for (PrintObject *object : m_objects)
-            invalidated |= object->invalidate_step(ostep);
-    if(invalidated)
+    if (invalidated)
         m_timestamp_last_change = std::time(0);
     return invalidated;
 }
 
-bool Print::invalidate_step(PrintStep step)
+bool Print::is_step_done(slicing_step_t step) const
 {
-	bool invalidated = Inherited::invalidate_step(step);
-    // Propagate to dependent steps.
-    if (step != psGCodeExport)
-        invalidated |= Inherited::invalidate_step(psGCodeExport);
-    return invalidated;
+    return step_state_with_warnings(step).is_done();
 }
 
-// returns true if an object step is done on all objects
-// and there's at least one object
-bool Print::is_step_done(PrintObjectStep step) const
+PrintStateBase::StateWithTimeStamp Print::step_state_with_timestamp(slicing_step_t step) const
 {
-    if (m_objects.empty())
-        return false;
-    std::scoped_lock<std::mutex> lock(this->state_mutex());
-    for (const PrintObject *object : m_objects)
-        if (! object->is_step_done_unguarded(step))
-            return false;
-    return true;
+    return step_state_with_warnings(step);
 }
 
-// returns 0-based indices of used extruders
-std::set<uint16_t> Print::object_extruders(const PrintObjectPtrs &objects, float z /*= -1*/) const
+void Print::active_step_add_warning(PrintStateBase::WarningLevel warning_level, const std::string &message, int message_id)
 {
-    std::set<uint16_t> extruders;
+    if (running_step() != STEP_NONE)
+        add_step_warning(warning_level, message, message_id);
+    else
+        Orchestrator::instance().add_plugin_message(
+            warning_level == PrintStateBase::WarningLevel::CRITICAL ?
+                Orchestrator::PluginMessageLevel::Error : Orchestrator::PluginMessageLevel::Warning,
+            nullptr, STEP_NONE, message.c_str());
+}
+
+// Collect zero-based object/support tools at scaled Z (negative means all layers) and the global tower contour tool; return an owned set, retain source ownership, and propagate invalid-index/allocation failures.
+std::set<extruder_index_t> Print::object_extruders(const PrintObjectPtrs &objects, coord_t z /*= -1*/) const
+{
+    std::set<extruder_index_t> extruders;
     for (const PrintObject *object : objects) {
         std::vector<std::reference_wrapper<const PrintRegion>> ok_regions;
         if (z < 0) {
             ok_regions = object->all_regions();
         } else {
             std::set<const PrintRegion*> region_set;
-            for (const Layer *layer : object->layers()) {
-                if (layer->print_z - layer->height - EPSILON < z && z < layer->print_z + EPSILON ) {
-                    for (const LayerRegion *lr : layer->regions()) {
-                        if (lr->has_extrusions()) {
-                            region_set.insert(&lr->region());
+            for (const Layer &layer : object->layers()) {
+                if ((layer.scaled_bottom_z()) <= z && z <= layer.scaled_print_z() ) {
+                    for (const LayerSliceIsland &layer_island_ptr : layer.islands()) {
+                        for (const LayerRegionIsland &region_island_ptr : layer_island_ptr.regions_islands()) {
+                            if (region_island_ptr.has_extrusions()) {
+                                for (const LayerRegion *lr : region_island_ptr.regions()) {
+                                    region_set.insert(&lr->region());
+                                }
+                            }
                         }
                     }
                 }
@@ -468,26 +829,33 @@ std::set<uint16_t> Print::object_extruders(const PrintObjectPtrs &objects, float
     }
     return extruders;
 }
-std::set<uint16_t> Print::object_extruders(float z /*= -1*/) const
+std::set<extruder_index_t> Print::object_extruders(coord_t z /*= -1*/) const
 {
-    return object_extruders(m_objects, z);
+    PrintObjectPtrs objects;
+    objects.reserve(m_objects.size());
+    for (const PrintObjectUPtr &object : m_objects)
+        objects.emplace_back(object.get());
+    return object_extruders(objects, z);
 }
 
 // returns 0-based indices of used extruders
-std::set<uint16_t> Print::support_material_extruders(float z /*= -1*/) const
+std::set<extruder_index_t> Print::support_material_extruders(coord_t z /*= -1*/) const
 {
-    std::set<uint16_t> extruders;
+    std::set<extruder_index_t> extruders;
     bool support_uses_current_extruder = false;
-    auto num_extruders = (uint16_t)m_config.nozzle_diameter.size();
+    const size_t num_extruders = m_config.nozzle_diameter.size();
 
-    for (PrintObject *object : m_objects) {
+    for (const PrintObjectUPtr &object : m_objects) {
         if (object->has_support_material()) {
             bool has_support = true;
             bool has_support_interface = object->config().support_material_interface_layers > 0;
             if (z >= 0) {
                 has_support = false;
-                for (const SupportLayer *suppl : object->support_layers()) {
-                    if (suppl->print_z - suppl->height - EPSILON < z && z < suppl->print_z + EPSILON && suppl->has_extrusions()) {
+                for (const Layer &suppl : object->auxiliary_layers()) {
+                    if (suppl.get_property<LayerSupportProperty>() != nullptr &&
+                        suppl.scaled_bottom_z() <= z &&
+                        z <= suppl.scaled_print_z() &&
+                        suppl.has_extrusions()) {
                         has_support = true;
                     }
                 }
@@ -497,8 +865,10 @@ std::set<uint16_t> Print::support_material_extruders(float z /*= -1*/) const
                 if (object->config().support_material_extruder == 0)
                     support_uses_current_extruder = true;
                 else {
-                    uint16_t i = (uint16_t) object->config().support_material_extruder - 1;
-                    extruders.insert((i >= num_extruders) ? 0 : i);
+                    const size_t index = size_t(object->config().support_material_extruder.value - 1);
+                    if (index > size_t(std::numeric_limits<extruder_index_t>::max()))
+                        throw std::invalid_argument("A support extruder index exceeds extruder_index_t.");
+                    extruders.insert(static_cast<extruder_index_t>(index >= num_extruders ? 0 : index));
                 }
             }
             if (has_support && has_support_interface) {
@@ -506,8 +876,10 @@ std::set<uint16_t> Print::support_material_extruders(float z /*= -1*/) const
                 if (object->config().support_material_interface_extruder == 0)
                     support_uses_current_extruder = true;
                 else {
-                    uint16_t i = (uint16_t)object->config().support_material_interface_extruder - 1;
-                    extruders.insert((i >= num_extruders) ? 0 : i);
+                    const size_t index = size_t(object->config().support_material_interface_extruder.value - 1);
+                    if (index > size_t(std::numeric_limits<extruder_index_t>::max()))
+                        throw std::invalid_argument("A support interface extruder index exceeds extruder_index_t.");
+                    extruders.insert(static_cast<extruder_index_t>(index >= num_extruders ? 0 : index));
                 }
             }
         }
@@ -515,34 +887,47 @@ std::set<uint16_t> Print::support_material_extruders(float z /*= -1*/) const
 
     if (support_uses_current_extruder)
         // Add all object extruders to the support extruders as it is not know which one will be used to print supports.
-        append(extruders, this->object_extruders(m_objects));
+        append(extruders, this->object_extruders());
     
     return extruders;
 }
 
 // returns 0-based indices of used extruders
-std::set<uint16_t> Print::extruders(float z /*= -1*/) const
+std::set<extruder_index_t> Print::extruders(coord_t z /*= -1*/) const
 {
-    std::set<uint16_t> extruders = this->object_extruders(m_objects, z);
+    std::set<extruder_index_t> extruders = this->object_extruders(z);
     append(extruders, this->support_material_extruders(z));
 
     if (z < 0) {
         // The wipe tower extruder can also be set. When the wipe tower is enabled and it will be generated,
         // append its extruder into the list too.
-        if (has_wipe_tower() && config().wipe_tower_extruder != 0 && extruders.size() > 1) {
-            assert(config().wipe_tower_extruder > 0 &&
-                   config().wipe_tower_extruder < int(config().nozzle_diameter.size()));
-            extruders.insert(uint16_t(config().wipe_tower_extruder.value - 1)); // the config value is 1-based
+        if (has_global_wipe_tower() && m_default_object_config.wipe_tower_extruder != 0 && extruders.size() > 1) {
+            assert(m_default_object_config.wipe_tower_extruder > 0 &&
+                   m_default_object_config.wipe_tower_extruder < int(m_config.nozzle_diameter.size()));
+            const int32_t zero_based = m_default_object_config.wipe_tower_extruder.value - 1;
+            if (zero_based > std::numeric_limits<extruder_index_t>::max())
+                throw std::invalid_argument("The wipe tower extruder index exceeds extruder_index_t.");
+            extruders.insert(static_cast<extruder_index_t>(zero_based)); // the config value is 1-based
         }
     }
 
     return extruders;
 }
 
+int32_t Print::first_layer_bed_temperature() const {
+    if (m_config.print_first_layer_bed_temperature.is_enabled())
+        return m_config.print_first_layer_bed_temperature.value;
+
+    int32_t temperature = 0;
+    for (extruder_index_t extruder_id : this->extruders(0))
+        temperature = std::max(temperature, m_config.first_layer_bed_temperature.get_at(extruder_id));
+    return temperature;
+}
+
 uint16_t Print::num_object_instances() const
 {
     uint16_t instances = 0;
-    for (const PrintObject *print_object : m_objects)
+    for (const PrintObjectUPtr &print_object : m_objects)
         instances += (uint16_t)print_object->instances().size();
     return instances;
 }
@@ -550,7 +935,7 @@ uint16_t Print::num_object_instances() const
 double Print::max_allowed_layer_height() const
 {
     double nozzle_diameter_max = 0.;
-    for (unsigned int extruder_id : this->extruders())
+    for (extruder_index_t extruder_id : this->extruders())
         nozzle_diameter_max = std::max(nozzle_diameter_max, m_config.nozzle_diameter.get_at(extruder_id));
     return nozzle_diameter_max;
 }
@@ -560,7 +945,7 @@ std::vector<ObjectID> Print::print_object_ids() const
     std::vector<ObjectID> out; 
     // Reserve one more for the caller to append the ID of the Print itself.
     out.reserve(m_objects.size() + 1);
-    for (const PrintObject *print_object : m_objects)
+    for (const PrintObjectUPtr &print_object : m_objects)
         out.emplace_back(print_object->id());
     return out;
 }
@@ -579,30 +964,69 @@ bool Print::has_skirt() const
 
 bool Print::has_brim() const
 {
-    return !this->m_brim.empty() || std::any_of(m_objects.begin(), m_objects.end(), [](PrintObject* object) { return object->has_brim(); });
+    const PrintObject *auxiliary_object = this->auxiliary_object();
+    if (auxiliary_object != nullptr && has_auxiliary_layer(*auxiliary_object, layer_is_brim_adhesion))
+        return true;
+    return std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObjectUPtr &object) { return object->has_brim(); });
 }
 
+const ExtrusionEntityCollection &Print::brim() const
+{
+    m_legacy_brim_cache.clear();
+    const PrintObject *auxiliary_object = this->auxiliary_object();
+    if (auxiliary_object != nullptr)
+        collect_auxiliary_layer_extrusions(*auxiliary_object, layer_is_brim_adhesion, m_legacy_brim_cache);
+    return m_legacy_brim_cache;
+}
+
+const ExtrusionEntityCollection &Print::skirt() const
+{
+    m_legacy_skirt_cache.clear();
+    const PrintObject *auxiliary_object = this->auxiliary_object();
+    if (auxiliary_object != nullptr)
+        collect_lowest_auxiliary_layer_extrusions(*auxiliary_object, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
+    return m_legacy_skirt_cache;
+}
+
+const std::optional<ExtrusionEntityCollection> &Print::skirt_first_layer() const
+{
+    m_legacy_skirt_first_layer_cache.reset();
+    const PrintObject *auxiliary_object = this->auxiliary_object();
+    if (auxiliary_object != nullptr && has_auxiliary_layer(*auxiliary_object, layer_is_first_layer_skirt_adhesion)) {
+        m_legacy_skirt_first_layer_cache.emplace();
+        collect_auxiliary_layer_extrusions(
+            *auxiliary_object, layer_is_first_layer_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
+        collect_lowest_auxiliary_layer_extrusions(
+            *auxiliary_object, layer_is_normal_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
+    }
+    return m_legacy_skirt_first_layer_cache;
+}
+
+// Borrow the Print and compare clearance-expanded instance hulls plus their tower envelopes; optionally copy colliding polygons, preserve ownership, and propagate geometry/allocation failures.
 bool Print::sequential_print_horizontal_clearance_valid(const Print &print, Polygons* polygons)
 {
+    if (polygons != nullptr)
+        polygons->clear();
     if (print.config().extruder_clearance_radius == 0) {
         return true;
     }
     Polygons convex_hulls_other;
-    if (polygons != nullptr) {
-        polygons->clear();
-    }
+    const std::vector<WipeTowerFootprint> towers = wipe_tower_footprints(print);
     std::vector<size_t> intersecting_idxs;
 
 	std::map<ObjectID, Polygon> map_model_object_to_convex_hull;
-    const double dist_grow = min_object_distance(static_cast<const ConfigBase*>(&print.full_print_config()), 0);
-	for (const PrintObject *print_object : print.objects()) {
-        const double object_grow = (print.config().complete_objects && !print_object->config().brim_per_object) ? dist_grow : std::max(dist_grow, print_object->config().brim_width.value);
-	    assert(! print_object->model_object()->instances.empty());
-	    assert(! print_object->instances().empty());
-	    ObjectID model_object_id = print_object->model_object()->id();
+    const double object_step = object_step_height(print);
+    const double clearance_height = object_step > 0. ?
+        std::min(object_step, print.config().extruder_clearance_height.value) : 0.;
+    const double dist_grow = min_object_distance(static_cast<const ConfigBase*>(&print.full_print_config()), clearance_height);
+	for (const PrintObject &print_object : print.objects()) {
+        const double object_grow = (print_complete_objects(print.config()) && !print_object.config().brim_per_object) ? dist_grow : std::max(dist_grow, print_object.config().brim_width.value);
+	    assert(! print_object.model_object()->instances.empty());
+	    assert(! print_object.instances().empty());
+	    ObjectID model_object_id = print_object.model_object()->id();
 	    auto it_convex_hull = map_model_object_to_convex_hull.find(model_object_id);
         // Get convex hull of all printable volumes assigned to this print object.
-        ModelInstance *model_instance0 = print_object->model_object()->instances.front();
+        ModelInstance *model_instance0 = print_object.model_object()->instances.front();
 	      if (it_convex_hull == map_model_object_to_convex_hull.end()) {
 	          // Calculate the convex hull of a printable object. 
 	          // Grow convex hull with the clearance margin.
@@ -611,7 +1035,7 @@ bool Print::sequential_print_horizontal_clearance_valid(const Print &print, Poly
 	          // appropriate object distance. Even if I set this to jtMiter the warning still shows up.
             Geometry::Transformation trafo = model_instance0->get_transformation();
             trafo.set_offset(Vec3d{ 0.0, 0.0, model_instance0->get_offset().z() });
-            Polygon ch2d = print_object->model_object()->convex_hull_2d(trafo.get_matrix());
+            Polygon ch2d = print_object.model_object()->convex_hull_2d(trafo.get_matrix());
             Polygons offs_ch2d = offset(ch2d,
                 // Shrink the extruder_clearance_radius a tiny bit, so that if the object arrangement algorithm placed the objects
                 // exactly by satisfying the extruder_clearance_radius, this test will not trigger collision.
@@ -625,15 +1049,23 @@ bool Print::sequential_print_horizontal_clearance_valid(const Print &print, Poly
             //FIXME seems like the rotation isn't taken into account
             Polygon convex_hull0 = it_convex_hull->second;
             //this can create bugs in macos, for reasons.
-            const double z_diff = Geometry::rotation_diff_z(model_instance0->get_matrix(), print_object->instances().front().model_instance->get_matrix());
+            const double z_diff = Geometry::rotation_diff_z(model_instance0->get_matrix(), print_object.instances().front().model_instance->get_matrix());
             if (std::abs(z_diff) > EPSILON)
                 convex_hull0.rotate(z_diff);
             // Now we check that no instance of convex_hull intersects any of the previously checked object instances.
-            for (const PrintInstance& instance : print_object->instances()) {
+            for (const PrintInstance& instance : print_object.instances()) {
                 Polygon convex_hull = convex_hull0;
                 // instance.shift is a position of a centered object, while model object may not be centered.
                 // Convert the shift from the PrintObject's coordinates into ModelObject's coordinates by removing the centering offset.
-                convex_hull.translate(instance.shift - print_object->center_offset());
+                convex_hull.translate(instance.shift - print_object.center_offset());
+                for (const WipeTowerFootprint &tower : towers)
+                    if (tower.print_object == &print_object && tower.instance == instance.model_instance) {
+                        Points points = convex_hull.points;
+                        const Polygons expanded = offset(tower.polygon, scale_d(0.5 * object_grow - BuildVolume::BedEpsilon), jtRound, scale_d(0.1));
+                        for (const Polygon &polygon : expanded)
+                            append(points, polygon.points);
+                        convex_hull = Geometry::convex_hull(points);
+                    }
                 // if output needed, collect indices (inside convex_hulls_other) of intersecting hulls
                 for (size_t i = 0; i < convex_hulls_other.size(); ++i) {
                     if (!intersection(convex_hulls_other[i], convex_hull).empty()) {
@@ -662,46 +1094,41 @@ bool Print::sequential_print_horizontal_clearance_valid(const Print &print, Poly
     return true;
 }
 
-static inline bool sequential_print_vertical_clearance_valid(const Print &print)
+static double object_step_height(const Print &print)
 {
-	std::vector<const PrintInstance*> print_instances_ordered = sort_object_instances_by_model_order(print);
-	// Ignore the last instance printed.
-	print_instances_ordered.pop_back();
-	// Find the other highest instance.
-	auto it = std::max_element(print_instances_ordered.begin(), print_instances_ordered.end(), [](auto l, auto r) {
-		return l->print_object->height() < r->print_object->height();
-	});
-    return it == print_instances_ordered.end() || (*it)->print_object->height() <= scale_(print.config().extruder_clearance_height.value);
+    const ConfigOption *step_option = print.full_print_config().option("complete_objects_step");
+    return step_option == nullptr ? 0. : step_option->get_float();
 }
 
-double Print::get_object_first_layer_height(const PrintObject& object) const {
+coord_t Print::get_object_first_layer_height(const PrintObject& object) const {
     //get object first layer height
-    double object_first_layer_height = object.config().first_layer_height.value;
+    coord_t object_first_layer_height = scale_to_layer_coord(object.config().first_layer_height.value);
     if (object.config().first_layer_height.percent) {
-        std::set<uint16_t> object_extruders;
+        std::set<extruder_index_t> object_extruders;
         for (const PrintRegion& region : object.all_regions()) {
             PrintRegion::collect_object_printing_extruders(config(), object.config(), region.config(), object_extruders);
         }
         object_first_layer_height = 1000000000;
-        for (uint16_t extruder_id : object_extruders) {
-            double nozzle_diameter = config().nozzle_diameter.get_at(extruder_id);
-            object_first_layer_height = std::min(object_first_layer_height, object.config().first_layer_height.get_abs_value(nozzle_diameter));
+        for (extruder_index_t extruder_id : object_extruders) {
+            const double nozzle_diameter = config().nozzle_diameter.get_at(extruder_id);
+            const coord_t first_layer_height = scale_to_layer_coord(object.config().first_layer_height.get_effective_value(nozzle_diameter));
+            object_first_layer_height = std::min(object_first_layer_height, first_layer_height);
         }
     }
     assert(object_first_layer_height < 1000000000);
     return object_first_layer_height;
 }
 
-double Print::get_min_first_layer_height() const
+coord_t Print::get_min_first_layer_height() const
 {
     if (m_objects.empty())
         throw Slic3r::InvalidArgument("first_layer_height() can't be called without PrintObjects");
 
-    double min_layer_height = 10000000000.;
-    for(PrintObject* obj : m_objects)
-        min_layer_height = std::fmin(min_layer_height, get_object_first_layer_height(*obj));
+    coord_t min_layer_height = 10000000000;
+    for(const PrintObjectUPtr &obj : m_objects)
+        min_layer_height = std::min(min_layer_height, get_object_first_layer_height(*obj));
 
-    if(min_layer_height == 10000000000.)
+    if(min_layer_height == 10000000000)
         throw Slic3r::InvalidArgument("first_layer_height() can't be computed");
 
     return min_layer_height;
@@ -710,12 +1137,15 @@ double Print::get_min_first_layer_height() const
 // Matches "G92 E0" with various forms of writing the zero and with an optional comment.
 boost::regex regex_g92e0 { "^[ \\t]*[gG]92[ \\t]*[eE](0(\\.0*)?|\\.0+)[ \\t]*(;.*)?$" };
 
-// Precondition: Print::validate() requires the Print::apply() to be called its invocation.
 std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vector<std::string>* warnings) const
 {
-    std::set<uint16_t> extruders = this->extruders();
+    // Every result owns a fresh contour snapshot, including early validation errors.
+    const_cast<Polygons*>(&m_sequential_print_clearance_contours)->clear();
+    std::set<extruder_index_t> extruders = this->extruders();
 
     if (warnings) {
+        if (m_config.max_print_height.value > 0.0 && m_config.lift_min.value > m_config.max_print_height.value)
+            warnings->emplace_back("_LIFT_MIN_CLAMPED");
         for (auto it_a = extruders.begin(); it_a != extruders.end() ;++it_a)
             for (auto it_b = std::next(it_a); it_b != extruders.end() ;++it_b)
                 if (std::abs(m_config.bed_temperature.get_at(*it_a) - m_config.bed_temperature.get_at(*it_b)) > 15
@@ -732,28 +1162,58 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
     if (extruders.empty())
         return { PrintBase::PrintValidationError::pveNoPrint, _u8L("The supplied settings will cause an empty print.") };
 
-    if (m_config.complete_objects /*|| m_config.parallel_objects_step > 0*/) {
-    	if (! sequential_print_horizontal_clearance_valid(*this, const_cast<Polygons*>(&m_sequential_print_clearance_contours)))
-            return { PrintBase::PrintValidationError::pveWrongPosition, _u8L("Some objects are too close; your extruder will collide with them.") };
-        if (m_config.complete_objects && ! sequential_print_vertical_clearance_valid(*this))
-            return { PrintBase::PrintValidationError::pveWrongPosition,_u8L("Some objects are too tall and cannot be printed without extruder collisions.") };
+    // Empty-print errors take precedence. This checks only the print-level
+    // config, not object/region overrides, using the runtime group selector.
+    const DynamicPrintConfig &full_config = full_print_config();
+    const std::optional<std::string> unsupported_setting = Steps::unsupported_active_setting(
+        Orchestrator::instance(), PrintConfigDef::instance(), full_config,
+        [&full_config](const std::string &group_id) -> const Plugin * {
+            Orchestrator &orchestrator = Orchestrator::instance();
+            for (Plugin *plugin : orchestrator.registered_plugins())
+                if (plugin != nullptr && orchestrator.is_plugin_active(plugin) &&
+                    plugin->get_exclusive_group() == group_id)
+                    return Steps::selected_active_plugin_from_group(
+                        orchestrator, plugin->get_step(), group_id, &full_config);
+            return nullptr;
+        });
+    if (unsupported_setting)
+        return { PrintBase::PrintValidationError::pveWrongSettings, *unsupported_setting };
+
+    const double object_step = object_step_height(*this);
+    if (print_by_object(m_config) && scale_to_layer_coord(object_step > 0. ? std::min(
+        object_step, m_config.extruder_clearance_height.value) : m_config.extruder_clearance_height.value) == 0)
+        return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The By object height lead must be greater than zero at layer precision: the height step capped by the extruder clearance height, or the extruder clearance height when the step is zero.") };
+    if (print_by_object(m_config)) {
+        // Clearance affects stack grouping, not whether the plate may be sliced.
+        const bool clear = sequential_print_horizontal_clearance_valid(*this,
+            const_cast<Polygons*>(&m_sequential_print_clearance_contours));
+        if (!clear && warnings != nullptr)
+            warnings->emplace_back("_COPIES_TOO_CLOSE");
     }
     else
         const_cast<Polygons*>(&m_sequential_print_clearance_contours)->clear();
 
-    if (m_config.avoid_crossing_perimeters && m_config.avoid_crossing_curled_overhangs) {
+    // The perimeter policy belongs to regions, while curled-overhang routing
+    // is still a print-wide algorithm. They conflict as soon as any region
+    // requests perimeter avoidance.
+    const bool any_region_avoids_crossing = std::any_of(
+        m_print_regions.begin(), m_print_regions.end(),
+        [](const PrintRegion *region) {
+            return region != nullptr && region->config().avoid_crossing_perimeters.value;
+        });
+    if (any_region_avoids_crossing && m_config.avoid_crossing_curled_overhangs) {
         return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Avoid crossing perimeters option and avoid crossing curled overhangs option cannot be both enabled together.") };
     }    
 
     if (m_config.spiral_vase) {
         size_t total_copies_count = 0;
-        for (const PrintObject *object : m_objects)
+        for (const PrintObjectUPtr &object : m_objects)
             total_copies_count += object->instances().size();
         // #4043
-        if (total_copies_count > 1 && ! m_config.complete_objects.value)
+        if (total_copies_count > 1 && !print_complete_objects(m_config))
             return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Only a single object may be printed at a time in Spiral Vase mode. "
-                     "Either remove all but the last object, or enable sequential mode by \"complete_objects\".") };
-        assert(m_objects.size() == 1 || config().complete_objects.value);
+                     "Either remove all but the last object, or select By object with a zero height step.") };
+        assert(m_objects.size() == 1 || print_complete_objects(config()));
         if (m_objects.front()->all_regions().size() > 1)
             return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Spiral Vase option can only be used when printing single material objects, and without any modifiers that may break the vase.") };
     }
@@ -764,8 +1224,7 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
 
     // Cache of layer height profiles for checking:
     // 1) Whether all layers are synchronized if printing with wipe tower and / or unsynchronized supports.
-    // 2) Whether layer height is constant for Organic supports.
-    // 3) Whether build volume Z is not violated.
+    // 2) Whether build volume Z is not violated.
     std::vector<std::vector<coordf_t>> layer_height_profiles;
     auto layer_height_profile = [this, &layer_height_profiles](const size_t print_object_idx) -> const std::vector<coordf_t>& {
         const PrintObject       &print_object = *m_objects[print_object_idx];
@@ -794,105 +1253,95 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
 
     // Some of the objects has variable layer height applied by painting or by a table.
     bool has_custom_layering = std::find_if(m_objects.begin(), m_objects.end(), 
-        [](const PrintObject *object) { return object->model_object()->has_custom_layering(); }) 
+        [](const PrintObjectUPtr &object) { return object->model_object()->has_custom_layering(); }) 
         != m_objects.end();
-
-    // Custom layering is not allowed for tree supports as of now.
-    for (size_t print_object_idx = 0; print_object_idx < m_objects.size(); ++ print_object_idx)
-        if (const PrintObject &print_object = *m_objects[print_object_idx];
-            print_object.has_support_material() && print_object.config().support_material_style.value == smsOrganic &&
-            print_object.model_object()->has_custom_layering()) {
-            if (const std::vector<coordf_t> &layers = layer_height_profile(print_object_idx); ! layers.empty())
-                if (! check_object_layers_fixed(print_object.slicing_parameters(), layers))
-                    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Variable layer height is not supported with Organic supports.") };
-        }
 
     if (this->has_wipe_tower() && ! m_objects.empty()) {
         // Make sure all extruders use same diameter filament and have the same nozzle diameter
         // EPSILON comparison is used for nozzles and 10 % tolerance is used for filaments
         double first_nozzle_diam = m_config.nozzle_diameter.get_at(*extruders.begin());
         double first_filament_diam = m_config.filament_diameter.get_at(*extruders.begin());
-        for (const uint16_t& extruder_idx : extruders) {
-            double nozzle_diam = m_config.nozzle_diameter.get_at(extruder_idx);
-            double filament_diam = m_config.filament_diameter.get_at(extruder_idx);
-            if (nozzle_diam - EPSILON > first_nozzle_diam || nozzle_diam + EPSILON < first_nozzle_diam
-             || std::abs((filament_diam-first_filament_diam)/first_filament_diam) > 0.1)
-                return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The wipe tower is only supported if all extruders have the same nozzle diameter "
-                         "and use filaments of the same diameter.") };
-        }
+        //for (const extruder_index_t extruder_idx : extruders) {
+        //    double nozzle_diam = m_config.nozzle_diameter.get_at(extruder_idx);
+        //    double filament_diam = m_config.filament_diameter.get_at(extruder_idx);
+        //    if (nozzle_diam - EPSILON > first_nozzle_diam || nozzle_diam + EPSILON < first_nozzle_diam
+        //     || std::abs((filament_diam-first_filament_diam)/first_filament_diam) > 0.1)
+        //        return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The wipe tower is only supported if all extruders have the same nozzle diameter "
+        //                 "and use filaments of the same diameter.") };
+        //}
 
-        if (m_config.gcode_flavor != gcfRepRap 
-            && m_config.gcode_flavor != gcfSprinter
-            && m_config.gcode_flavor != gcfRepetier 
-            && m_config.gcode_flavor != gcfMarlinLegacy
-            && m_config.gcode_flavor != gcfMarlinFirmware
-            && m_config.gcode_flavor != gcfKlipper )
-            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is currently only supported for the Marlin, Klipper, RepRap/Sprinter and Repetier G-code flavors.") };
-        if (! m_config.use_relative_e_distances)
-            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is currently only supported with the relative extruder addressing (use_relative_e_distances=1).") };
-        if (m_config.ooze_prevention && m_config.single_extruder_multi_material)
-            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Ooze prevention is currently not supported with the wipe tower enabled.") };
-        if (m_config.use_volumetric_e)
-            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower currently does not support volumetric E (use_volumetric_e=0).") };
-        if (m_config.complete_objects && extruders.size() > 1)
-            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is currently not supported for multimaterial sequential prints.") };
-        
-        if (m_objects.size() > 1) {
-            const SlicingParameters     &slicing_params0       = m_objects.front()->slicing_parameters();
-            size_t                       tallest_object_idx    = 0;
-            for (size_t i = 1; i < m_objects.size(); ++ i) {
-                const PrintObject       *object         = m_objects[i];
-                const SlicingParameters &slicing_params = object->slicing_parameters();
-                if (std::abs(slicing_params.first_print_layer_height - slicing_params0.first_print_layer_height) > EPSILON ||
-                    std::abs(slicing_params.layer_height             - slicing_params0.layer_height            ) > EPSILON)
-                    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they have equal layer heights") };
-                if (slicing_params.raft_layers() != slicing_params0.raft_layers())
-                    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they are printed over an equal number of raft layers") };
-                if (object->config().support_material_contact_distance_type != m_objects.front()->config().support_material_contact_distance_type
-                    || object->config().support_material_contact_distance.value != m_objects.front()->config().support_material_contact_distance.value
-                    || object->config().support_material_bottom_contact_distance.value != m_objects.front()->config().support_material_bottom_contact_distance.value
-                    || slicing_params0.gap_object_support != slicing_params.gap_object_support
-                    || slicing_params0.gap_support_object != slicing_params.gap_support_object)
-                    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they are printed with the same support_material_contact_distance") };
-                if (! equal_layering(slicing_params, slicing_params0))
-                    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they are sliced equally.") };
-                if (has_custom_layering) {
-                    auto &lh         = layer_height_profile(i);
-                    auto &lh_tallest = layer_height_profile(tallest_object_idx);
-                    if (*(lh.end()-2) > *(lh_tallest.end()-2))
-                        tallest_object_idx = i;
-                }
-            }
+        //if (m_config.gcode_flavor != gcfRepRap 
+        //    && m_config.gcode_flavor != gcfSprinter
+        //    && m_config.gcode_flavor != gcfRepetier 
+        //    && m_config.gcode_flavor != gcfMarlinLegacy
+        //    && m_config.gcode_flavor != gcfMarlinFirmware
+        //    && m_config.gcode_flavor != gcfKlipper )
+        //    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is currently only supported for the Marlin, Klipper, RepRap/Sprinter and Repetier G-code flavors.") };
+        //if (! m_config.use_relative_e_distances)
+            //return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is currently only supported with the relative extruder addressing (use_relative_e_distances=1).") };
+        //if (m_config.ooze_prevention && m_config.single_extruder_multi_material)
+        //    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Ooze prevention is currently not supported with the wipe tower enabled.") };
+        //if (m_config.use_volumetric_e)
+        //    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower currently does not support volumetric E (use_volumetric_e=0).") };
+        //if (m_config.complete_objects && extruders.size() > 1)
+        //    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is currently not supported for multimaterial sequential prints.") };
 
-            if (has_custom_layering) {
-                for (size_t idx_object = 0; idx_object < m_objects.size(); ++ idx_object) {
-                    if (idx_object == tallest_object_idx)
-                        continue;
-                    // Check that the layer height profiles are equal. This will happen when one object is
-                    // a copy of another, or when a layer height modifier is used the same way on both objects.
-                    // The latter case might create a floating point inaccuracy mismatch, so compare
-                    // element-wise using an epsilon check.
-                    size_t i = 0;
-                    const coordf_t eps = 0.5 * EPSILON; // layers closer than EPSILON will be merged later. Let's make
-                    // this check a bit more sensitive to make sure we never consider two different layers as one.
-                    while (i < layer_height_profiles[idx_object].size()
-                        && i < layer_height_profiles[tallest_object_idx].size()) {
-                        if (i%2 == 0 && layer_height_profiles[tallest_object_idx][i] > layer_height_profiles[idx_object][layer_height_profiles[idx_object].size() - 2 ])
-                            break;
-                        if (std::abs(layer_height_profiles[idx_object][i] - layer_height_profiles[tallest_object_idx][i]) > eps)
-                            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe tower is only supported if all objects have the same variable layer height") };
-                        ++i;
-                    }
-                }
-            }
-        }
+        //if (m_objects.size() > 1) {
+        //    const SlicingParameters     &slicing_params0       = m_objects.front()->slicing_parameters();
+        //    size_t                       tallest_object_idx    = 0;
+        //    for (size_t i = 1; i < m_objects.size(); ++ i) {
+        //        const PrintObject       *object         = m_objects[i];
+        //        const SlicingParameters &slicing_params = object->slicing_parameters();
+        //        if (std::abs(slicing_params.first_print_layer_height - slicing_params0.first_print_layer_height) > EPSILON ||
+        //            std::abs(slicing_params.layer_height             - slicing_params0.layer_height            ) > EPSILON)
+        //            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they have equal layer heights") };
+        //        if (slicing_params.raft_layers() != slicing_params0.raft_layers())
+        //            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they are printed over an equal number of raft layers") };
+        //        if (object->config().support_material_contact_distance_type != m_objects.front()->config().support_material_contact_distance_type
+        //            || object->config().support_material_contact_distance.value != m_objects.front()->config().support_material_contact_distance.value
+        //            || object->config().support_material_bottom_contact_distance.value != m_objects.front()->config().support_material_bottom_contact_distance.value
+        //            || slicing_params0.gap_object_support != slicing_params.gap_object_support
+        //            || slicing_params0.gap_support_object != slicing_params.gap_support_object)
+        //            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they are printed with the same support_material_contact_distance") };
+        //        if (! equal_layering(slicing_params, slicing_params0))
+        //            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower is only supported for multiple objects if they are sliced equally.") };
+        //        if (has_custom_layering) {
+        //            auto &lh         = layer_height_profile(i);
+        //            auto &lh_tallest = layer_height_profile(tallest_object_idx);
+        //            if (*(lh.end()-2) > *(lh_tallest.end()-2))
+        //                tallest_object_idx = i;
+        //        }
+        //    }
+
+        //    if (has_custom_layering) {
+        //        for (size_t idx_object = 0; idx_object < m_objects.size(); ++ idx_object) {
+        //            if (idx_object == tallest_object_idx)
+        //                continue;
+        //            // Check that the layer height profiles are equal. This will happen when one object is
+        //            // a copy of another, or when a layer height modifier is used the same way on both objects.
+        //            // The latter case might create a floating point inaccuracy mismatch, so compare
+        //            // element-wise using an epsilon check.
+        //            size_t i = 0;
+        //            const coordf_t eps = 0.5 * EPSILON; // layers closer than EPSILON will be merged later. Let's make
+        //            // this check a bit more sensitive to make sure we never consider two different layers as one.
+        //            while (i < layer_height_profiles[idx_object].size()
+        //                && i < layer_height_profiles[tallest_object_idx].size()) {
+        //                if (i%2 == 0 && layer_height_profiles[tallest_object_idx][i] > layer_height_profiles[idx_object][layer_height_profiles[idx_object].size() - 2 ])
+        //                    break;
+        //                if (std::abs(layer_height_profiles[idx_object][i] - layer_height_profiles[tallest_object_idx][i]) > eps)
+        //                    return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe tower is only supported if all objects have the same variable layer height") };
+        //                ++i;
+        //            }
+        //        }
+        //    }
+        //}
     }
     
 	{
 		// Find the smallest used nozzle diameter and the number of unique nozzle diameters.
 		double min_nozzle_diameter = std::numeric_limits<double>::max();
 		double max_nozzle_diameter = 0;
-		for (uint16_t extruder_id : extruders) {
+		for (extruder_index_t extruder_id : extruders) {
 			double dmr = m_config.nozzle_diameter.get_at(extruder_id);
 			min_nozzle_diameter = std::min(min_nozzle_diameter, dmr);
 			max_nozzle_diameter = std::max(max_nozzle_diameter, dmr);
@@ -907,8 +1356,8 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
                 return _u8L("One or more object were assigned an extruder that the printer does not have.");
 #endif
 
-        const double print_first_layer_height = get_min_first_layer_height();
-        for (PrintObject *object : m_objects) {
+        const coord_t print_first_layer_height = get_min_first_layer_height();
+        for (const PrintObjectUPtr &object : m_objects) {
             if (object->has_support_material()) {
                 if ((object->config().support_material_extruder == 0 || object->config().support_material_interface_extruder == 0) && max_nozzle_diameter - min_nozzle_diameter > EPSILON) {
                     // The object has some form of support and either support_material_extruder or support_material_interface_extruder
@@ -918,23 +1367,18 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
                            "If support is to be printed with the current extruder (support_material_extruder == 0 or support_material_interface_extruder == 0), "
                            "all nozzles have to be of the same diameter.") };
                 }
-                if (this->has_wipe_tower() && object->config().support_material_style != smsOrganic) {
-                    if (object->config().support_material_contact_distance_type.value == zdNone) {
-                        // Soluble interface
-                        if (! object->config().support_material_synchronize_layers)
-                            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("For the Wipe Tower to work with the soluble supports, the support layers need to be synchronized with the object layers.") };
-                    } else {
-                        // Non-soluble interface
-                        if (object->config().support_material_extruder != 0 || object->config().support_material_interface_extruder != 0)
-                            return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("The Wipe Tower currently supports the non-soluble supports only if they are printed with the current extruder without triggering a tool change. "
-                                     "(both support_material_extruder and support_material_interface_extruder need to be set to 0).") };
-                    }
-                }
-                if (object->config().support_material_style.value == smsOrganic) {
+                // The tree and organic styles run the same plugin family and clamp the tip diameter to the branch diameter,
+                // so both styles need branches that the support extrusion width can print. The tip diameter is checked against
+                // the extrusion width for the tree style only. Organic branch sections thinner than the extrusion width print
+                // as a stationary deposit when compact and along their medial axis when elongated (parts under the medial axis
+                // width thresholds still print nothing). Tree sections are sparse-filled Base surfaces, which drop areas
+                // narrower than half a spacing, so the tree tip must be at least the extrusion width.
+                if (object->config().support_material_style.value == smsTree || object->config().support_material_style.value == smsOrganic) {
                     float extrusion_width = std::min(
-                        support_material_flow(object).width(),
-                        support_material_interface_flow(object).width());
-                    if (object->config().support_tree_tip_diameter < extrusion_width - EPSILON)
+                        support_material_flow(object.get()).width(),
+                        support_material_interface_flow(object.get()).width());
+                    if (object->config().support_material_style.value == smsTree &&
+                        object->config().support_tree_tip_diameter < extrusion_width - EPSILON)
                         return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Organic support tree tip diameter must not be smaller than support material extrusion width.") };
                     if (object->config().support_tree_branch_diameter < 2. * extrusion_width - EPSILON)
                         return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Organic support branch diameter must not be smaller than 2x support material extrusion width.") };
@@ -947,7 +1391,7 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
             // Notify the user in that case.
             if (! object->has_support() && warnings) {
                 for (const ModelVolume* mv : object->model_object()->volumes) {
-                    bool has_enforcers = mv->is_support_enforcer() ||
+                    bool has_enforcers = mv->is_support_enforcer() || mv->is_support_column() ||
                         (mv->is_model_part() && mv->supported_facets.has_facets(*mv, EnforcerBlockerType::ENFORCER));
                     if (has_enforcers) {
                         warnings->emplace_back("_SUPPORTS_OFF");
@@ -956,63 +1400,77 @@ std::pair<PrintBase::PrintValidationError, std::string> Print::validate(std::vec
                 }
             }
             
-            const double object_first_layer_height = get_object_first_layer_height(*object);
             // validate layer_height for each region
             for (const PrintRegion& region : object->all_regions()) {
-                std::set<uint16_t> object_extruders;
+                std::set<extruder_index_t> object_extruders;
                 PrintRegion::collect_object_printing_extruders(config(), object->config(), region.config(), object_extruders);
-                double layer_height = object->config().layer_height.value;
-                for (uint16_t extruder_id : object_extruders) {
+                const coord_t object_first_layer_height = get_object_first_layer_height(*object);
+                const coord_t layer_height = scale_to_layer_coord(object->config().layer_height.value);
+                for (extruder_index_t extruder_id : object_extruders) {
                     double nozzle_diameter = config().nozzle_diameter.get_at(extruder_id);
-                    double min_layer_height = config().min_layer_height.get_abs_value(extruder_id, nozzle_diameter);
-                    double max_layer_height = config().max_layer_height.get_abs_value(extruder_id, nozzle_diameter);
-                    if (max_layer_height < EPSILON || !config().max_layer_height.is_enabled()) max_layer_height = nozzle_diameter * 0.75;
-                    if (min_layer_height > max_layer_height) return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Min layer height can't be greater than Max layer height") };
+                    const coord_t min_layer_height = scale_to_layer_coord(config().min_layer_height.get_effective_value(nozzle_diameter, extruder_id));
+                    coord_t max_layer_height = scale_to_layer_coord(config().max_layer_height.get_effective_value(nozzle_diameter, extruder_id));
+                    if (max_layer_height <= 0 || !config().max_layer_height.is_enabled()) {
+                        max_layer_height = scale_to_layer_coord(nozzle_diameter * 0.75);
+                    }
+                    if (min_layer_height > max_layer_height) {
+                        return {PrintBase::PrintValidationError::pveWrongSettings,
+                                _u8L("Min layer height can't be greater than Max layer height")};
+                    }
                     //if (max_layer_height > nozzle_diameter) return { PrintBase::PrintValidationError::pveWrongSettings, _u8L("Max layer height can't be greater than nozzle diameter") };
                     double skirt_width = Flow::new_from_config_width(frPerimeter,
                         *Flow::extrusion_width_option("skirt", m_default_region_config),
                         *Flow::extrusion_spacing_option("skirt", m_default_region_config),
                         (float)m_config.nozzle_diameter.get_at(extruder_id), 
-                        print_first_layer_height,
+                        unscaled(print_first_layer_height),
                         1,0 //don't care, all i want if width from width
                     ).width();
                     //check first layer layer_ranges
                     
-                    if (object->shared_regions()->layer_ranges.front().layer_height_range.first < object_first_layer_height) {
-                        if (object_first_layer_height + EPSILON < min_layer_height)
-                            return { PrintBase::PrintValidationError::pveWrongSettings, format(_u8L("First layer height can't be lower than %s"), "min layer height") };
+                    if (object->shared_regions()->layer_ranges.front().layer_height_range_.first < object_first_layer_height) {
+                        if (object_first_layer_height < min_layer_height)
+                            return { PrintBase::PrintValidationError::pveWrongSettings,
+                                format(_u8L("First layer height can't be lower than %s"), "min layer height") };
                         for (auto tuple : std::vector<std::pair<double, const char*>>{
                                 {nozzle_diameter, "nozzle diameter"},
-                                {max_layer_height, "max layer height"},
+                                {unscaled(max_layer_height), "max layer height"},
                                 {skirt_width, "skirt extrusion width"},
-                                {object->config().support_material ? region.width(FlowRole::frSupportMaterial, true, *object) : object_first_layer_height, "support material extrusion width"},
+                                {object->config().support_material ?
+                                    region.width(FlowRole::frSupportMaterial, true, *object) :
+                                    unscaled(object_first_layer_height), "support material extrusion width"},
                                 {region.width(FlowRole::frPerimeter, true, *object), "perimeter extrusion width"},
                                 {region.width(FlowRole::frExternalPerimeter, true, *object), "perimeter extrusion width"},
                                 {region.width(FlowRole::frInfill, true, *object), "infill extrusion width"},
                                 {region.width(FlowRole::frSolidInfill, true, *object), "solid infill extrusion width"},
                                 {region.width(FlowRole::frTopSolidInfill, true, *object), "top solid infill extrusion width"},
                             })
-                            if (object_first_layer_height > tuple.first + EPSILON)
-                                return { PrintBase::PrintValidationError::pveWrongSettings, format(_u8L("First layer height can't be greater than %s"), tuple.second) };
+                            if (object_first_layer_height > scale_to_layer_coord(tuple.first))
+                                return { PrintBase::PrintValidationError::pveWrongSettings,
+                                    format(_u8L("First layer height can't be greater than %s"), tuple.second) };
 
                     }
                     //check not-first layer
-                    if (object->shared_regions()->layer_ranges.front().layer_height_range.second > layer_height) {
-                        if (layer_height + EPSILON < min_layer_height)
-                            return { PrintBase::PrintValidationError::pveWrongSettings, format(_u8L("Layer height can't be lower than %s"), "min layer height") };
+                    if (object->shared_regions()->layer_ranges.front().layer_height_range_.second > layer_height) {
+                        if (layer_height < min_layer_height)
+                            return { PrintBase::PrintValidationError::pveWrongSettings,
+                                format(_u8L("Layer height can't be lower than %s"), "min layer height") };
                         for (auto tuple : std::vector<std::pair<double, const char*>>{
                                 {nozzle_diameter, "nozzle diameter"},
-                                {max_layer_height, "max layer height"},
+                                {unscaled(max_layer_height), "max layer height"},
                                 {skirt_width, "skirt extrusion width"},
-                                {object->config().support_material ? region.width(FlowRole::frSupportMaterial, false, *object) : layer_height, "support material extrusion width"},
+                                {object->config().support_material ?
+                                    region.width(FlowRole::frSupportMaterial, false, *object) :
+                                    unscaled(layer_height), "support material extrusion width"},
                                 {region.width(FlowRole::frPerimeter, false, *object), "perimeter extrusion width"},
                                 {region.width(FlowRole::frExternalPerimeter, false, *object), "perimeter extrusion width"},
                                 {region.width(FlowRole::frInfill, false, *object), "infill extrusion width"},
                                 {region.width(FlowRole::frSolidInfill, false, *object), "solid infill extrusion width"},
                                 {region.width(FlowRole::frTopSolidInfill, false, *object), "top solid infill extrusion width"},
                             })
-                            if (layer_height > tuple.first + EPSILON)
-                                return { PrintBase::PrintValidationError::pveWrongSettings, format(_u8L("Layer height can't be greater than %s"), tuple.second) };
+                            if (layer_height > scale_to_layer_coord(tuple.first)) {
+                                return {PrintBase::PrintValidationError::pveWrongSettings,
+                                        format(_u8L("Layer height can't be greater than %s"), tuple.second)};
+                            }
                     }
                 }
             }
@@ -1062,7 +1520,7 @@ BoundingBox Print::total_bounding_box() const
     BoundingBox bb = this->bounding_box();
     
     // we need to offset the objects bounding box by at least half the perimeters extrusion width
-    Flow perimeter_flow = m_objects.front()->get_layer(0)->get_region(0)->flow(frPerimeter);
+    Flow perimeter_flow = m_objects.front()->layer(0).region(0).flow(frPerimeter);
     double extra = perimeter_flow.width/2;
     
     // consider support material
@@ -1080,7 +1538,7 @@ BoundingBox Print::total_bounding_box() const
         if (skirts == 0 && this->has_infinite_skirt()) skirts = 1;
         double max_skirt_width = 0;
         double max_skirt_spacing = 0;
-        for (unsigned int extruder_id : this->object_extruders()) {
+        for (extruder_index_t extruder_id : this->object_extruders()) {
             Flow   flow = this->skirt_flow(extruder_id);
             max_skirt_width = std::max(max_skirt_width, flow.width());
             max_skirt_spacing = std::max(max_skirt_spacing, flow.spacing());
@@ -1105,8 +1563,10 @@ BoundingBox Print::total_bounding_box() const
 }
 #endif
 
-Flow Print::brim_flow(size_t extruder_id, const PrintObjectConfig& brim_config) const
+Flow Print::brim_flow(extruder_index_t extruder_id, const PrintObjectConfig& brim_config) const
 {
+    if (extruder_id == EXTRUDER_ID_UNKNOWN || extruder_id < EXTRUDER_ID_UNKNOWN)
+        throw Slic3r::InvalidArgument("brim_flow requires a concrete extruder index");
     //use default region, but current object config.
     PrintRegionConfig tempConf = m_default_region_config;
     tempConf.parent = &brim_config;
@@ -1115,26 +1575,28 @@ Flow Print::brim_flow(size_t extruder_id, const PrintObjectConfig& brim_config) 
         *Flow::extrusion_width_option("brim", tempConf),
         *Flow::extrusion_spacing_option("brim", tempConf),
         (float)m_config.nozzle_diameter.get_at(extruder_id),
-        (float)get_min_first_layer_height(),
+        (float)unscaled(get_min_first_layer_height()),
         (extruder_id < m_config.nozzle_diameter.size()) ? brim_config.get_computed_value("filament_max_overlap", extruder_id) : 1
     );
 }
 
-Flow Print::skirt_flow(size_t extruder_id, bool first_layer/*=false*/) const
+Flow Print::skirt_flow(extruder_index_t extruder_id, bool first_layer/*=false*/) const
 {
+    if (extruder_id == EXTRUDER_ID_UNKNOWN || extruder_id < EXTRUDER_ID_UNKNOWN)
+        throw Slic3r::InvalidArgument("skirt_flow requires a concrete extruder index");
     if (m_objects.empty())
         throw Slic3r::InvalidArgument("skirt_first_layer_height() can't be called without PrintObjects");
 
     //get extruder used to compute first layer height
     double max_nozzle_diam = 0.f;
-    for (PrintObject* pobject : m_objects) {
+    for (const PrintObjectUPtr &pobject : m_objects) {
         PrintObject& object = *pobject;
-        std::set<uint16_t> object_extruders;
+        std::set<extruder_index_t> object_extruders;
         for (const PrintRegion& region : pobject->all_regions()) {
             PrintRegion::collect_object_printing_extruders(config(), object.config(), region.config(), object_extruders);
         }
         //get object first layer extruder diam
-        for (uint16_t extruder_id : object_extruders) {
+        for (extruder_index_t extruder_id : object_extruders) {
             double nozzle_diameter = config().nozzle_diameter.get_at(extruder_id);
             max_nozzle_diam = std::max(max_nozzle_diam, nozzle_diameter);
         }
@@ -1147,7 +1609,7 @@ Flow Print::skirt_flow(size_t extruder_id, bool first_layer/*=false*/) const
         *Flow::extrusion_width_option("skirt", m_default_region_config),
         *Flow::extrusion_spacing_option("skirt", m_default_region_config),
         (float)max_nozzle_diam,
-        (float)get_min_first_layer_height(),
+        (float)unscaled(get_min_first_layer_height()),
         1 // hard to say what extruder we have here(many) m_default_region_config.get_computed_value("filament_max_overlap", extruder -1),
     );
     
@@ -1155,7 +1617,7 @@ Flow Print::skirt_flow(size_t extruder_id, bool first_layer/*=false*/) const
 
 bool Print::has_support_material() const
 {
-    for (const PrintObject *object : m_objects)
+    for (const PrintObjectUPtr &object : m_objects)
         if (object->has_support_material()) 
             return true;
     return false;
@@ -1184,235 +1646,89 @@ class CheckOrientation : public ExtrusionVisitorRecursiveConst
 public:
     bool ccw;
     CheckOrientation(bool is_ccw) : ExtrusionVisitorRecursiveConst() {ccw = (is_ccw);}
-    void use(const ExtrusionLoop &loop) override {
-        assert(loop.is_counter_clockwise() == ccw);
+    void default_use(const ExtrusionEntity &entity) override {
+        if (!entity.is_leaf()) {
+            ExtrusionVisitorRecursiveConst::default_use(entity);
+            if (entity.is_loop()) {
+                Polygon polygon(entity.as_polyline().to_polyline().points);
+                assert(polygon.is_counter_clockwise() == ccw);
+            }
+        }
     }
 };
 #endif
 
-#ifdef _DEBUG
-    struct PointAssertVisitor : public ExtrusionVisitorRecursiveConst {
-        virtual void default_use(const ExtrusionEntity& entity) override {};
-        virtual void use(const ExtrusionPath &path) override {
-            for (size_t idx = 1; idx < path.size(); ++idx)
-                assert(!path.polyline.get_point(idx - 1).coincides_with_epsilon(path.polyline.get_point(idx)));
-        }
-        virtual void use(const ExtrusionLoop& loop) override {
-            Point last_pt = loop.last_point();
-            for (const ExtrusionPath &path : loop.paths) {
-                assert(path.polyline.size() >= 2);
-                assert(path.first_point() == last_pt);
-                for (size_t idx = 1; idx < path.size(); ++idx)
-                    assert(!path.polyline.get_point(idx - 1).coincides_with_epsilon(path.polyline.get_point(idx)));
-                last_pt = path.last_point();
-            }
-            assert(loop.paths.front().first_point() == loop.paths.back().last_point());
-        }
-    } ptvisitor;
-#endif
-// Slicing process, running at a background thread.
-void Print::process()
-{
+// Slice this owned print through the orchestrator and cache tool ordering for preview/export, updating status and timestamps; invalid empty shared ordering or slicing/allocation/cancellation failures propagate.
+void Print::process() {
     m_timestamp_last_change = std::time(0);
     name_tbb_thread_pool_threads_set_locale();
-    bool something_done = !is_step_done_unguarded(psSkirtBrim);
-    BOOST_LOG_TRIVIAL(info) << "Starting the slicing process." << log_memory_info();
+    BOOST_LOG_TRIVIAL(info) << "Starting the step pipeline slicing process." << log_memory_info();
     secondary_status_counter_reset();
-    Slic3r::parallel_for(size_t(0), m_objects.size(),
-        [this](const size_t idx) {
-            m_objects[idx]->make_perimeters();
-        }
-    );
-#ifdef _DEBUG
-    for (PrintObject* obj : m_objects)
-        for (Layer* lay : obj->layers())
-            for (LayerRegion* lr : lay->regions())
-                lr->perimeters().visit(ptvisitor);
-#endif
-    secondary_status_counter_reset();
-    Slic3r::parallel_for(size_t(0), m_objects.size(),
-        [this](const size_t idx) {
-            m_objects[idx]->infill();
-        }
-    );
-    secondary_status_counter_reset();
-    Slic3r::parallel_for(size_t(0), m_objects.size(),
-        [this](const size_t idx) {
-            m_objects[idx]->ironing();
-        }
-    );
 
-    // The following step writes to m_shared_regions, it should not run in parallel.
-    //FIXME: only run it when the support is needed.
-    secondary_status_counter_reset();
-    for (PrintObject *obj : m_objects)
-        obj->generate_support_spots();
-    // check data from previous step, format the error message(s) and send alert to ui
-    // this also has to be done sequentially.
-    alert_when_supports_needed();
-    
-    secondary_status_counter_reset();
-    Slic3r::parallel_for(size_t(0), m_objects.size(),
-        [this](const size_t idx) {
-            m_objects[idx]->generate_support_material();
-        }
-    );
-    secondary_status_counter_reset();
-    Slic3r::parallel_for(size_t(0), m_objects.size(),
-        [this](const size_t idx) {
-            PrintObject &obj = *m_objects[idx];
-            m_objects[idx]->estimate_curled_extrusions();
-        }
-    );
-    secondary_status_counter_reset();
-    Slic3r::parallel_for(size_t(0), m_objects.size(),
-        [this](const size_t idx) {
-            m_objects[idx]->calculate_overhanging_perimeters();
-        }
-    );
+    // Print::process() is the GUI and CLI entry point for preparing all slicing
+    // data. G-code export is now a separate Orchestrator pipeline phase because
+    // it needs the final output path and should only run when the user exports.
+    Orchestrator::instance().slice(*this);
 
-    if (this->set_started(psWipeTower)) {
-        m_wipe_tower_data.clear();
-        m_tool_ordering.clear();
-        if (this->has_wipe_tower()) {
-            this->set_status(printstep_2_percent[PrintStep::psWipeTower], _u8L("Generating wipe tower"));
-            this->_make_wipe_tower();
-        } else if (! this->config().complete_objects.value) {
-            // Initialize the tool ordering, so it could be used by the G-code preview slider for planning tool changes and filament switches.
-            m_tool_ordering = ToolOrdering(*this, -1, false);
-            if (m_tool_ordering.empty() || m_tool_ordering.last_extruder() == unsigned(-1))
-                throw Slic3r::SlicingError("The print is empty. The model is not printable with current print settings.");
+    // Preview ticks and the legacy exporter consume this ordering cache.
+    if (this->should_execute_step(STEP_WIPETOWER)) {
+        m_tool_orderings.clear();
+        bool is_separate_objects = print_by_object(config());
+        const ConfigOption *object_step = config().option("complete_objects_step");
+        const ConfigOption *islands = config().option("complete_islands");
+        if (object_step != nullptr && object_step->get_float() > 0 && islands != nullptr && islands->get_bool() && m_default_object_config.wipe_tower && m_objects.size() == 1) {
+            is_separate_objects = false;
         }
-        this->set_done(psWipeTower);
-    }
-    
-    secondary_status_counter_reset();
-    _make_skirt_brim();
-
-    if (this->has_wipe_tower()) {
-        // These values have to be updated here, not during wipe tower generation.
-        // When the wipe tower is moved/rotated, it is not regenerated.
-        m_wipe_tower_data.position = { m_config.wipe_tower_x, m_config.wipe_tower_y };
-        m_wipe_tower_data.rotation_angle = m_config.wipe_tower_rotation_angle;
-    }
-    auto conflictRes = ConflictChecker::find_inter_of_lines_in_diff_objs(objects(), m_wipe_tower_data);
-
-    m_conflict_result = conflictRes;
-    if (conflictRes.has_value())
-        BOOST_LOG_TRIVIAL(error) << boost::format("gcode path conflicts found between %1% and %2%") % conflictRes->_objName1 % conflictRes->_objName2;
-
-#ifdef _DEBUG
-    for (PrintObject* obj : m_objects)
-        for (Layer* lay : obj->layers())
-            for (LayerRegion* lr : lay->regions())
-                lr->perimeters().visit(ptvisitor);
-#endif
-    //simplify / make arc fitting
-    {
-        
-#if _DEBUG
-        class GetLoopsVisitor : public ExtrusionVisitorRecursive {
-        public:
-            using ExtrusionVisitorRecursive::use;
-            std::vector<ExtrusionLoop*> loops;
-            virtual void use(ExtrusionLoop& loop) override {
-                loops.push_back(&loop);
-            }
-        } get_loops;
-#endif
-        const bool spiral_mode = config().spiral_vase;
-        const bool enable_arc_fitting = config().arc_fitting.value != ArcFittingType::Disabled && !spiral_mode;
-        if (enable_arc_fitting) {
-            this->set_status(objectstep_2_percent[PrintObjectStep::posSimplifyPath], L("Creating arcs"));
-        } else {
-            this->set_status(objectstep_2_percent[PrintObjectStep::posSimplifyPath], L("Simplifying paths"));
-        }
-        secondary_status_counter_reset();
-        for (PrintObject* obj : m_objects) {
-            obj->simplify_extrusion_path();
-        }
-        //also simplify object skirt & brim
-        if (enable_arc_fitting && (!this->m_skirt.empty() || !this->m_brim.empty())) {
-            coordf_t scaled_resolution = scale_d(config().arc_fitting_resolution.get_abs_value(config().resolution.value));
-            if (scaled_resolution == 0) scaled_resolution = SCALED_EPSILON * 2 ;
-            const ConfigOptionFloatOrPercent& arc_fitting_tolerance = config().arc_fitting_tolerance;
-
-            this->set_status(0, L("Optimizing skirt & brim %s%%"), { std::to_string(0) }, PrintBase::SlicingStatus::SECONDARY_STATE);
-            std::atomic<int> atomic_count{ 0 };
-            GetPathsVisitor visitor;
-            this->m_skirt.visit(visitor);
-            this->m_brim.visit(visitor);
-#if _DEBUG
-            this->m_skirt.visit(get_loops);
-            for (auto loop : get_loops.loops) assert(loop->is_counter_clockwise());
-#endif
-            tbb::parallel_for(
-                tbb::blocked_range<size_t>(0, visitor.paths.size() + visitor.paths3D.size()),
-                [this, &visitor, scaled_resolution, &arc_fitting_tolerance, &atomic_count](const tbb::blocked_range<size_t>& range) {
-                    size_t path_idx = range.begin();
-                    for (; path_idx < range.end() && path_idx < visitor.paths.size(); ++path_idx) {
-                        visitor.paths[path_idx]->simplify(scaled_resolution, config().arc_fitting.value, scale_d(arc_fitting_tolerance.get_abs_value(visitor.paths[path_idx]->width())));
-                        int nb_items_done = (++atomic_count);
-                        this->set_status(int((nb_items_done * 100) / (visitor.paths.size() + visitor.paths3D.size())), L("Optimizing skirt & brim %s%%"), { std::to_string(int(100*nb_items_done / double(visitor.paths.size() + visitor.paths3D.size()))) }, PrintBase::SlicingStatus::SECONDARY_STATE);
-                    }
-                    for (; path_idx < range.end() && path_idx - visitor.paths.size() < visitor.paths3D.size(); ++path_idx) {
-                        visitor.paths3D[path_idx - visitor.paths.size()]->simplify(scaled_resolution, config().arc_fitting.value, scale_d(arc_fitting_tolerance.get_abs_value(visitor.paths[path_idx]->width())));
-                        int nb_items_done = (++atomic_count);
-                        this->set_status(int((nb_items_done * 100) / (visitor.paths.size() + visitor.paths3D.size())), L("Optimizing skirt & brim %s%%"), { std::to_string(int(100*nb_items_done / double(visitor.paths.size() + visitor.paths3D.size()))) }, PrintBase::SlicingStatus::SECONDARY_STATE);
-                    }
+        if (is_separate_objects) {
+            //throw new std::exception();
+            // FIXME: complete_objects_step: end extruder on each pass isn't computed correctly.
+            // TODO: add extruder-switch minimizing option.
+            // Order object instances for sequential print.
+            std::vector<const PrintInstance *> instances_ordering;
+            if (complete_objects_sort(config()) == cosObject)
+                instances_ordering = this->sort_object_instances_by_model_order();
+            else if (complete_objects_sort(config()) == cosZ)
+                instances_ordering = this->sort_object_instances_by_max_z();
+            else if (complete_objects_sort(config()) == cosY)
+                instances_ordering = this->sort_object_instances_by_max_y();
+            else if (complete_objects_sort(config()) == cosX)
+                instances_ordering = this->sort_object_instances_by_xy(true, false);
+            else if (complete_objects_sort(config()) == cosMaxX)
+                instances_ordering = this->sort_object_instances_by_xy(true, true);
+            else if (complete_objects_sort(config()) == cosMaxY)
+                instances_ordering = this->sort_object_instances_by_xy(false, true);
+            else if (complete_objects_sort(config()) == cosNearest)
+                instances_ordering = chain_print_object_instances(*this);
+            // Find the 1st printing object, find its tool ordering and the initial extruder ID.
+            extruder_index_t previous_final_extruder = EXTRUDER_ID_UNKNOWN;
+            for (auto it = instances_ordering.begin(); it != instances_ordering.end(); ++it) {
+                m_tool_orderings.emplace_back(*(*it)->print_object, previous_final_extruder);
+                // last_extruder == -1 => nothign to print, so skip
+                if (m_tool_orderings.back().last_extruder() != EXTRUDER_ID_UNKNOWN) {
+                    previous_final_extruder = m_tool_orderings.back().last_extruder();
                 }
-            );
-#if _DEBUG
-            get_loops.loops.clear();
-            this->m_skirt.visit(get_loops);
-            for (auto loop : get_loops.loops) {
-                assert(loop->is_counter_clockwise());
             }
-#endif
+        } else {
+            // Initialize the tool ordering, so it could be used by the G-code preview slider for planning tool
+            // changes and filament switches.
+            m_tool_orderings.emplace_back(*this, EXTRUDER_ID_UNKNOWN, /*prime_mmu*/ true /*false*/);
+            if (m_tool_orderings.empty() || m_tool_orderings.back().last_extruder() == EXTRUDER_ID_UNKNOWN)
+                throw Slic3r::SlicingError(
+                    "The print is empty. The model is not printable with current print settings.");
+
+            // add colorchange/pause/custom
+            m_tool_orderings.back().assign_custom_gcodes(*this);
+
         }
     }
     
-#if _DEBUG
-    for (PrintObject* obj : m_objects) {
-        for (auto &l : obj->m_layers) {
-            for (auto &reg : l->regions()) { LoopAssertVisitor lav; reg->perimeters().visit(lav); }
-        }
-    }
-#endif
+    secondary_status_counter_reset();
 
     m_timestamp_last_change = std::time(0);
-    BOOST_LOG_TRIVIAL(info) << "Slicing process finished." << log_memory_info();
-    //notify gui that the slicing/preview structs are ready to be drawed
-    if (something_done)
-        this->set_status(printstep_2_percent[PrintStep::psGCodeExport], L("Slicing done"), SlicingStatus::FlagBits::SLICING_ENDED);
+    BOOST_LOG_TRIVIAL(info) << "Step pipeline slicing process finished." << log_memory_info();
+    this->status().set(this->pipeline_progress().percent(), L("Slicing done"),
+                       SlicingStatus::FlagBits::SLICING_ENDED);
 }
-
-// G-code export process, running at a background thread.
-// The export_gcode may die for various reasons (fails to process output_filename_format,
-// write error into the G-code, cannot execute post-processing scripts).
-// It is up to the caller to show an error message.
-std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
-{
-    // output everything to a G-code file
-    // The following call may die if the output_filename_format template substitution fails.
-    std::string path = this->output_filepath(path_template);
-    if (!path.empty() && result == nullptr) {
-        // Only show the path if preview_data is not set -> running from command line.
-        this->set_status(printstep_2_percent[PrintStep::psGCodeExport], L("Exporting G-code to %s"), {path});
-    } else {
-        this->set_status(printstep_2_percent[PrintStep::psGCodeExport], L("Generating G-code"));
-    }
-
-    // Create GCode on heap, it has quite a lot of data.
-    std::unique_ptr<GCodeGenerator> gcode(new GCodeGenerator());
-    gcode->do_export(this, path.c_str(), result, thumbnail_cb);
-
-    if (m_conflict_result.has_value())
-        result->conflict_result = *m_conflict_result;
-
-    return path.c_str();
-}
-
 bool has_brim_patch(const PrintObject &obj, ModelVolumeType brim_type)
 {
     bool found = false;
@@ -1437,461 +1753,222 @@ bool has_brim_patch(const std::vector<PrintObject*> &objs_group, ModelVolumeType
     return found;
 }
 
-struct ExtrusionDirectionSetter : public ExtrusionVisitorRecursive {
-    using ExtrusionVisitorRecursive::use;
+struct ExtrusionDirectionSetter : public ExtrusionVisitor {
+    using ExtrusionVisitor::use;
     bool m_set_cw;
+    size_t m_deferred_contours = 0;
     ExtrusionDirectionSetter() : m_set_cw(true) {}
     ExtrusionDirectionSetter(bool set_cw) : m_set_cw(set_cw) {}
-    virtual void default_use(ExtrusionEntity& entity) override {};
-    virtual void use(ExtrusionLoop& loop) override {
-        if (loop.is_counter_clockwise() == m_set_cw ) {
-            loop.reverse();
-        }
+    virtual void default_use(ExtrusionEntity& entity) override {
+        const ExtrusionTreeTransforms::GenerationWindingResult result =
+            ExtrusionTreeTransforms::normalize_generation_winding(entity, m_set_cw);
+        m_deferred_contours += result.deferred_contours;
     }
 };
 
-void Print::_make_skirt_brim() {
-
-    if (this->set_started(psSkirtBrim)) {
-        this->set_status(printstep_2_percent[PrintStep::psSkirtBrim], L("Generating skirt and brim"));
-        m_skirt.clear();
-        m_skirt_first_layer.reset();
-        //const bool draft_shield = config().draft_shield != dsDisabled;
-
-        //first skirt. If it need the brim area, it will extrapolate it from config.
-        m_skirt_convex_hull.clear();
-        m_first_layer_convex_hull.points.clear();
-        for (PrintObject *obj : m_objects) {
-            obj->m_skirt.clear();
-            obj->m_skirt_first_layer.reset();
-        }
-        if (this->has_skirt()) {
-            this->set_status(printstep_2_percent[PrintStep::psSkirtBrim], L("Generating skirt"));
-            if (config().complete_objects && !config().complete_objects_one_skirt){
-                for (PrintObject *obj : m_objects) {
-                    //create a skirt "pattern" (one per object)
-                    const std::vector<PrintInstance> copies{ obj->instances() };
-                    obj->m_instances.clear();
-                    obj->m_instances.emplace_back();
-                    this->_make_skirt({ obj }, obj->m_skirt, obj->m_skirt_first_layer);
-                    obj->m_instances = copies;
-                    DEBUG_VISIT(obj->m_skirt, CheckOrientation(true))
-                    DEBUG_VISIT(obj->m_skirt, LoopAssertVisitor())
-                }
-            } else {
-                this->_make_skirt(m_objects, m_skirt, m_skirt_first_layer);
-                DEBUG_VISIT(m_skirt, CheckOrientation(true))
-                DEBUG_VISIT(m_skirt, LoopAssertVisitor())
-            }
-        }
-
-        //now brim
-        m_brim.clear();
-        //group object per brim settings
-        m_first_layer_convex_hull.points.clear();
-        std::vector<std::vector<PrintObject*>> obj_groups;
-        bool brim_per_object = false;
-        for (PrintObject *obj : m_objects) {
-            obj->m_brim.clear();
-            brim_per_object = brim_per_object || obj->config().brim_per_object.value;
-            bool added = false;
-            for (std::vector<PrintObject*> &obj_group : obj_groups) {
-                bool same_first_layer_extrusion_width = obj_group.front()->config().first_layer_extrusion_width.is_enabled() == obj->config().first_layer_extrusion_width.is_enabled();
-                if (same_first_layer_extrusion_width && obj_group.front()->config().first_layer_extrusion_width.is_enabled()){
-                    same_first_layer_extrusion_width = obj_group.front()->config().first_layer_extrusion_width.value == obj->config().first_layer_extrusion_width.value;
-                }
-                if (obj_group.front()->config().brim_ears.value == obj->config().brim_ears.value
-                    && obj_group.front()->config().brim_ears_max_angle.value == obj->config().brim_ears_max_angle.value
-                    && obj_group.front()->config().brim_ears_pattern.value == obj->config().brim_ears_pattern.value
-                    && obj_group.front()->config().brim_inside_holes.value == obj->config().brim_inside_holes.value
-                    && obj_group.front()->config().brim_per_object.value == obj->config().brim_per_object.value
-                    && obj_group.front()->config().brim_separation.value == obj->config().brim_separation.value
-                    && obj_group.front()->config().brim_width.value == obj->config().brim_width.value
-                    && obj_group.front()->config().brim_width_interior.value == obj->config().brim_width_interior.value
-                    && same_first_layer_extrusion_width) {
-                    added = true;
-                    obj_group.push_back(obj);
-                }
-            }
-            if (!added) {
-                obj_groups.emplace_back();
-                obj_groups.back().push_back(obj);
-            }
-        }
-        ExPolygons brim_area;
-        //get the objects areas, to not print brim on it (if needed)
-        if (obj_groups.size() > 1 || brim_per_object || 
-            (!obj_groups.empty() && (has_brim_patch(obj_groups.front(), ModelVolumeType::BRIM_PATCH) || has_brim_patch(obj_groups.front(), ModelVolumeType::BRIM_NEGATIVE)))) {
-            for (std::vector<PrintObject *> &obj_group : obj_groups) {
-                for (const PrintObject *object : obj_group) {
-                    if (!object->m_layers.empty()) {
-                        for (const PrintInstance &pt : object->m_instances) {
-                            size_t first_idx = brim_area.size();
-                            brim_area.insert(brim_area.end(),
-                                             object->m_layers.front()->lslices().begin(),
-                                             object->m_layers.front()->lslices().end());
-                            for (size_t i = first_idx; i < brim_area.size(); i++) {
-                                brim_area[i].translate(pt.shift.x(), pt.shift.y());
-                            }
-                        }
-                    }
-                    if (has_brim_patch(*object, ModelVolumeType::BRIM_NEGATIVE)) {
-                        for(Polygon &poly : object->get_brim_patch(ModelVolumeType::BRIM_NEGATIVE)){
-                            brim_area.push_back(ExPolygon(std::move(poly)));
-                        }
-                    }
-                }
-            }
-        }
-        //print brim per brim region
-        for (std::vector<PrintObject*> &obj_group : obj_groups) {
-            const PrintObjectConfig &brim_config = obj_group.front()->config();
-            if (brim_config.brim_width > 0 || brim_config.brim_width_interior > 0 || has_brim_patch(obj_group, ModelVolumeType::BRIM_PATCH)) {
-                this->set_status(printstep_2_percent[PrintStep::psSkirtBrim] + 2, L("Generating brim"));
-                if (brim_config.brim_per_object) {
-                    for (PrintObject *obj : obj_group) {
-                        //get flow
-                        std::set<uint16_t> set_extruders = this->object_extruders(PrintObjectPtrs{ obj });
-                        append(set_extruders, this->support_material_extruders());
-                        Flow        flow = this->brim_flow(set_extruders.empty() ? get_print_region(0).config().perimeter_extruder - 1 : *set_extruders.begin(), obj->config());
-                        //if complete objects
-                        if (config().complete_objects || config().parallel_objects_step.value > 0) {
-                            //don't consider other objects/instances, as they aren't colliding.
-                            brim_area.clear();
-                            const std::vector<PrintInstance> copies = obj->instances();
-                            obj->m_instances.clear();
-                            obj->m_instances.emplace_back();
-                            //create a brim "pattern" (one per object)
-                            if (brim_config.brim_width > 0) {
-                                if (brim_config.brim_ears)
-                                    make_brim_ears(*this, flow, { obj }, brim_area, obj->m_brim);
-                                else
-                                    make_brim(*this, flow, { obj }, brim_area, obj->m_brim);
-                            }
-                            if (brim_config.brim_width_interior > 0) {
-                                make_brim_interior(*this, flow, { obj }, brim_area, obj->m_brim);
-                            }
-                            make_brim_patch(*this, flow, obj->get_brim_patch(ModelVolumeType::BRIM_PATCH), brim_area, obj->m_brim);
-                            obj->m_instances = copies;
-                        } else {
-                            brim_area = union_ex(brim_area);
-                            // create a brim per instance
-                            const std::vector<PrintInstance> copies = obj->instances();
-                            for (const PrintInstance& instance : copies) {
-                                obj->m_instances.clear();
-                                obj->m_instances.push_back(instance);
-                                ExtrusionEntityCollection entity_brim;
-                                if (brim_config.brim_width > 0) {
-                                    if (brim_config.brim_ears)
-                                        make_brim_ears(*this, flow, { obj }, brim_area, entity_brim);
-                                    else
-                                        make_brim(*this, flow, { obj }, brim_area, entity_brim);
-                                }
-                                if (brim_config.brim_width_interior > 0) {
-                                    make_brim_interior(*this, flow, { obj }, brim_area, entity_brim);
-                                }
-                                make_brim_patch(*this, flow, obj->get_brim_patch(ModelVolumeType::BRIM_PATCH), brim_area, entity_brim);
-                                obj->m_brim.append(std::move(entity_brim));
-                            }
-                            obj->m_instances = copies;
-                        }
-                    }
-                } else {
-                    brim_area = union_ex(brim_area);
-                    //get the first extruder in the list for these objects... replicating gcode generation
-                    std::set<uint16_t> set_extruders = this->object_extruders(m_objects);
-                    append(set_extruders, this->support_material_extruders());
-                    Flow        flow = this->brim_flow(set_extruders.empty() ? get_print_region(0).config().perimeter_extruder - 1 : *set_extruders.begin(), m_default_object_config);
-                    if (brim_config.brim_ears)
-                        make_brim_ears(*this, flow, obj_group, brim_area, m_brim);
-                    else
-                        make_brim(*this, flow, obj_group, brim_area, m_brim);
-                    DEBUG_VISIT(m_brim, LoopAssertVisitor())
-                    if (brim_config.brim_width_interior > 0)
-                        make_brim_interior(*this, flow, obj_group, brim_area, m_brim);
-                    // create patch brim per instance
-                    for (PrintObject *obj : obj_group) {
-                        // create a brim per instance
-                        for (const PrintInstance &instance : obj->instances()) {
-                            ExtrusionEntityCollection entity_brim;
-                            make_brim_patch(*this, flow, obj->get_brim_patch(ModelVolumeType::BRIM_PATCH, &instance), brim_area, entity_brim);
-                            obj->m_brim.append(std::move(entity_brim));
-                        }
-                    }
-                    DEBUG_VISIT(m_brim, LoopAssertVisitor())
-                }
-            }
-        }
-        // store brim hull (used for make_skirt... that is made before)
-        // m_first_layer_convex_hull is used to set the 'first_layer_print_min' placeholder in gcode macros
-        append(m_first_layer_convex_hull.points, to_points(brim_area));
-        this->finalize_first_layer_convex_hull();
-
-        // everything should be extruded ccw, so only chajnge dir if cw is requested
-        if (this->m_default_region_config.perimeter_direction.value == pdCW_CCW ||
-            this->m_default_region_config.perimeter_direction.value == pdCW_CW) {
-            ExtrusionDirectionSetter visitor(true);
-            this->m_skirt.visit(visitor);
-            if (m_skirt_first_layer) {
-                this->m_skirt_first_layer->visit(visitor);
-            }
-            this->m_brim.visit(visitor);
-        }
-        for (PrintObject *object : m_objects) {
-            const PrintRegionConfig &region_config = object->default_region_config(this->m_default_region_config);
-            if (region_config.perimeter_direction.value == pdCW_CCW ||
-                region_config.perimeter_direction.value == pdCW_CW) {
-                ExtrusionDirectionSetter visitor(true);
-                // using firend privilege. If you remove it, just create & call a printobject function.
-                object->m_skirt.visit(visitor);
-                if (object->m_skirt_first_layer) {
-                    object->m_skirt_first_layer->visit(visitor);
-                }
-            }
-                // only global setting is useful for brim
-            if (this->m_default_region_config.perimeter_direction.value == pdCW_CCW ||
-                this->m_default_region_config.perimeter_direction.value == pdCW_CW) {
-                ExtrusionDirectionSetter visitor(true);
-                object->m_brim.visit(visitor);
-            }
-        }
-
-        // Brim depends on skirt (brim lines are trimmed by the skirt lines), therefore if
-        // the skirt gets invalidated, brim gets invalidated as well and the following line is called.
-        this->set_done(psSkirtBrim);
-    }
-
-}
-
-void Print::_make_skirt(const PrintObjectPtrs &objects, ExtrusionEntityCollection &out, std::optional<ExtrusionEntityCollection>& out_first_layer)
+void ApiInternal::PrintAccess::clear_brim(Print &print)
 {
-    assert(out.empty());
-    // First off we need to decide how tall the skirt must be.
-    // The skirt_height option from config is expressed in layers, but our
-    // object might have different layer heights, so we need to find the print_z
-    // of the highest layer involved.
-    // Note that unless has_infinite_skirt() == true
-    // the actual skirt might not reach this $skirt_height_z value since the print
-    // order of objects on each layer is not guaranteed and will not generally
-    // include the thickest object first. It is just guaranteed that a skirt is
-    // prepended to the first 'n' layers (with 'n' = skirt_height).
-    // $skirt_height_z in this case is the highest possible skirt height for safety.
-    coordf_t skirt_height_z = 0.;
-    for (const PrintObject *object : objects) {
-        size_t skirt_layers = this->has_infinite_skirt() ?
-            object->layer_count() : 
-            std::min(size_t(m_config.skirt_height.value), object->layer_count());
-        skirt_height_z = std::max(skirt_height_z, object->m_layers[skirt_layers-1]->print_z);
-    }
-    // Collect points from all layers contained in skirt height.
-    Points points;
-    for (const PrintObject *object : objects) {
-        Points object_points;
-        // Get object layers up to skirt_height_z.
-        for (const Layer *layer : object->m_layers) {
-            if (layer->print_z > skirt_height_z)
-                break;
-            for (const ExPolygon &expoly : layer->lslices())
-                // Collect the outer contour points only, ignore holes for the calculation of the convex hull.
-                append(object_points, expoly.contour.points);
-        }
-        // simplify
-        object_points = Slic3r::Geometry::convex_hull(object_points).points;
-        // Get support layers up to skirt_height_z.
-        for (const SupportLayer *layer : object->support_layers()) {
-            if (layer->print_z > skirt_height_z)
-                break;
-            for (const ExPolygon &expoly : layer->support_islands)
-                append(object_points, expoly.contour.points);
-            // simplify
-            object_points = Slic3r::Geometry::convex_hull(object_points).points;
-        }
-        // if brim, it superseed object & support for first layer
-        if (config().skirt_distance_from_brim) {
-            // get first layer support
-            if (!object->support_layers().empty() && object->support_layers().front()->print_z == object->m_layers[0]->print_z) {
-                Points support_points;
-                for (const ExPolygon &expoly : object->support_layers().front()->support_islands)
-                    append(support_points, expoly.contour.points);
-                const Polygon hull_support = Slic3r::Geometry::convex_hull(support_points);
-                for (const Polygon& poly : offset(hull_support, scale_(object->config().brim_width)))
-                    append(object_points, poly.points);
-            }
-            // get object
-            for (const ExPolygon& expoly : object->m_layers[0]->lslices())
-                for (const Polygon& poly : offset(expoly.contour, scale_(object->config().brim_width)))
-                    append(object_points, poly.points);
-            // get brim patchs
-            if (has_brim_patch(*object, ModelVolumeType::BRIM_PATCH)) {
-                assert(!object->instances().empty());
-                for (Polygon &poly : object->get_brim_patch(ModelVolumeType::BRIM_PATCH, &object->instances().front())) {
-                    // remove shift
-                    for (Point &pt : poly.points)
-                        pt -= object->instances().front().shift;
-                    append(object_points, poly.points);
-                }
-            }
-        }
-        // simplify
-        Polygon polygon = Slic3r::Geometry::convex_hull(object_points);
-        coord_t scaled_resolution_internal_coarse = std::min(std::max(SCALED_EPSILON * 10,
-                                                                      scale_t(this->config().resolution_internal)),
-                                                             this->skirt_flow(0).scaled_width());
-        if (!ensure_valid(polygon, scaled_resolution_internal_coarse)) {
-            assert(false);
-            return;
-        }
-        object_points = polygon.points;
-        // Repeat points for each object copy.
-        for (const PrintInstance &instance : object->instances()) {
-            Points copy_points = object_points;
-            for (Point &pt : copy_points)
-                pt += instance.shift;
-            append(points, copy_points);
-        }
-    }
-
-    // Include the wipe tower.
-    append(points, this->first_layer_wipe_tower_corners());
-
-    // Unless draft shield is enabled, include all brims as well.
-    if (config().draft_shield.value == dsDisabled)
-        append(points, m_first_layer_convex_hull.points);
-
-    if (points.size() < 3)
-        // At least three points required for a convex hull.
-        return;
-    
-    this->throw_if_canceled();
-    Polygon convex_hull = Slic3r::Geometry::convex_hull(points);
-    
-    // Skirt may be printed on several layers, having distinct layer heights,
-    // but loops must be aligned so can't vary width/spacing
-    
-    std::vector<size_t> extruders;
-    std::vector<double> extruders_e_per_mm;
-    {
-        std::set<uint16_t> set_extruders = this->object_extruders(objects);
-        append(set_extruders, this->support_material_extruders());
-        extruders.reserve(set_extruders.size());
-        extruders_e_per_mm.reserve(set_extruders.size());
-        for (unsigned int extruder_id : set_extruders) {
-            Flow   flow = this->skirt_flow(extruder_id);
-            double mm3_per_mm = flow.mm3_per_mm();
-            extruders.push_back(extruder_id);
-            extruders_e_per_mm.push_back(Extruder((unsigned int)extruder_id, m_config).e_per_mm(mm3_per_mm));
-        }
-    }
-
-    // Number of skirt loops per skirt layer.
-    size_t n_skirts = m_config.skirts.value;
-    size_t n_skirts_first_layer = n_skirts + m_config.skirt_brim.value;
-    if (this->has_infinite_skirt() && n_skirts == 0)
-        n_skirts = 1;
-    if (m_config.skirt_brim.value > 0)
-        out_first_layer.emplace();
-    // Initial offset of the brim inner edge from the object (possible with a support & raft).
-    // The skirt will touch the brim if the brim is extruded.
-    float distance = float(scale_(m_config.skirt_distance.value) - this->skirt_flow(extruders[extruders.size() - 1]).spacing() / 2.);
-
-
-    size_t lines_per_extruder = (n_skirts + extruders.size() - 1) / extruders.size();
-    size_t current_lines_per_extruder = n_skirts - lines_per_extruder * (extruders.size() - 1);
-
-    // Draw outlines from outside to inside.
-    // Loop while we have less skirts than required or any extruder hasn't reached the min length if any.
-    std::vector<coordf_t> extruded_length(extruders.size(), 0.);
-    for (size_t i = std::max(n_skirts, n_skirts_first_layer), extruder_idx = 0, nb_skirts = 1; i > 0; -- i) {
-        bool first_layer_only = i <= (n_skirts_first_layer - n_skirts);
-        Flow   flow = this->skirt_flow(extruders[extruders.size() - (1+ extruder_idx)]);
-        float  spacing = flow.spacing();
-        double mm3_per_mm = flow.mm3_per_mm();
-        this->throw_if_canceled();
-        // Offset the skirt outside.
-        distance += float(scale_(spacing/2));
-        // Generate the skirt centerline.
-        Polygon loop;
-        {
-            Polygons loops = offset(convex_hull, distance, ClipperLib::jtRound, float(flow.scaled_width() / 10));
-            //make sure the skirt is simple enough
-            Geometry::simplify_polygons(loops, flow.scaled_width() / 10, &loops);
-			if (loops.empty())
-				break;
-            assert(loops.size() == 1);
-			loop = loops.front();
-        }
-        distance += float(scale_(spacing / 2));
-        // Extrude the skirt loop.
-        ExtrusionLoop eloop(elrSkirt);
-        eloop.paths.emplace_back(
-            ExtrusionAttributes{
-                ExtrusionRole::Skirt,
-                ExtrusionFlow{
-                    float(mm3_per_mm),        // this will be overridden at G-code export time
-                    flow.width(),
-                    float(get_min_first_layer_height()) // this will be overridden at G-code export time
-                }
-            },
-            false
-        );
-        eloop.paths.back().polyline = loop.split_at_first_point();
-        //we make it counter-clowkwise, as loop aren't reversed
-        //eloop.make_clockwise();
-        if(eloop.is_clockwise())
-            eloop.reverse();
-        if(!first_layer_only)
-            out.append(eloop);
-        if(out_first_layer)
-            out_first_layer->append(eloop);
-        if (m_config.min_skirt_length.value > 0 && !first_layer_only) {
-            // The skirt length is limited. Sum the total amount of filament length extruded, in mm.
-            extruded_length[extruder_idx] += unscale<double>(loop.length()) * extruders_e_per_mm[extruder_idx];
-            if (extruded_length[extruder_idx] < m_config.min_skirt_length.value) {
-                // Not extruded enough yet with the current extruder. Add another loop.
-                if (i == 1 && extruded_length[extruder_idx] > 0)
-                    ++ i;
-            } else {
-                assert(extruded_length[extruder_idx] >= m_config.min_skirt_length.value);
-                // Enough extruded with the current extruder. Extrude with the next one,
-                // until the prescribed number of skirt loops is extruded.
-                if (extruder_idx + 1 < extruders.size()) {
-                    if (nb_skirts < current_lines_per_extruder) {
-                        nb_skirts++;
-                    } else {
-                        current_lines_per_extruder = lines_per_extruder;
-                        nb_skirts = 1;
-                        ++extruder_idx;
-                    }
-                }
-            }
-        } else {
-            // The skirt lenght is not limited, extrude the skirt with the 1st extruder only.
-        }
-    }
-    DEBUG_VISIT(out, CheckOrientation(true))
-    // Brims were generated inside out, reverse to print the outmost contour first.
-    out.reverse();
-    if (out_first_layer)
-        out_first_layer->reverse();
-    DEBUG_VISIT(out, CheckOrientation(true))
-
-    // Remember the outer edge of the last skirt line extruded as m_skirt_convex_hull.
-    for (Polygon &poly : offset(convex_hull, distance + 0.5f * float(this->skirt_flow(extruders[extruders.size() - 1]).scaled_spacing()), ClipperLib::jtRound, float(scale_(0.1))))
-        append(m_skirt_convex_hull, std::move(poly.points));
+    PrintObject *auxiliary_object = const_cast<PrintObject *>(print.auxiliary_object());
+    if (auxiliary_object != nullptr)
+        remove_auxiliary_layers(*auxiliary_object, layer_is_brim_adhesion);
+    for (PrintObjectUPtr &object : print.m_objects)
+        ApiInternal::PrintObjectAccess::clear_brim_auxiliary_layers(*object);
 }
 
+void ApiInternal::PrintAccess::clear_skirt(Print &print)
+{
+    PrintObject *auxiliary_object = const_cast<PrintObject *>(print.auxiliary_object());
+    if (auxiliary_object != nullptr)
+        remove_auxiliary_layers(*auxiliary_object, layer_is_any_skirt_adhesion);
+    for (PrintObjectUPtr &object : print.m_objects)
+        ApiInternal::PrintObjectAccess::clear_skirt_auxiliary_layers(*object);
+}
 
+void ApiInternal::PrintAccess::normalize_skirt_brim_direction(Print &print)
+{
+    /*
+    Skirt/brim output is stored in auxiliary layers. Normalize every tagged
+    layer after plugins finish so each generator does not have to duplicate the
+    perimeter-direction rule.
+    */
+    if (print.m_default_region_config.perimeter_direction.value == pdCW_CCW ||
+        print.m_default_region_config.perimeter_direction.value == pdCW_CW) {
+        ExtrusionDirectionSetter visitor(true);
+        PrintObject *auxiliary_object = const_cast<PrintObject *>(print.auxiliary_object());
+        if (auxiliary_object != nullptr)
+            visit_matching_auxiliary_layer_extrusions(*auxiliary_object, layer_is_any_adhesion, visitor);
+        for (PrintObjectUPtr &object : print.m_objects)
+            visit_matching_auxiliary_layer_extrusions(*object, layer_is_any_adhesion, visitor);
+        if (visitor.m_deferred_contours != 0)
+            BOOST_LOG_TRIVIAL(warning) << "Adhesion winding left " << visitor.m_deferred_contours
+                << " contour(s) unchanged: fragmented event phases require an explicit winding contract.";
+    }
+}
+
+void ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(Print &print)
+{
+    using Levels = std::map<coord_t, std::vector<Layer *>>;
+    using ObjectStacks = std::map<std::optional<uint32_t>, Levels>;
+    std::vector<ObjectStacks> stacks;
+    std::vector<Layer *> to_detach;
+
+    // Collect and validate every stack first so an invalid layer cannot leave the graph partly rebuilt.
+    const auto collect = [&](PrintObject &object, bool is_global) {
+        ObjectStacks object_stacks;
+        for (Layer &layer : object.auxiliary_layers()) {
+            if (layer.get_property<LayerSupportProperty>() != nullptr)
+                continue;
+            to_detach.push_back(&layer);
+            if (!layer_is_normal_skirt_adhesion(layer))
+                continue;
+            std::optional<uint32_t> owner_index;
+            if (!is_global)
+                if (const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>()) {
+                    if (owner->object_instance_idx >= object.instances().size())
+                        throw std::out_of_range("Auxiliary layer owner instance index is outside the Object.");
+                    owner_index = owner->object_instance_idx;
+                }
+            if (layer.lslices().size() != layer.islands().size())
+                throw std::runtime_error("Normal skirt layer slices and islands are out of sync.");
+            object_stacks[owner_index][layer.scaled_print_z()].push_back(&layer);
+        }
+        if (!object_stacks.empty())
+            stacks.push_back(std::move(object_stacks));
+    };
+    if (print.m_auxiliary_object != nullptr)
+        collect(*print.m_auxiliary_object, true);
+    for (const PrintObjectUPtr &object : print.m_objects)
+        collect(*object, false);
+
+    // A non-support layer whose skirt tag was removed can still have links to clear.
+    for (Layer *layer : to_detach)
+        layer->detach_overlap_links();
+    for (const ObjectStacks &object_stacks : stacks)
+        for (const auto &[owner, levels] : object_stacks)
+            for (Levels::const_iterator prev = levels.begin(), curr = std::next(prev); curr != levels.end(); prev = curr++)
+                link_skirt_level_pair(prev->second, curr->second);
+}
+
+namespace {
+
+void link_skirt_level_pair(const std::vector<Layer *> &below, const std::vector<Layer *> &above)
+{
+    // While building, one direction may exist without its reciprocal, so clear both sides directly.
+    // Scope guard for the two layer lists of one Z pair.
+    // If destroyed before committed is set, it clears overlaps_above on below and overlaps_below on above without allocating or following link pointers.
+    struct PairLinks {
+        const std::vector<Layer *> &below;
+        const std::vector<Layer *> &above;
+        bool committed = false;
+
+        // Clear the unfinished directions on unwind without allocating or following pointers.
+        ~PairLinks() noexcept
+        {
+            if (committed)
+                return;
+            for (Layer *layer : below)
+                for (LayerSliceIsland &island : layer->islands())
+                    island.overlaps_above.clear();
+            for (Layer *layer : above)
+                for (LayerSliceIsland &island : layer->islands())
+                    island.overlaps_below.clear();
+        }
+    } links{below, above};
+    if (below.size() == 1 && above.size() == 1) {
+        Layer::build_up_down_graph(*below.front(), *above.front());
+        links.committed = true;
+        return;
+    }
+
+    using Links = std::vector<LayerSliceIsland::Link>;
+    using LayerLinks = std::vector<Links>;
+    const auto collect = [](Links &accumulated, Links &pair) {
+        accumulated.insert(accumulated.end(), pair.begin(), pair.end());
+        pair.clear();
+    };
+    const auto publish = [](Links &destination, Links &accumulated) {
+        std::sort(accumulated.begin(), accumulated.end(),
+            [](const LayerSliceIsland::Link &a, const LayerSliceIsland::Link &b) {
+                return uint64_t(a.to) < uint64_t(b.to);
+            });
+        destination = std::move(accumulated);
+    };
+
+    // Move each pair's links out of the islands into local accumulators before the next pair runs.
+    // Write the combined links back only after all pairs have been built.
+    std::vector<LayerLinks> accum_above(below.size()), accum_below(above.size());
+    for (size_t b = 0; b < below.size(); ++b)
+        accum_above[b].resize(below[b]->islands().size());
+    for (size_t a = 0; a < above.size(); ++a)
+        accum_below[a].resize(above[a]->islands().size());
+    for (size_t b = 0; b < below.size(); ++b)
+        for (size_t a = 0; a < above.size(); ++a) {
+            Layer::build_up_down_graph(*below[b], *above[a]);
+            for (size_t i = 0; i < accum_above[b].size(); ++i)
+                collect(accum_above[b][i], below[b]->island(i).overlaps_above);
+            for (size_t i = 0; i < accum_below[a].size(); ++i)
+                collect(accum_below[a][i], above[a]->island(i).overlaps_below);
+        }
+    for (size_t b = 0; b < below.size(); ++b)
+        for (size_t i = 0; i < accum_above[b].size(); ++i)
+            publish(below[b]->island(i).overlaps_above, accum_above[b][i]);
+    for (size_t a = 0; a < above.size(); ++a)
+        for (size_t i = 0; i < accum_below[a].size(); ++i)
+            publish(above[a]->island(i).overlaps_below, accum_below[a][i]);
+    links.committed = true;
+}
+
+} // namespace
+
+void ApiInternal::PrintAccess::rebuild_first_layer_convex_hull_after_skirt_brim(Print &print)
+{
+    /*
+    The hull is a print-level safety envelope used by bed-leveling, placeholders
+    and wipe/purge placement. Build it from the stable final geometry: first
+    layer islands plus physical auxiliary-layer slices published by brim/skirt
+    plugins. Those auxiliary slices are extrusion coverage, so the hull includes
+    path width instead of only centerline points.
+    */
+    print.m_first_layer_convex_hull.points.clear();
+    for (Polygon &polygon : print.first_layer_islands())
+        append(print.m_first_layer_convex_hull.points, std::move(polygon.points));
+
+    const PrintObject *auxiliary_object = print.auxiliary_object();
+    if (auxiliary_object != nullptr)
+        for (const Layer &layer : auxiliary_object->auxiliary_layers())
+            if (layer_is_any_adhesion(layer))
+                append_auxiliary_layer_points(layer, print.m_first_layer_convex_hull.points);
+    for (PrintObjectUPtr &object : print.m_objects)
+        append_matching_auxiliary_layer_points(*object, layer_is_any_adhesion, print.m_first_layer_convex_hull.points);
+
+    print.finalize_first_layer_convex_hull();
+}
 
 Polygons Print::first_layer_islands() const
 {
     Polygons islands;
-    for (PrintObject *object : m_objects) {
+    for (const PrintObjectUPtr &object : m_objects) {
         Polygons object_islands;
         for (const ExPolygon &expoly : object->m_layers.front()->lslices())
             object_islands.push_back(expoly.contour);
-        if (! object->support_layers().empty())
-            //was polygons_covered_by_spacing, but is it really important?
-            object->support_layers().front()->support_fills.polygons_covered_by_width(object_islands, float(SCALED_EPSILON));
+        for (const Layer &support_layer : object->auxiliary_layers()) {
+            if (support_layer.get_property<LayerSupportProperty>() == nullptr)
+                continue;
+            // was polygons_covered_by_spacing, but is it really important?
+            for (const LayerSliceIsland &island : support_layer.islands()) {
+                for (const LayerRegionIsland &region_island : island.regions_islands()) {
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                               region_island.extrusion(LayerRegionIsland::SUPPORT)
+                                   .polygons_covered_by_width(object_islands, float(SCALED_EPSILON));
+                    }
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                               region_island.extrusion(LayerRegionIsland::SUPPORT_INTERFACE)
+                                   .polygons_covered_by_width(object_islands, float(SCALED_EPSILON));
+                    }
+                }
+            }
+            break;
+        }
         islands.reserve(islands.size() + object_islands.size() * object->instances().size());
         for (const PrintInstance &instance : object->instances())
             for (Polygon &poly : object_islands) {
@@ -1902,38 +1979,16 @@ Polygons Print::first_layer_islands() const
     return islands;
 }
 
+// Copy scaled generic tower corners from borrowed settings/instances; no generated wipe data is read, ownership stays with the Print, and allocation failures propagate.
 Points Print::first_layer_wipe_tower_corners() const
 {
-    Points pts_scaled;
-
-    if (has_wipe_tower() && ! m_wipe_tower_data.tool_changes.empty()) {
-        double width = m_config.wipe_tower_width + 2*m_wipe_tower_data.brim_width;
-        double depth = m_wipe_tower_data.depth + 2*m_wipe_tower_data.brim_width;
-        Vec2d pt0(-m_wipe_tower_data.brim_width, -m_wipe_tower_data.brim_width);
-        
-        // First the corners.
-        std::vector<Vec2d> pts = { pt0,
-                                   Vec2d(pt0.x()+width, pt0.y()),
-                                   Vec2d(pt0.x()+width, pt0.y()+depth),
-                                   Vec2d(pt0.x(),pt0.y()+depth)
-                                 };
-
-        // Now the stabilization cone.
-        Vec2d center = (pts[0] + pts[2])/2.;
-        const auto [cone_R, cone_x_scale] = WipeTower::get_wipe_tower_cone_base(m_config.wipe_tower_width, m_wipe_tower_data.height, m_wipe_tower_data.depth, m_config.wipe_tower_cone_angle);
-        double r = cone_R + m_wipe_tower_data.brim_width;
-        for (double alpha = 0.; alpha<2*M_PI; alpha += M_PI/20.)
-            pts.emplace_back(center + r*Vec2d(std::cos(alpha)/cone_x_scale, std::sin(alpha)));
-
-        for (Vec2d& pt : pts) {
-            pt = Eigen::Rotation2Dd(Geometry::deg2rad(m_config.wipe_tower_rotation_angle.value)) * pt;
-            pt += Vec2d(m_config.wipe_tower_x.value, m_config.wipe_tower_y.value);
-            pts_scaled.emplace_back(Point(scale_(pt.x()), scale_(pt.y())));
-        }
-    }
-    return pts_scaled;
+    Points points;
+    for (const WipeTowerFootprint &tower : wipe_tower_footprints(*this))
+        append(points, tower.polygon.points);
+    return points;
 }
 
+// Append skirt coverage or first-layer islands to the owned cached hull, then replace it with their scaled convex hull; omit config-only towers and propagate allocation failures.
 void Print::finalize_first_layer_convex_hull()
 {
     append(m_first_layer_convex_hull.points, m_skirt_convex_hull);
@@ -1942,384 +1997,53 @@ void Print::finalize_first_layer_convex_hull()
         for (Polygon &poly : this->first_layer_islands())
             append(m_first_layer_convex_hull.points, std::move(poly.points));
     }
-    append(m_first_layer_convex_hull.points, this->first_layer_wipe_tower_corners());
     m_first_layer_convex_hull = Geometry::convex_hull(m_first_layer_convex_hull.points);
 }
 
-void Print::alert_when_supports_needed()
+// Copy the cached scaled hull and current config-only tower corners into an owned export envelope; leave slicing state and borrowed source ownership unchanged, and propagate allocation failures.
+Polygon Print::first_layer_convex_hull_with_wipe_towers() const
 {
-    if (this->set_started(psAlertWhenSupportsNeeded)) {
-        BOOST_LOG_TRIVIAL(debug) << "psAlertWhenSupportsNeeded - start";
-        set_status(printstep_2_percent[PrintStep::psAlertWhenSupportsNeeded], L("Alert if supports needed"));
-
-        auto issue_to_alert_message = [](SupportSpotsGenerator::SupportPointCause cause, bool critical) {
-            std::string message;
-            switch (cause) {
-            //TRN Alert when support is needed. Describes that the model has long bridging extrusions which may print badly 
-            case SupportSpotsGenerator::SupportPointCause::LongBridge: message = _u8L("Long bridging extrusions"); break;
-            //TRN Alert when support is needed. Describes bridge anchors/turns in the air, which will definitely print badly
-            case SupportSpotsGenerator::SupportPointCause::FloatingBridgeAnchor: message = _u8L("Floating bridge anchors"); break;
-            case SupportSpotsGenerator::SupportPointCause::FloatingExtrusion:
-                if (critical) {
-                     //TRN Alert when support is needed. Describes that the print has large overhang area which will print badly or not print at all.
-                    message = _u8L("Collapsing overhang");
-                } else {
-                    //TRN Alert when support is needed. Describes extrusions that are not supported enough and come out curled or loose.
-                    message = _u8L("Loose extrusions");
-                }
-                break;
-            //TRN Alert when support is needed. Describes that the print has low bed adhesion and may became loose.
-            case SupportSpotsGenerator::SupportPointCause::SeparationFromBed: message = _u8L("Low bed adhesion"); break;
-            //TRN Alert when support is needed. Describes that the object has part that is not connected to the bed and will not print at all without supports.
-            case SupportSpotsGenerator::SupportPointCause::UnstableFloatingPart: message = _u8L("Floating object part"); break;
-            //TRN Alert when support is needed. Describes that the object has thin part that may brake during printing 
-            case SupportSpotsGenerator::SupportPointCause::WeakObjectPart: message = _u8L("Thin fragile part"); break;
-            }
-
-            return message;
-        };
-
-        // TRN this translation rule is used to translate lists of uknown size on single line. The first argument is element of the list,
-        // the second argument may be element or rest of the list. For most languages, this does not need translation, but some use different 
-        // separator than comma and some use blank space in front of the separator.
-        auto single_line_list_rule = L("%1%, %2%");
-        auto multiline_list_rule   = "%1%\n%2%";
-
-        auto elements_to_translated_list = [](const std::vector<std::string> &translated_elements, std::string expansion_rule) {
-            if (expansion_rule.find("%1%") == expansion_rule.npos || expansion_rule.find("%2%") == expansion_rule.npos) {
-                BOOST_LOG_TRIVIAL(error) << "INCORRECT EXPANSION RULE FOR LIST TRANSLATION: " << expansion_rule
-                                         << " - IT SHOULD CONTAIN %1% and %2%!";
-                expansion_rule = "%1% %2%";
-            }
-            if (translated_elements.size() == 0) {
-                return std::string{};
-            }
-            if (translated_elements.size() == 1) {
-                return translated_elements.front();
-            }
-
-            std::string translated_list = expansion_rule;
-            for (int i = 0; i < int(translated_elements.size()) - 1; ++ i) {
-                auto first_elem = translated_list.find("%1%");
-                assert(first_elem != translated_list.npos);
-                translated_list.replace(first_elem, 3, translated_elements[i]);
-
-                // expand the translated list by another application of the same rule
-                auto second_elem = translated_list.find("%2%");
-                assert(second_elem != translated_list.npos);
-                if (i < int(translated_elements.size()) - 2) {
-                    translated_list.replace(second_elem, 3, expansion_rule);
-                } else {
-                    translated_list.replace(second_elem, 3, translated_elements[i + 1]);
-                }
-            }
-
-            return translated_list;
-        };
-
-        // vector of pairs of object and its issues, where each issue is a pair of type and critical flag
-        std::vector<std::pair<const PrintObject *, std::vector<std::pair<SupportSpotsGenerator::SupportPointCause, bool>>>> objects_isssues;
-
-        for (const PrintObject *object : m_objects) {
-            std::unordered_set<const ModelObject *> checked_model_objects;
-            if (!object->has_support() && checked_model_objects.find(object->model_object()) == checked_model_objects.end()) {
-                if (object->m_shared_regions->generated_support_points.has_value()) {
-                    SupportSpotsGenerator::SupportPoints  supp_points = object->m_shared_regions->generated_support_points->support_points;
-                    SupportSpotsGenerator::PartialObjects partial_objects = object->m_shared_regions->generated_support_points
-                                                                                ->partial_objects;
-                    auto issues = SupportSpotsGenerator::gather_issues(supp_points, partial_objects);
-                    if (issues.size() > 0) {
-                        objects_isssues.emplace_back(object, issues);
-                    }
-                }
-                checked_model_objects.emplace(object->model_object());
-            }
-        }
-
-        bool                                                                                                  recommend_brim = false;
-        std::map<std::pair<SupportSpotsGenerator::SupportPointCause, bool>, std::vector<const PrintObject *>> po_by_support_issues;
-        for (const auto &obj : objects_isssues) {
-            for (const auto &issue : obj.second) {
-                po_by_support_issues[issue].push_back(obj.first);
-                if (issue.first == SupportSpotsGenerator::SupportPointCause::SeparationFromBed && !obj.first->has_brim()) {
-                    recommend_brim = true;
-                }
-            }
-        }
-
-        std::vector<std::pair<std::string, std::vector<std::string>>> message_elements;
-        if (objects_isssues.size() > po_by_support_issues.size()) {
-            // there are more objects than causes, group by issues
-            for (const auto &issue : po_by_support_issues) {
-                auto &pair = message_elements.emplace_back(issue_to_alert_message(issue.first.first, issue.first.second),
-                                                           std::vector<std::string>{});
-                for (const auto &obj : issue.second) {
-                    pair.second.push_back(obj->m_model_object->name);
-                }
-            }
-        } else {
-            // more causes than objects, group by objects
-            for (const auto &obj : objects_isssues) {
-                auto &pair = message_elements.emplace_back(obj.first->model_object()->name,  std::vector<std::string>{});
-                for (const auto &issue : obj.second) {
-                    pair.second.push_back(issue_to_alert_message(issue.first, issue.second));
-                }
-            }
-        }
-
-        // first, gather sublements into single line list, store in first subelement
-        for (auto &pair : message_elements) {
-            pair.second.front() = elements_to_translated_list(pair.second, single_line_list_rule);
-        }
-
-        // then gather elements to create multiline list
-        std::vector<std::string> lines = {};
-        for (auto &pair : message_elements) {
-            lines.push_back(""); // empty line for readability
-            lines.push_back(pair.first);
-            lines.push_back(pair.second.front());
-        }
-
-        lines.push_back("");
-        lines.push_back(_u8L("Consider enabling supports."));
-        if (recommend_brim) {
-            lines.push_back(_u8L("Also consider enabling brim."));
-        }
-
-        // TRN Alert message for detected print issues. first argument is a list of detected issues.
-        auto message = Slic3r::format(_u8L("Detected print stability issues:\n%1%"), elements_to_translated_list(lines, multiline_list_rule));
-
-        if (objects_isssues.size() > 0) {
-            this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, message);
-        }
-
-        BOOST_LOG_TRIVIAL(debug) << "psAlertWhenSupportsNeeded - end";
-        this->set_done(psAlertWhenSupportsNeeded);
-    }
+    Points points = m_first_layer_convex_hull.points;
+    append(points, first_layer_wipe_tower_corners());
+    Polygon hull = Geometry::convex_hull(points);
+    return hull;
 }
 
-// Wipe tower support.
+// Inspect borrowed configuration and object instances without changing state; return whether any eligible tower exists, with no ownership transfer.
 bool Print::has_wipe_tower() const
 {
-    return 
-        ! m_config.spiral_vase.value &&
-        m_config.wipe_tower.value && 
-        m_config.nozzle_diameter.size() > 1;
+    if (has_global_wipe_tower())
+        return true;
+    if (config().nozzle_diameter.size() <= 1 || config().spiral_vase.value)
+        return false;
+    for (const PrintObject &object : objects())
+        if (!object.instances().empty() && ((print_complete_objects(config()) && object.config().wipe_tower.value) || object.config().wipe_tower_per_object.value))
+            return true;
+    return false;
 }
 
-const WipeTowerData& Print::wipe_tower_data(const ConfigBase* config, double nozzle_diameter) const
+// Inspect borrowed settings outside complete-object/vase modes; return global eligibility independent of parallel scheduling without changing geometry, ownership or pipeline state.
+bool Print::has_global_wipe_tower() const {
+    if (config().nozzle_diameter.size() <= 1 || !m_default_object_config.wipe_tower || print_complete_objects(config()) ||
+        config().spiral_vase.value) {
+        return false;
+    }
+    return true;
+}
+
+// Format the borrowed base name with the legacy `.gcode` suffix; return an owned filename and propagate placeholder-format errors.
+std::string Print::output_filename(const std::string &filename_base) const
 {
-    // If the wipe tower wasn't created yet, make sure the depth and brim_width members are set to default.
-    if (! is_step_done(psWipeTower) && config != &this->m_config) {
-        size_t extruders_cnt = config->option("nozzle_diameter")->size();
-
-        // Calculating depth should take into account currently set wiping volumes.
-        // For a long time, the initial preview would just use 900/width per toolchange (15mm on a 60mm wide tower)
-        // and it worked well enough. Let's try to do slightly better by accounting for the purging volumes.
-        std::vector<std::vector<float>> wipe_volumes = WipeTower::extract_wipe_volumes(*config);
-        std::vector<float> max_wipe_volumes;
-        for (const std::vector<float>& v : wipe_volumes)
-            max_wipe_volumes.emplace_back(*std::max_element(v.begin(), v.end()));
-        float maximum = std::accumulate(max_wipe_volumes.begin(), max_wipe_volumes.end(), 0.f);
-        maximum = maximum * extruders_cnt / max_wipe_volumes.size();
-
-        float unscaled_brim_width = config->option<ConfigOptionFloatOrPercent>("wipe_tower_brim_width")->get_abs_value(nozzle_diameter);
-        // use min layer height, as it's what wil disctate the wipe tower width.
-        float first_layer_height = 0;
-        //if (m_objects.empty()) {
-            // if no objects, then no extruder selected: use the first one.
-            //first_layer_height = default_object_config().first_layer_height.get_abs_value(config->option("nozzle_diameter")->get_float(0));
-            first_layer_height = config->option<ConfigOptionFloatOrPercent>("first_layer_height")->get_abs_value(config->option("nozzle_diameter")->get_float(0));
-        //} else {
-        //    first_layer_height = get_min_first_layer_height();
-        //}
-        // FIXME: get layer height from layers instead of config.
-        //float layer_height = std::min(first_layer_height, float(default_object_config().layer_height.value));
-        float layer_height = float(config->option("layer_height")->get_float());
-        if (first_layer_height > 0 && first_layer_height < layer_height) {
-            layer_height = first_layer_height;
-        }
-        
-        const_cast<Print*>(this)->m_wipe_tower_data.position = Vec2d{config->option("wipe_tower_x")->get_float(), config->option("wipe_tower_y")->get_float()};
-        const_cast<Print*>(this)->m_wipe_tower_data.width = float(config->option("wipe_tower_width")->get_float());
-        const_cast<Print*>(this)->m_wipe_tower_data.rotation_angle = float(config->option("wipe_tower_rotation_angle")->get_float());
-        const_cast<Print*>(this)->m_wipe_tower_data.depth = (maximum/layer_height)/this->m_wipe_tower_data.width;
-        const_cast<Print*>(this)->m_wipe_tower_data.brim_width = unscaled_brim_width;
-        const_cast<Print*>(this)->m_wipe_tower_data.cone_angle = float(config->option("wipe_tower_cone_angle")->get_float());
-        const_cast<Print*>(this)->m_wipe_tower_data.first_layer_height = first_layer_height;
-        const_cast<Print*>(this)->m_wipe_tower_data.height = -1.f; // unknown yet
-        const_cast<Print*>(this)->m_wipe_tower_data.z_and_depth_pairs.clear(); // unknown yet
-    }
-
-    return this->m_wipe_tower_data;
+    return this->output_filename(filename_base, ".gcode");
 }
 
-void Print::_make_wipe_tower()
+// Format the FFF output template with print statistics (or their placeholders) and the borrowed exporter extension,
+// then replace a literal G-code-family suffix (including the complete .gcode.3mf suffix) by that extension, unless it is a text alias
+// (.g, .gco) of the .gcode extension, which stays as written. Return an owned filename; Print state is unchanged and
+// placeholder-format errors propagate.
+std::string Print::output_filename(const std::string &filename_base,
+                                   const std::string &default_extension) const
 {
-    m_wipe_tower_data.clear();
-    if (! this->has_wipe_tower())
-        return;
-
-    std::vector<std::vector<float>> wipe_volumes = WipeTower::extract_wipe_volumes(m_config);
-
-    // Let the ToolOrdering class know there will be initial priming extrusions at the start of the print.
-    m_wipe_tower_data.tool_ordering = ToolOrdering(*this, (uint16_t)-1, true);
-
-    if (! m_wipe_tower_data.tool_ordering.has_wipe_tower())
-        // Don't generate any wipe tower.
-        return;
-
-    // Check whether there are any layers in m_tool_ordering, which are marked with has_wipe_tower,
-    // they print neither object, nor support. These layers are above the raft and below the object, and they
-    // shall be added to the support layers to be printed.
-    // see https://github.com/prusa3d/PrusaSlicer/issues/607
-    {
-        size_t idx_begin = size_t(-1);
-        size_t idx_end   = m_wipe_tower_data.tool_ordering.layer_tools().size();
-        // Find the first wipe tower layer, which does not have a counterpart in an object or a support layer.
-        for (size_t i = 0; i < idx_end; ++ i) {
-            const LayerTools &lt = m_wipe_tower_data.tool_ordering.layer_tools()[i];
-            if (lt.has_wipe_tower && ! lt.has_object && ! lt.has_support) {
-                idx_begin = i;
-                break;
-            }
-        }
-        if (idx_begin != size_t(-1)) {
-            // Find the position in m_objects.first()->support_layers to insert these new support layers.
-            double wipe_tower_new_layer_print_z_first = m_wipe_tower_data.tool_ordering.layer_tools()[idx_begin].print_z;
-            SupportLayerPtrs::const_iterator it_layer = m_objects.front()->edit_support_layers().begin();
-            for (; it_layer != m_objects.front()->edit_support_layers().end() && (*it_layer)->print_z - EPSILON < wipe_tower_new_layer_print_z_first; ++ it_layer);
-            // Find the stopper of the sequence of wipe tower layers, which do not have a counterpart in an object or a support layer.
-            for (size_t i = idx_begin; i < idx_end; ++ i) {
-                LayerTools &lt = const_cast<LayerTools&>(m_wipe_tower_data.tool_ordering.layer_tools()[i]);
-                if (! (lt.has_wipe_tower && ! lt.has_object && ! lt.has_support))
-                    break;
-                lt.has_support = true;
-                // Insert the new support layer.
-                double height    = lt.print_z - (i == 0 ? 0. : m_wipe_tower_data.tool_ordering.layer_tools()[i-1].print_z);
-                //FIXME the support layer ID is set to -1, as Vojtech hopes it is not being used anyway.
-                it_layer = m_objects.front()->insert_support_layer(it_layer, -1, 0, height, lt.print_z, lt.print_z - 0.5 * height);
-                ++ it_layer;
-            }
-        }
-    }
-    this->throw_if_canceled();
-
-    // Initialize the wipe tower.
-    WipeTower wipe_tower(m_config, m_default_object_config, m_default_region_config, wipe_volumes, m_wipe_tower_data.tool_ordering.first_extruder());
-
-    // Set the extruder & material properties at the wipe tower object.
-    for (size_t i = 0; i < m_config.nozzle_diameter.size(); ++ i)
-        wipe_tower.set_extruder(i);
-
-    m_wipe_tower_data.priming = Slic3r::make_unique<std::vector<WipeTower::ToolChangeResult>>(
-        wipe_tower.prime((float)get_min_first_layer_height(), m_wipe_tower_data.tool_ordering.all_extruders(), false));
-
-    // Lets go through the wipe tower layers and determine pairs of extruder changes for each
-    // to pass to wipe_tower (so that it can use it for planning the layout of the tower)
-    {
-        unsigned int current_extruder_id = m_wipe_tower_data.tool_ordering.all_extruders().back();
-        for (auto &layer_tools : m_wipe_tower_data.tool_ordering.layer_tools()) { // for all layers
-            if (!layer_tools.has_wipe_tower) continue;
-            bool first_layer = &layer_tools == &m_wipe_tower_data.tool_ordering.front();
-            wipe_tower.plan_toolchange((float)layer_tools.print_z, (float)layer_tools.wipe_tower_layer_height, current_extruder_id, current_extruder_id, false);
-            for (const auto extruder_id : layer_tools.extruders) {
-                if ((first_layer && extruder_id == m_wipe_tower_data.tool_ordering.all_extruders().back()) || extruder_id != current_extruder_id) {
-                    double volume_to_wipe = wipe_volumes[current_extruder_id][extruder_id];             // total volume to wipe after this toolchange
-                    
-                    // START filament_wipe_advanced_pigment
-                    if (m_config.wipe_advanced) {
-                        volume_to_wipe = m_config.wipe_advanced_nozzle_melted_volume;
-                        float pigmentBef = m_config.filament_wipe_advanced_pigment.get_at(current_extruder_id);
-                        float pigmentAft = m_config.filament_wipe_advanced_pigment.get_at(extruder_id);
-                        if (m_config.wipe_advanced_algo.value == waLinear) {
-                            volume_to_wipe += m_config.wipe_advanced_multiplier.value * (pigmentBef - pigmentAft);
-                            BOOST_LOG_TRIVIAL(info) << "advanced wiping (lin) ";
-                            BOOST_LOG_TRIVIAL(info) << current_extruder_id << " -> " << extruder_id << " will use " << volume_to_wipe << " mm3\n";
-                            BOOST_LOG_TRIVIAL(info) << " calculus : " << m_config.wipe_advanced_nozzle_melted_volume << " + " << m_config.wipe_advanced_multiplier.value
-                                << " * ( " << pigmentBef << " - " << pigmentAft << " )\n";
-                            BOOST_LOG_TRIVIAL(info) << "    = " << m_config.wipe_advanced_nozzle_melted_volume << " + " << (m_config.wipe_advanced_multiplier.value* (pigmentBef - pigmentAft)) << "\n";
-                        } else if (m_config.wipe_advanced_algo.value == waQuadra) {
-                            volume_to_wipe += m_config.wipe_advanced_multiplier.value * (pigmentBef - pigmentAft)
-                                + m_config.wipe_advanced_multiplier.value * (pigmentBef - pigmentAft) * (pigmentBef - pigmentAft) * (pigmentBef - pigmentAft);
-                            BOOST_LOG_TRIVIAL(info) << "advanced wiping (quadra) ";
-                            BOOST_LOG_TRIVIAL(info) << current_extruder_id << " -> " << extruder_id << " will use " << volume_to_wipe << " mm3\n";
-                            BOOST_LOG_TRIVIAL(info) << " calculus : " << m_config.wipe_advanced_nozzle_melted_volume << " + " << m_config.wipe_advanced_multiplier.value
-                                << " * ( " << pigmentBef << " - " << pigmentAft << " ) + " << m_config.wipe_advanced_multiplier.value
-                                << " * ( " << pigmentBef << " - " << pigmentAft << " ) ^3 \n";
-                            BOOST_LOG_TRIVIAL(info) << "    = " << m_config.wipe_advanced_nozzle_melted_volume << " + " << (m_config.wipe_advanced_multiplier.value* (pigmentBef - pigmentAft))
-                                << " + " << (m_config.wipe_advanced_multiplier.value*(pigmentBef - pigmentAft)*(pigmentBef - pigmentAft)*(pigmentBef - pigmentAft))<<"\n";
-                        } else if (m_config.wipe_advanced_algo.value == waHyper) {
-                            volume_to_wipe += m_config.wipe_advanced_multiplier.value * (0.5 + pigmentBef) / (0.5 + pigmentAft);
-                            BOOST_LOG_TRIVIAL(info) << "advanced wiping (hyper) ";
-                            BOOST_LOG_TRIVIAL(info) << current_extruder_id << " -> " << extruder_id << " will use " << volume_to_wipe << " mm3\n";
-                            BOOST_LOG_TRIVIAL(info) << " calculus : " << m_config.wipe_advanced_nozzle_melted_volume << " + " << m_config.wipe_advanced_multiplier.value
-                                << " * ( 0.5 + " << pigmentBef << " ) / ( 0.5 + " << pigmentAft << " )\n";
-                            BOOST_LOG_TRIVIAL(info) << "    = " << m_config.wipe_advanced_nozzle_melted_volume << " + " << (m_config.wipe_advanced_multiplier.value * (0.5 + pigmentBef) / (0.5 + pigmentAft)) << "\n";
-                        }
-                    }
-                    // END filament_wipe_advanced_pigment
-                    
-                    // Not all of that can be used for infill purging:
-                    volume_to_wipe -= (float)m_config.filament_minimal_purge_on_wipe_tower.get_at(extruder_id);
-
-                    // try to assign some infills/objects for the wiping:
-                    volume_to_wipe = layer_tools.wiping_extrusions_nonconst().mark_wiping_extrusions(*this, layer_tools, current_extruder_id, extruder_id, volume_to_wipe);
-
-                    // add back the minimal amount toforce on the wipe tower:
-                    volume_to_wipe += (float)m_config.filament_minimal_purge_on_wipe_tower.get_at(extruder_id);
-
-                    // request a toolchange at the wipe tower with at least volume_to_wipe purging amount
-                    wipe_tower.plan_toolchange((float)layer_tools.print_z, (float)layer_tools.wipe_tower_layer_height,
-                                               current_extruder_id, extruder_id, volume_to_wipe);
-                    current_extruder_id = extruder_id;
-                }
-            }
-            layer_tools.wiping_extrusions_nonconst().ensure_perimeters_infills_order(*this, layer_tools);
-            if (&layer_tools == &m_wipe_tower_data.tool_ordering.back() || (&layer_tools + 1)->wipe_tower_partitions == 0)
-                break;
-        }
-    }
-
-    // Generate the wipe tower layers.
-    m_wipe_tower_data.tool_changes.reserve(m_wipe_tower_data.tool_ordering.layer_tools().size());
-    wipe_tower.generate(m_wipe_tower_data.tool_changes);
-    m_wipe_tower_data.depth = wipe_tower.get_depth();
-    m_wipe_tower_data.z_and_depth_pairs = wipe_tower.get_z_and_depth_pairs();
-    m_wipe_tower_data.brim_width = wipe_tower.get_brim_width();
-    m_wipe_tower_data.height = wipe_tower.get_wipe_tower_height();
-
-    // Unload the current filament over the purge tower.
-    coordf_t layer_height = m_objects.front()->config().layer_height.value;
-    if (m_wipe_tower_data.tool_ordering.back().wipe_tower_partitions > 0) {
-        // The wipe tower goes up to the last layer of the print.
-        if (wipe_tower.layer_finished()) {
-            // The wipe tower is printed to the top of the print and it has no space left for the final extruder purge.
-            // Lift Z to the next layer.
-            wipe_tower.set_layer(float(m_wipe_tower_data.tool_ordering.back().print_z + layer_height), float(layer_height), 0, false, true);
-        } else {
-            // There is yet enough space at this layer of the wipe tower for the final purge.
-        }
-    } else {
-        // The wipe tower does not reach the last print layer, perform the pruge at the last print layer.
-        assert(m_wipe_tower_data.tool_ordering.back().wipe_tower_partitions == 0);
-        wipe_tower.set_layer(float(m_wipe_tower_data.tool_ordering.back().print_z), float(layer_height), 0, false, true);
-    }
-    m_wipe_tower_data.final_purge = Slic3r::make_unique<WipeTower::ToolChangeResult>(
-        wipe_tower.tool_change((unsigned int)(-1)));
-
-    m_wipe_tower_data.used_filament_until_layer = wipe_tower.get_used_filament_until_layer();
-    m_wipe_tower_data.number_of_toolchanges = wipe_tower.get_number_of_toolchanges();
-    m_wipe_tower_data.width = wipe_tower.width();
-    m_wipe_tower_data.first_layer_height = get_min_first_layer_height();
-    m_wipe_tower_data.cone_angle = config().wipe_tower_cone_angle;
-}
-
-// Generate a recommended G-code output file name based on the format template, default extension, and template parameters
-// (timestamps, object placeholders derived from the model, current placeholder prameters and print statistics.
-// Use the final print statistics if available, or just keep the print statistics placeholders if not available yet (before G-code is finalized).
-std::string Print::output_filename(const std::string &filename_base) const 
-{ 
     // Set the placeholders for the data know first after the G-code export is finished.
     // These values will be just propagated into the output file name.
     DynamicConfig config = this->finished() ? this->print_statistics().config() : this->print_statistics().placeholders();
@@ -2327,16 +2051,87 @@ std::string Print::output_filename(const std::string &filename_base) const
     config.set_key_value("extruders_count", new ConfigOptionInt((int)m_config.nozzle_diameter.size()));
     config.set_key_value("num_milling", new ConfigOptionInt((int)m_config.milling_diameter.size()));
     config.set_key_value("milling_count", new ConfigOptionInt((int)m_config.milling_diameter.size()));
-    config.set_key_value("default_output_extension", new ConfigOptionString(".gcode"));
+    config.set_key_value("default_output_extension", new ConfigOptionString(default_extension));
+    std::string filename = this->PrintBase::output_filename(
+        m_config.output_filename_format.value, default_extension, filename_base, &config);
 
-    // Handle output_filename_format. There is a hack related to binary G-codes: gcode / bgcode substitution.
-    std::string output_filename_format = m_config.output_filename_format.value;
-    if (m_config.binary_gcode && boost::iends_with(output_filename_format, ".gcode"))
-        output_filename_format.insert(output_filename_format.end()-5, 'b');
-    if (! m_config.binary_gcode && boost::iends_with(output_filename_format, ".bgcode"))
-        output_filename_format.erase(output_filename_format.end()-6);
+    // A suffix written literally in the template (.gcode, or an old .bgcode) names the file, not the format:
+    // replace any G-code-family suffix that the exporter would refuse. The text aliases .g and .gco stay when the
+    // extension is .gcode, because the built-in exporter accepts them.
+    boost::filesystem::path filepath(filename);
+    const bool composed = boost::iends_with(filename, ".gcode.3mf");
+    const std::string suffix = composed ? ".gcode.3mf" : filepath.extension().string();
+    const bool text_alias = default_extension == ".gcode" && (boost::iequals(suffix, ".g") || boost::iequals(suffix, ".gco"));
+    if (!boost::iequals(suffix, default_extension) && !text_alias &&
+         (composed || boost::iequals(suffix, ".gcode") || boost::iequals(suffix, ".bgcode") ||
+         boost::iequals(suffix, ".bgc") || boost::iequals(suffix, ".g") || boost::iequals(suffix, ".gco")))
+        filename = composed ? filename.substr(0, filename.size() - suffix.size()) + default_extension :
+                              filepath.replace_extension(default_extension).string();
+    return filename;
+}
 
-    return this->PrintBase::output_filename(output_filename_format, ".gcode", filename_base, &config);
+// Sort the PrintObjects by their increasing Z, likely useful for avoiding colisions on Deltas during sequential prints.
+std::vector<const PrintInstance*> Print::sort_object_instances_by_max_z() const
+{
+    std::vector<const PrintObject*> objects;
+    objects.reserve(this->objects().size());
+    for (const PrintObject &object : this->objects())
+        objects.emplace_back(&object);
+    std::sort(objects.begin(), objects.end(), [](const PrintObject* po1, const PrintObject* po2) { return po1->height() < po2->height(); });
+    std::vector<const PrintInstance*> instances;
+    instances.reserve(objects.size());
+    for (const PrintObject* object : objects)
+        for (size_t i = 0; i < object->instances().size(); ++i)
+            instances.emplace_back(&object->instances()[i]);
+    return instances;
+}
+
+std::vector<const PrintInstance*> Print::sort_object_instances_by_max_y() const
+{
+    return sort_object_instances_by_xy(false, false);
+}
+
+std::vector<const PrintInstance*> Print::sort_object_instances_by_xy(bool x_axis, bool descending) const
+{
+    std::vector<std::pair<const PrintInstance *, coord_t>> coordinates;
+    coordinates.reserve(this->num_object_instances());
+    for (const PrintObject &object : this->objects()) {
+        const BoundingBox bounds = object.convex_hull_bounding_box();
+        const Point &edge = descending ? bounds.max : bounds.min;
+        for (const PrintInstance &instance : object.instances())
+            coordinates.emplace_back(&instance, x_axis ? edge.x() + instance.shift.x() : edge.y() + instance.shift.y());
+    }
+    std::stable_sort(coordinates.begin(), coordinates.end(), [descending](
+        const std::pair<const PrintInstance *, coord_t> &lhs, const std::pair<const PrintInstance *, coord_t> &rhs) {
+        return descending ? lhs.second > rhs.second : lhs.second < rhs.second;
+    });
+    std::vector<const PrintInstance*> instances;
+    instances.reserve(coordinates.size());
+    for (const std::pair<const PrintInstance *, coord_t> &entry : coordinates)
+        instances.push_back(entry.first);
+    return instances;
+}
+
+// Produce a vector of PrintObjects in the order of their respective ModelObjects in this->model().
+std::vector<const PrintInstance*> Print::sort_object_instances_by_model_order() const
+{
+    // Build up map from ModelInstance* to PrintInstance*
+    std::vector<std::pair<const ModelInstance*, const PrintInstance*>> model_instance_to_print_instance;
+    model_instance_to_print_instance.reserve(this->num_object_instances());
+    for (const PrintObject &print_object : this->objects())
+        for (const PrintInstance &print_instance : print_object.instances())
+            model_instance_to_print_instance.emplace_back(print_instance.model_instance, &print_instance);
+    std::sort(model_instance_to_print_instance.begin(), model_instance_to_print_instance.end(), [](auto &l, auto &r) { return l.first < r.first; });
+
+    std::vector<const PrintInstance*> instances;
+    instances.reserve(model_instance_to_print_instance.size());
+    for (const ModelObject &model_object : this->model().objects())
+        for (const ModelInstance *model_instance : model_object.instances) {
+            auto it = std::lower_bound(model_instance_to_print_instance.begin(), model_instance_to_print_instance.end(), std::make_pair(model_instance, nullptr), [](auto &l, auto &r) { return l.first < r.first; });
+            if (it != model_instance_to_print_instance.end() && it->first == model_instance)
+                instances.emplace_back(it->second);
+        }
+    return instances;
 }
 
 const std::string PrintStatistics::FilamentUsedG     = "filament used [g]";
@@ -2364,6 +2159,8 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 
 
 
+// Copy measured totals, tower shares and times into an owned placeholder config;
+// option allocation failures propagate and the source statistics remain unchanged.
 DynamicConfig PrintStatistics::config() const
 {
     DynamicConfig config;
@@ -2414,20 +2211,21 @@ DynamicConfig PrintStatistics::placeholders()
     return config;
 }
 
+// Apply the print statistics to the stem of an output path; a variable that the statistics do not hold (for example print_time
+// when the G-code was not read back) throws a PlaceholderParserError that cites the template line and the variable, instead of
+// keeping the variable in the name.
 std::string PrintStatistics::finalize_output_path(const std::string &path_in) const
 {
-    std::string final_path;
+    const boost::filesystem::path path(path_in);
+    const DynamicConfig cfg = this->config();
+    const PlaceholderParser pp;
     try {
-        boost::filesystem::path path(path_in);
-        DynamicConfig cfg = this->config();
-        PlaceholderParser pp;
-        std::string new_stem = pp.process(path.stem().string(), 0, &cfg);
-        final_path = (path.parent_path() / (new_stem + path.extension().string())).string();
-    } catch (const std::exception &ex) {
-        BOOST_LOG_TRIVIAL(error) << "Failed to apply the print statistics to the export file name: " << ex.what();
-        final_path = path_in;
+        const std::string new_stem = pp.process(path.stem().string(), 0, &cfg);
+        return (path.parent_path() / (new_stem + path.extension().string())).string();
+    } catch (const PlaceholderParserError &error) {
+        throw PlaceholderParserError(_u8L("Cannot apply the print statistics to the export file name (output_filename_format):") +
+                                     "\n" + error.what());
     }
-    return final_path;
 }
 
 

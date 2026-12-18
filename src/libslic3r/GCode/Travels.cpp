@@ -1,12 +1,67 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "Travels.hpp"
 
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/Layer.hpp"
-#include "libslic3r/Print.hpp"
+#include <algorithm>
 
-#include "../GCode.hpp"
+#include <boost/functional/hash.hpp>
+#include <boost/math/special_functions/pow.hpp>
+
+#include "libslic3r/ExtrusionGeometryUnits.hpp"
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+
+/* Prepare travel obstacles from stored exterior paths with inherited attributes.
+   Each segment carries the outer continuous unit's ID, layer index and instance
+   index. Registration and marking inspect the same source domain; marking an
+   emitted copy requires the complete source unit's retained ID. The source owns
+   all borrowed geometry and properties and stays unchanged while queried. Line
+   projections and tracker sets own their values; allocation failures propagate.
+   The remaining travel helpers calculate intersections, splits and elevations.
+
+       TravelObstacleTracker::init_layer()
+           `-- get_external_perimeter_distancer()
+               `-- external_perimeter_lines()
+                   `-- collect_extrusion_geometry_units() [resolve inherited exterior roles]
+       TravelObstacleTracker::mark_extruded()
+           |-- collect_extrusion_geometry_units() [same source identity domain]
+           `-- contains_extrusion_id() [match a complete unit in emitted storage]
+*/
 
 namespace Slic3r::GCode {
+
+namespace {
+
+// Use the same segment selection for obstacle registration and extrusion marking.
+bool is_external_geometry_leaf(const ExtrusionGeometryLeaf &leaf);
+
+// Copies made by the native exporter retain IDs even when grouping nodes differ.
+bool contains_extrusion_id(const ExtrusionEntity &root, uint64_t id);
+
+bool is_external_geometry_leaf(const ExtrusionGeometryLeaf &leaf)
+{
+    return leaf.attributes != nullptr && leaf.polyline->size() >= 2 &&
+        leaf.attributes->extrusion_role().is_external_perimeter();
+}
+
+bool contains_extrusion_id(const ExtrusionEntity &root, uint64_t id)
+{
+    if (root.get_id() == id)
+        return true;
+    for (const ExtrusionEntityUPtr &child : root.children())
+        if (child && contains_extrusion_id(*child, id))
+            return true;
+    return false;
+}
+
+} // namespace
     
 ObjectOrExtrusionLinef::ObjectOrExtrusionLinef(const Vec2d &a, const Vec2d &b, size_t object_layer_idx, size_t instance_idx, const ExtrusionEntity *ee)
         : Linef(a, b), object_layer_idx(int(object_layer_idx)), instance_idx(int(instance_idx)), extrusion_entity_id(ee->get_id()) {}
@@ -26,79 +81,21 @@ size_t ExtrudedExtrusionEntityHash::operator()(const ExtrudedExtrusionEntity &ee
     return seed;
 }
 
-class ExtPeriExtrusionToLines : public ExtrusionVisitorConst {
-public:
-#ifdef _DEBUG
-    std::unordered_set<ExtrudedExtrusionEntity, ExtrudedExtrusionEntityHash> *registered_extrusion;
-    std::map<size_t, std::set<uint64_t>> all_ee_id_per_instance;
-#endif
+std::vector<ObjectOrExtrusionLinef> external_perimeter_lines(const ExtrusionEntity &root, const Point &shift,
+                                                          size_t object_layer_idx, size_t instance_idx)
+{
     std::vector<ObjectOrExtrusionLinef> lines;
-    size_t object_layer_idx;
-    size_t instance_idx;
-    const PrintInstance *instance;
-    const ExtrusionEntity* root_extrusion;
-    void use(const ExtrusionPath &path) override {
-        if (path.role().is_external_perimeter()) {
-            for (const Line &line : to_lines(path.as_polyline().to_polyline())) {
-                lines.emplace_back(unscaled(Point{line.a + instance->shift}), unscaled(Point{line.b + instance->shift}),
-                                   object_layer_idx, instance_idx, root_extrusion ? root_extrusion : &path);
-#ifdef _DEBUG
-                if (all_ee_id_per_instance[instance_idx].find(root_extrusion ? root_extrusion->get_id() : path.get_id()) ==
-                    all_ee_id_per_instance[instance_idx].end()) {
-                    ExtrudedExtrusionEntity eee = {int(object_layer_idx), int(instance_idx), root_extrusion ? root_extrusion->get_id() : path.get_id()};
-                    this->registered_extrusion->insert(eee);
-                    all_ee_id_per_instance[instance_idx].insert(root_extrusion ? root_extrusion->get_id() :
-                                                                                 path.get_id());
-                }
-#endif
-            }
+    for (const ExtrusionGeometryUnit &unit : collect_extrusion_geometry_units(root)) {
+        for (const ExtrusionGeometryLeaf &leaf : unit.leaves) {
+            if (!is_external_geometry_leaf(leaf))
+                continue;
+            for (const Line &line : to_lines(leaf.polyline->to_polyline()))
+                lines.emplace_back(unscale_p(Point(line.a + shift)), unscale_p(Point(line.b + shift)),
+                                   object_layer_idx, instance_idx, unit.root);
         }
     }
-    void use(const ExtrusionPath3D &path3D) override {
-        if (path3D.role().is_external_perimeter()) {
-            for (const Line &line : to_lines(path3D.as_polyline().to_polyline())) {
-                lines.emplace_back(unscaled(Point{line.a + instance->shift}), unscaled(Point{line.b + instance->shift}),
-                                   object_layer_idx, instance_idx, root_extrusion ? root_extrusion : &path3D);
-#ifdef _DEBUG
-                ExtrudedExtrusionEntity eee = {int(object_layer_idx), int(instance_idx), root_extrusion ? root_extrusion->get_id() : path3D.get_id()};
-                this->registered_extrusion->insert(eee);
-                all_ee_id_per_instance[instance_idx].insert(root_extrusion ? root_extrusion->get_id() :
-                                                                             path3D.get_id());
-#endif
-            }
-        }
-    }
-    void use(const ExtrusionMultiPath &multipath) override {
-        root_extrusion = &multipath;
-        for (const ExtrusionPath &path : multipath.paths) {
-            path.visit(*this);
-        }
-        root_extrusion = nullptr;
-    }
-    void use(const ExtrusionMultiPath3D &multipath3D) override {
-        root_extrusion = &multipath3D;
-        for (const ExtrusionPath3D &path3D : multipath3D.paths) {
-            path3D.visit(*this);
-        }
-        root_extrusion = nullptr;
-    }
-    void use(const ExtrusionLoop &loop) override {
-        root_extrusion = &loop;
-        for (const ExtrusionPath &path : loop.paths) {
-            path.visit(*this);
-        }
-        root_extrusion = nullptr;
-    }
-    void use(const ExtrusionEntityCollection &collection) override {
-        for (const ExtrusionEntity *entity : collection.entities()) {
-            entity->visit(*this);
-        }
-    }
-    void process(const ExtrusionEntity *root) {
-        root_extrusion = nullptr;
-        root->visit(*this);
-    }
-};
+    return lines;
+}
 
 AABBTreeLines::LinesDistancer<ObjectOrExtrusionLinef> get_previous_layer_distancer(
     const GCodeGenerator::ObjectsLayerToPrint &objects_to_print, const ExPolygons &slices
@@ -111,7 +108,7 @@ AABBTreeLines::LinesDistancer<ObjectOrExtrusionLinef> get_previous_layer_distanc
                 const size_t instance_idx = &instance - &object->instances().front();
                 for (const ExPolygon &polygon : slices)
                     for (const Line &line : polygon.lines())
-                        lines.emplace_back(unscaled(Point{line.a + instance.shift}), unscaled(Point{line.b + instance.shift}), object_layer_idx, instance_idx);
+                        lines.emplace_back(unscale_p(Point{line.a + instance.shift}), unscale_p(Point{line.b + instance.shift}), object_layer_idx, instance_idx);
             }
         }
     }
@@ -119,36 +116,27 @@ AABBTreeLines::LinesDistancer<ObjectOrExtrusionLinef> get_previous_layer_distanc
     return AABBTreeLines::LinesDistancer{std::move(lines)};
 }
 
-//note: using the third-level of extrusion from the layerm.perimeters() is extremly unsafe!
 std::pair<AABBTreeLines::LinesDistancer<ObjectOrExtrusionLinef>, size_t> TravelObstacleTracker::get_current_layer_distancer(const ObjectsLayerToPrint &objects_to_print)
 {
     std::vector<ObjectOrExtrusionLinef> lines;
     size_t extrusion_entity_cnt = 0;
-    ExtPeriExtrusionToLines visitor;
-#ifdef _DEBUG
-    visitor.registered_extrusion = &this->m_registered_extrusion;
-#endif
     for (const ObjectLayerToPrint &object_to_print : objects_to_print) {
-        visitor.object_layer_idx = &object_to_print - &objects_to_print.front();
+        const size_t object_layer_idx = &object_to_print - &objects_to_print.front();
         if (const Layer *layer = object_to_print.object_layer; layer) {
             for (const PrintInstance &instance : layer->object()->instances()) {
-                visitor.instance = &instance;
-                visitor.instance_idx = &instance - &layer->object()->instances().front();
-                for (const LayerSlice &lslice : layer->lslices_ex) {
-                    for (const LayerIsland &island : lslice.islands) {
-                        const LayerRegion &layerm = *layer->get_region(island.perimeters.region());
-                        for (uint32_t perimeter_id : island.perimeters) {
-                            assert(dynamic_cast<const ExtrusionEntityCollection *>(layerm.perimeters().entities()[perimeter_id]));
-                            const auto *eec = static_cast<const ExtrusionEntityCollection *>(layerm.perimeters().entities()[perimeter_id]);
-                            if (eec) {
-                                for (const ExtrusionEntity *ee : *eec) {
-                                    const LayerRegion &layerm = *layer->get_region(island.perimeters.region());
-                                    for (uint32_t perimeter_id : island.perimeters) {
-                                        visitor.process(ee);
-                                    }
-                                    ++extrusion_entity_cnt;
-                                }
-                            }
+                const size_t instance_idx = &instance - &layer->object()->instances().front();
+                for (const LayerSliceIsland &layer_island_ptr : layer->islands()) {
+                    for (const LayerRegionIsland &region_island_ptr : layer_island_ptr.regions_islands()) {
+                        if (region_island_ptr.has_extrusion(LayerRegionIsland::PERIMETERS)) {
+                            const ExtrusionEntity &root = region_island_ptr.extrusion(LayerRegionIsland::PERIMETERS);
+                            std::vector<ObjectOrExtrusionLinef> local = external_perimeter_lines(root, instance.shift, object_layer_idx, instance_idx);
+#ifdef _DEBUG
+                            for (const ObjectOrExtrusionLinef &line : local)
+                                m_registered_extrusion.insert({line.object_layer_idx, line.instance_idx, line.extrusion_entity_id});
+#endif
+                            extrusion_entity_cnt += root.child_count();
+                            for (ObjectOrExtrusionLinef &line : local)
+                                lines.emplace_back(std::move(line));
                         }
                     }
                 }
@@ -156,7 +144,7 @@ std::pair<AABBTreeLines::LinesDistancer<ObjectOrExtrusionLinef>, size_t> TravelO
         }
     }
 
-    return {AABBTreeLines::LinesDistancer{std::move(visitor.lines)}, extrusion_entity_cnt};
+    return {AABBTreeLines::LinesDistancer{std::move(lines)}, extrusion_entity_cnt};
 }
 
 void TravelObstacleTracker::init_layer(const Layer &layer, const ObjectsLayerToPrint &objects_to_print)
@@ -171,93 +159,19 @@ void TravelObstacleTracker::init_layer(const Layer &layer, const ObjectsLayerToP
     m_extruded_extrusion.reserve(extrusion_entity_cnt);
 }
 
-class InsertExternalPeriExtruded : public ExtrusionVisitorConst {
-public:
-#ifdef _DEBUG
-    std::unordered_set<ExtrudedExtrusionEntity, ExtrudedExtrusionEntityHash> *registered_extrusion;
-    TravelObstacleTracker *tracker;
-#endif
-    std::unordered_set<ExtrudedExtrusionEntity, ExtrudedExtrusionEntityHash> &extruded_extrusion;
-    size_t object_layer_idx;
-    size_t instance_idx;
-    InsertExternalPeriExtruded(std::unordered_set<ExtrudedExtrusionEntity, ExtrudedExtrusionEntityHash> &extr_extr,
-                               size_t object_layer_idx,
-                               size_t instance_idx)
-        : extruded_extrusion(extr_extr), object_layer_idx(object_layer_idx), instance_idx(instance_idx) {}
-    void use(const ExtrusionPath &path) override {
-        if (path.role().is_external_perimeter()) {
-#ifdef _DEBUG
-            assert(registered_extrusion->find({int(object_layer_idx), int(instance_idx), path.get_id()}) != registered_extrusion->end());
-#endif
-            this->extruded_extrusion.insert({int(object_layer_idx), int(instance_idx), path.get_id()});
-        }
-    }
-    void use(const ExtrusionPath3D &path3D) override {
-        if (path3D.role().is_external_perimeter()){
-#ifdef _DEBUG
-            assert(registered_extrusion->find({int(object_layer_idx), int(instance_idx), path3D.get_id()}) != registered_extrusion->end());
-#endif
-            this->extruded_extrusion.insert({int(object_layer_idx), int(instance_idx), path3D.get_id()});
-        }
-    }
-    void use(const ExtrusionMultiPath &multipath) override {
-        bool has_external_peri = false;
-        for (const ExtrusionPath &path : multipath.paths) {
-            has_external_peri = path.role().is_external_perimeter();
-            if(has_external_peri) break;
-        }
-        if (has_external_peri) {
-#ifdef _DEBUG
-            assert(registered_extrusion->find({int(object_layer_idx), int(instance_idx), multipath.get_id()}) != registered_extrusion->end());
-#endif
-            this->extruded_extrusion.insert({int(object_layer_idx), int(instance_idx), multipath.get_id()});
-        }
-    }
-    void use(const ExtrusionMultiPath3D &multipath3D) override {
-        bool has_external_peri = false;
-        for (const ExtrusionPath3D &path3D : multipath3D.paths) {
-            has_external_peri = path3D.role().is_external_perimeter();
-            if(has_external_peri) break;
-        }
-        if (has_external_peri) {
-#ifdef _DEBUG
-            assert(registered_extrusion->find({int(object_layer_idx), int(instance_idx), multipath3D.get_id()}) != registered_extrusion->end());
-#endif
-            this->extruded_extrusion.insert({int(object_layer_idx), int(instance_idx), multipath3D.get_id()});
-        }
-    }
-    void use(const ExtrusionLoop &loop) override {
-        bool has_external_peri = false;
-        for (const ExtrusionPath &path : loop.paths) {
-            has_external_peri = path.role().is_external_perimeter();
-            if(has_external_peri) break;
-        }
-        if (has_external_peri) {
-#ifdef _DEBUG
-            assert(registered_extrusion->find({int(object_layer_idx), int(instance_idx), loop.get_id()}) != registered_extrusion->end());
-#endif
-            this->extruded_extrusion.insert({int(object_layer_idx), int(instance_idx), loop.get_id()});
-        }
-    }
-    void use(const ExtrusionEntityCollection &collection) override {
-        for (const ExtrusionEntity *entity : collection.entities()) {
-            entity->visit(*this);
-        }
-    }
-    void process(const ExtrusionEntity *root) {
-        root->visit(*this);
-    }
-};
-
-void TravelObstacleTracker::mark_extruded(const ExtrusionEntity *extrusion_entity, size_t object_layer_idx, size_t instance_idx)
+void TravelObstacleTracker::mark_extruded(const ExtrusionEntity &domain, const ExtrusionEntity &emitted,
+                                         size_t object_layer_idx, size_t instance_idx)
 {
-    assert(extrusion_entity);
-    InsertExternalPeriExtruded visitor(this->m_extruded_extrusion, object_layer_idx, instance_idx);
+    for (const ExtrusionGeometryUnit &unit : collect_extrusion_geometry_units(domain)) {
+        if (!contains_extrusion_id(emitted, unit.root->get_id()) ||
+            !std::any_of(unit.leaves.begin(), unit.leaves.end(), is_external_geometry_leaf))
+            continue;
+        const ExtrudedExtrusionEntity key{int(object_layer_idx), int(instance_idx), unit.root->get_id()};
 #ifdef _DEBUG
-    visitor.registered_extrusion = &this->m_registered_extrusion;
-    visitor.tracker = this;
+        assert(m_registered_extrusion.find(key) != m_registered_extrusion.end());
 #endif
-    visitor.process(extrusion_entity);
+        m_extruded_extrusion.insert(key);
+    }
 }
 
 bool TravelObstacleTracker::is_extruded(const ObjectOrExtrusionLinef &line) const
@@ -312,7 +226,7 @@ Points3 generate_flat_travel(tcb::span<const Point> xy_path, const float elevati
     Points3 result;
     result.reserve(xy_path.size());
     for (const Point &point : xy_path) {
-        result.emplace_back(point.x(), point.y(), scaled(elevation));
+        result.emplace_back(point.x(), point.y(), scale_i(elevation));
     }
     return result;
 }
@@ -373,7 +287,7 @@ Points3 generate_elevated_travel(
     for (const DistancedPoint &point : extended_xy_path) {
         result.emplace_back(
             point.point.x(), point.point.y(),
-            scaled(initial_elevation + elevation(unscaled(point.dist_from_start)))
+            scale_i(initial_elevation + elevation(unscaled(point.dist_from_start)))
         );
     }
 
@@ -408,7 +322,7 @@ double get_first_crossed_line_distance(
     Intersection first_intersection;
 
     for (const Line &line : xy_path) {
-        const ObjectOrExtrusionLinef                    unscaled_line = {unscaled(line.a), unscaled(line.b)};
+        const ObjectOrExtrusionLinef                    unscaled_line = {unscale_p(line.a), unscale_p(line.b)};
         const std::vector<std::pair<Vec2d, size_t>>     intersections = distancer.intersections_with_line<true>(unscaled_line);
 
         if (intersections.empty())
@@ -469,11 +383,12 @@ struct SmoothingParams
 SmoothingParams get_smoothing_params(
     const double lift_height,
     const double slope_end,
-    unsigned extruder_id,
+    extruder_index_t extruder_id,
     const double travel_length,
-    const FullPrintConfig &config
+    const FullPrintConfig &config,
+    const GCodeFlavor flavor
 ) {
-    if (config.gcode_flavor != gcfMarlinFirmware)
+    if (flavor != gcfMarlinFirmware)
         // Smoothing is supported only on Marlin.
         return {0, 1};
 
@@ -485,7 +400,10 @@ SmoothingParams get_smoothing_params(
             config.machine_max_feedrate_y.get_at(extruder_id)}
             .norm();
 
-    const double xy_acceleration = config.machine_max_acceleration_travel.get_at(extruder_id);
+    const ConfigOptionFloats *machine_max_acceleration_travel_opt =
+        config.opt<ConfigOptionFloats>("machine_max_acceleration_travel");
+    const double xy_acceleration = machine_max_acceleration_travel_opt != nullptr ?
+        machine_max_acceleration_travel_opt->get_at(extruder_id) : 0.;
 
     const double xy_acceleration_time = max_xy_velocity / xy_acceleration;
     const double xy_acceleration_distance = 1.0 / 2.0 * xy_acceleration *
@@ -531,7 +449,10 @@ ElevatedTravelParams get_elevated_traval_params(
 ) {
     ElevatedTravelParams elevation_params{};
     assert(writer.tool());
-    uint16_t extruder_id  = writer.tool()->id();
+    if (!writer.tool_is_extruder() ||
+        writer.tool()->id() > static_cast<uint16_t>((std::numeric_limits<extruder_index_t>::max)()))
+        throw std::invalid_argument("Elevated travel requires a representable extruder index.");
+    const extruder_index_t extruder_id = static_cast<extruder_index_t>(writer.tool()->id());
     if (!config.travel_ramping_lift.get_at(extruder_id)) {
         elevation_params.slope_end = 0;
         writer.lift(layer_id);
@@ -558,7 +479,7 @@ ElevatedTravelParams get_elevated_traval_params(
 
     SmoothingParams smoothing_params{get_smoothing_params(
         elevation_params.lift_height, elevation_params.slope_end, extruder_id,
-        unscaled(xy_path.length()), config
+        unscaled(xy_path.length()), config, writer.flavor()
     )};
 
     elevation_params.blend_width = smoothing_params.blend_width;

@@ -1,31 +1,37 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Filip Sykala @Jony01
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GLGizmoEmboss_hpp_
 #define slic3r_GLGizmoEmboss_hpp_
 
-#include "GLGizmoBase.hpp"
-#include "GLGizmoRotate.hpp"
-#include "slic3r/GUI/IconManager.hpp"
-#include "slic3r/GUI/SurfaceDrag.hpp"
-#include "slic3r/GUI/I18N.hpp" // TODO: not needed
-#include "slic3r/GUI/TextLines.hpp"
-#include "slic3r/Utils/RaycastManager.hpp"
-#include "slic3r/Utils/EmbossStyleManager.hpp"
-
-#include <optional>
-#include <memory>
 #include <atomic>
+#include <memory>
+#include <optional>
+
+#include <GL/glew.h>
+
+#include <imgui/imgui.h>
 
 #include "libslic3r/Emboss.hpp"
+#include "libslic3r/ObjectID.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/TextConfiguration.hpp"
 
-#include <imgui/imgui.h>
-#include <GL/glew.h>
+#include "GLGizmoBase.hpp"
+#include "GLGizmoRotate.hpp"
+#include "slic3r/GUI/I18N.hpp" // TODO: not needed
+#include "slic3r/GUI/IconManager.hpp"
+#include "slic3r/GUI/SurfaceDrag.hpp"
+#include "slic3r/GUI/TextLines.hpp"
+#include "slic3r/Utils/EmbossStyleManager.hpp"
+#include "slic3r/Utils/RaycastManager.hpp"
 
 class wxFont;
+
 namespace Slic3r{
     class AppConfig;
     class GLVolume;
@@ -36,7 +42,7 @@ namespace Slic3r::GUI {
 class GLGizmoEmboss : public GLGizmoBase
 {
 public:
-    explicit GLGizmoEmboss(GLCanvas3D& parent);
+    explicit GLGizmoEmboss(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id);
 
     /// <summary>
     /// Create new embossed text volume by type on position of mouse
@@ -50,6 +56,7 @@ public:
     /// </summary>
     /// <param name="volume_type">Object part / Negative volume / Modifier</param>
     bool create_volume(ModelVolumeType volume_type);
+    void trigger_action() override;
 
     /// <summary>
     /// Handle pressing of shortcut
@@ -79,8 +86,9 @@ protected:
     void on_register_raycasters_for_picking() override;
     void on_unregister_raycasters_for_picking() override;
     void on_render_input_window(float x, float y, float bottom_limit) override;
-    bool on_is_selectable() const override { return false; }
-    bool on_is_activable() const override { return true; };
+    bool on_is_selectable() const override;
+    bool on_is_activable() const override;
+    bool on_is_actionable() const override;
     void on_set_state() override;
     void data_changed(bool is_serializing) override; // selection changed
     void on_set_hover_id() override{ m_rotate_gizmo.set_hover_id(m_hover_id); }

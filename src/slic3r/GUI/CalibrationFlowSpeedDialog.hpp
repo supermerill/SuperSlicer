@@ -1,13 +1,22 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_GUI_CalibrationFlowSpeedDialog_hpp_
 #define slic3r_GUI_CalibrationFlowSpeedDialog_hpp_
 
-#include "CalibrationAbstractDialog.hpp"
-#include "libslic3r/Flow.hpp"
-#include "Widgets/ComboBox.hpp"
-
 #include <tuple>
 
-namespace Slic3r { 
+#include "libslic3r/Flow.hpp"
+
+#include "CalibrationAbstractDialog.hpp"
+// Construct this dialog with the application and main frame; its controls create
+// flow and speed calibration samples on the plater using whole-object printing.
+
+class ComboBox;
+
+namespace Slic3r {
 namespace GUI {
 
 class CalibrationFlowSpeedDialog : public CalibrationAbstractDialog
@@ -22,6 +31,7 @@ protected:
     void create_speed(wxCommandEvent& event_args);
     void create_flow(wxCommandEvent& event_args);
     void create_overlap(wxCommandEvent& event_args);
+    // Create whole-object samples covering the requested flow, speed and overlap ranges.
     void create_geometry(float min_flow, float max_flow, float min_speed, float max_speed, float min_overlap, float max_overlap);
     std::tuple<float,float, Flow> get_cube_size(float overlap);
     

@@ -1,22 +1,35 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #include "CalibrationRetractionDialog.hpp"
 
+#include <wx/display.h>
+#include <wx/file.h>
+#include <wx/scrolwin.h>
+#include <wx/wupdlock.h>
+
+#include "libslic3r/Config/AppConfig.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Utils.hpp"
-#include "libslic3r/AppConfig.hpp"
+
 #include "GLCanvas3D.hpp"
 #include "GUI.hpp"
 #include "GUI_ObjectList.hpp"
 #include "I18N.hpp"
+#include "Jobs/Worker.hpp"
 #include "MsgDialog.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
-
-#include <wx/scrolwin.h>
-#include <wx/display.h>
-#include <wx/file.h>
-#include <wx/wupdlock.h>
+#include "Widgets/ComboBox.hpp"
 #include "wxExtensions.hpp"
-
+/*
+Provides retraction calibration samples to the plater. Geometry creation assigns
+the sample settings and configures each object to finish before moving on.
+    CalibrationRetractionDialog::create_geometry() -> prepare samples and settings
+        set_deserialize_strict() -> select By object; set_key_value() -> use a zero height step
+*/
 #if ENABLE_SCROLLABLE
 static wxSize get_screen_size(wxWindow* window)
 {
@@ -105,6 +118,18 @@ void CalibrationRetractionDialog::remove_slowdown(wxCommandEvent& event_args) {
 }
 
 void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
+    size_t nb_items = 1;
+    if (decr_temp->GetSelection() == 1) {
+        nb_items = 2;
+    } else if (decr_temp->GetSelection() == 2 || decr_temp->GetSelection() == 4) {
+        nb_items = 3;
+    } else if (decr_temp->GetSelection() == 3) {
+        nb_items = 4;
+    } else if (decr_temp->GetSelection() == 5) {
+        nb_items = 5;
+    }
+    if (nb_items > 1 && !require_plan_builder(true))
+        return;
     Plater* plat = this->main_frame->plater();
     Model& model = plat->model();
     if (!plat->new_project(L("Retraction calibration")))
@@ -123,23 +148,13 @@ void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
     if (!nb_steps->GetValue().ToLong(&nb_retract)) {
         nb_retract = 15;
     }
-    size_t nb_items = 1;
-    if (decr_temp->GetSelection() == 1) {
-        nb_items = 2;
-    } else if (decr_temp->GetSelection() == 2 || decr_temp->GetSelection() == 4) {
-        nb_items = 3;
-    } else if (decr_temp->GetSelection() == 3) {
-        nb_items = 4;
-    } else if (decr_temp->GetSelection() == 5) {
-        nb_items = 5;
-    }
     int temp_decr = (decr_temp->GetSelection() < 4) ? 10 : 5;
 
 
     std::vector<std::string> items;
     for (size_t i = 0; i < nb_items; i++)
         items.emplace_back((boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "retraction" / "retraction_calibration.amf").string());
-    std::vector<size_t> objs_idx = plat->load_files(items, true, false, false, false);
+    std::vector<size_t> objs_idx = plat->load_files(items, LoadFileOption::LoadModel | LoadFileOption::DontUpdateDirs);
 
 
     assert(objs_idx.size() == nb_items);
@@ -179,7 +194,7 @@ void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
     float xyScale = nozzle_diameter / 0.4;
     //scale z to have 6 layers
     const ConfigOptionFloatOrPercent* first_layer_height_setting = print_config->option<ConfigOptionFloatOrPercent>("first_layer_height");
-    double first_layer_height = first_layer_height_setting->get_abs_value(nozzle_diameter);
+    double first_layer_height = first_layer_height_setting->get_effective_value(nozzle_diameter);
     first_layer_height = nozzle_diameter / 2; //TODO remove and use the user's first_layer_height
     double layer_height = nozzle_diameter / 2.;
     first_layer_height = std::max(first_layer_height, nozzle_diameter / 2.);
@@ -188,7 +203,7 @@ void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
     //do scaling
     if (scale < 0.9 || 1.2 < scale) {
         for (size_t i = 0; i < nb_items; i++)
-            model.objects[objs_idx[i]]->scale(scale, scale, scale);
+            model.objects()[objs_idx[i]].scale(scale, scale, scale);
     }
 
     //add sub-part after scale
@@ -198,18 +213,18 @@ void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
         int mytemp = temp - temp_decr * id_item;
         if (mytemp <= 285 && mytemp >= 180 && mytemp % 5 == 0) {
             filament_temp_item_name.push_back("t" + std::to_string(mytemp) + ".amf");
-            assert(model.objects[objs_idx[id_item]]->volumes.size() == 1);
-            add_part(model.objects[objs_idx[id_item]], (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "filament_temp" / filament_temp_item_name.back()).string(),
+            assert(model.objects()[objs_idx[id_item]].volumes.size() == 1);
+            add_part(&model.objects()[objs_idx[id_item]], (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "filament_temp" / filament_temp_item_name.back()).string(),
                 Vec3d{ 0,0, scale * 0.0 - 4.8 }, Vec3d{ scale,scale,scale });
-            assert(model.objects[objs_idx[id_item]]->volumes.size() == 2);
-            model.objects[objs_idx[id_item]]->volumes[1]->rotate(PI / 2, Vec3d(0, 0, 1));
-            model.objects[objs_idx[id_item]]->volumes[1]->rotate(-PI / 2, Vec3d(1, 0, 0));
-            //model.objects[objs_idx[id_item]]->volumes[1]->rotate(Geometry::deg2rad(plat->config()->opt_float("init_z_rotate")), Axis::Z);
+            assert(model.objects()[objs_idx[id_item]].volumes.size() == 2);
+            model.objects()[objs_idx[id_item]].volumes[1]->rotate(PI / 2, Vec3d(0, 0, 1));
+            model.objects()[objs_idx[id_item]].volumes[1]->rotate(-PI / 2, Vec3d(1, 0, 0));
+            //model.objects()[objs_idx[id_item]].volumes[1]->rotate(Geometry::deg2rad(plat->config()->opt_float("init_z_rotate")), Axis::Z);
         } else {
             filament_temp_item_name.push_back("");
         }
         for (int num_retract = 0; num_retract < nb_retract; num_retract++) {
-            add_part(model.objects[objs_idx[id_item]], 
+            add_part(&model.objects()[objs_idx[id_item]], 
                 (boost::filesystem::path(Slic3r::resources_dir()) / "calibration" / "retraction" / "retraction_calibration_pillar.amf").string(),
                 Vec3d{ 0,0,scale * 0.7 - 0.3 + scale * num_retract }, Vec3d{ scale,scale,scale });
         }
@@ -221,9 +236,9 @@ void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
 
     /// --- custom config ---
     assert(filament_temp_item_name.size() == nb_items);
-    assert(model.objects.size() == nb_items);
+    assert(model.objects().size() == nb_items);
     for (size_t i = 0; i < nb_items; i++) {
-        ModelObject *current_obj = model.objects[objs_idx[i]];
+        ModelObject *current_obj = &model.objects()[objs_idx[i]];
         //speed
         double perimeter_speed = full_print_config.get_computed_value("perimeter_speed");
         double external_perimeter_speed = full_print_config.get_computed_value("external_perimeter_speed");
@@ -266,7 +281,8 @@ void CalibrationRetractionDialog::create_geometry(wxCommandEvent& event_args) {
     /// --- main config, please modify object config when possible ---
     if (nb_items > 1) {
         DynamicPrintConfig new_print_config = *print_config; //make a copy
-        new_print_config.set_key_value("complete_objects", new ConfigOptionBool(true));
+        new_print_config.set_deserialize_strict("print_plan_builder", "ordering.plan_builder.by_object");
+        new_print_config.set_key_value("complete_objects_step", new ConfigOptionFloat(0.));
         //if skirt, use only one
         if (print_config->option<ConfigOptionInt>("skirts")->get_int() > 0 && print_config->option<ConfigOptionInt>("skirt_height")->get_int() > 0) {
             new_print_config.set_key_value("complete_objects_one_skirt", new ConfigOptionBool(true));

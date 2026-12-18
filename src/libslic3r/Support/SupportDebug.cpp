@@ -1,12 +1,17 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#include "SupportDebug.hpp"
+
 #if 1 //#ifdef SLIC3R_DEBUG
 
-#include "../ClipperUtils.hpp"
-#include "../SVG.hpp"
-#include "../Layer.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/SVG.hpp"
+#include "libslic3r/Layer.hpp"
 
 #include "SupportLayer.hpp"
 
@@ -29,16 +34,16 @@ const char* support_surface_type_to_color_name(const SupporLayerType surface_typ
 
 Point export_support_surface_type_legend_to_svg_box_size()
 {
-    return Point(scale_(1.+10.*8.), scale_(3.)); 
+    return Point(scale_i(1.+10.*8.), scale_i(3.)); 
 }
 
 void export_support_surface_type_legend_to_svg(SVG &svg, const Point &pos)
 {
     // 1st row
-    coord_t pos_x0 = pos(0) + scale_(1.);
+    coord_t pos_x0 = pos(0) + scale_i(1.);
     coord_t pos_x = pos_x0;
-    coord_t pos_y = pos(1) + scale_(1.5);
-    coord_t step_x = scale_(10.);
+    coord_t pos_y = pos(1) + scale_i(1.5);
+    coord_t step_x = scale_i(10.);
     svg.draw_legend(Point(pos_x, pos_y), "top contact"    , support_surface_type_to_color_name(SupporLayerType::TopContact));
     pos_x += step_x;
     svg.draw_legend(Point(pos_x, pos_y), "top iface"      , support_surface_type_to_color_name(SupporLayerType::TopInterface));
@@ -50,7 +55,7 @@ void export_support_surface_type_legend_to_svg(SVG &svg, const Point &pos)
     svg.draw_legend(Point(pos_x, pos_y), "bottom contact" , support_surface_type_to_color_name(SupporLayerType::BottomContact));
     // 2nd row
     pos_x = pos_x0;
-    pos_y = pos(1)+scale_(2.8);
+    pos_y = pos(1) + scale_i(2.8);
     svg.draw_legend(Point(pos_x, pos_y), "raft interface" , support_surface_type_to_color_name(SupporLayerType::RaftInterface));
     pos_x += step_x;
     svg.draw_legend(Point(pos_x, pos_y), "raft base"      , support_surface_type_to_color_name(SupporLayerType::RaftBase));
@@ -82,7 +87,7 @@ void export_print_z_polygons_and_extrusions_to_svg(
     const char                        *path, 
     SupportGeneratorLayer ** const     layers, 
     int                                n_layers,
-    SupportLayer                      &support_layer)
+    Layer                      &support_layer)
 {
     BoundingBox bbox;
     for (int i = 0; i < n_layers; ++ i)
@@ -98,7 +103,19 @@ void export_print_z_polygons_and_extrusions_to_svg(
         svg.draw(to_polylines(layers[i]->polygons), support_surface_type_to_color_name(layers[i]->layer_type));
 
     Polygons polygons_support, polygons_interface;
-    support_layer.support_fills.polygons_covered_by_width(polygons_support, float(SCALED_EPSILON));
+    for (const LayerSliceIsland &island : support_layer.islands()) {
+        for (const LayerRegionIsland &region_island : island.regions_islands()) {
+            if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                        region_island.extrusion(LayerRegionIsland::SUPPORT)
+                                   .polygons_covered_by_width(polygons_support, float(SCALED_EPSILON));
+            }
+            if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                        region_island.extrusion(LayerRegionIsland::SUPPORT_INTERFACE)
+                            .polygons_covered_by_width(polygons_interface, float(SCALED_EPSILON));
+            }
+        }
+    }
+//    support_layer.support_fills.polygons_covered_by_width(polygons_support, float(SCALED_EPSILON));
 //    support_layer.support_interface_fills.polygons_covered_by_width(polygons_interface, SCALED_EPSILON);
     svg.draw(union_ex(polygons_support), "brown");
     svg.draw(union_ex(polygons_interface), "black");

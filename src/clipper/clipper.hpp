@@ -443,6 +443,12 @@ public:
   void ReverseSolution(bool value) {m_ReverseOutput = value;};
   bool StrictlySimple() const {return m_StrictSimple;};
   void StrictlySimple(bool value) {m_StrictSimple = value;};
+  // Distance below which output vertices are merged after clipping (see CleanOutPolygons()).
+  // Clipper rounds intersections to 1 unit, so its output may contain vertices a few units apart,
+  // spikes and almost collinear vertices; dropping them keeps the result away from that rounding.
+  // 0 disables the cleaning.
+  double CleanDistance() const {return m_CleanDistance;};
+  void CleanDistance(double value) {m_CleanDistance = value;};
   //set the callback function for z value filling on intersections (otherwise Z is 0)
 #ifdef CLIPPERLIB_USE_XYZ
   void ZFillFunction(ZFillCallback zFillFunc) { m_ZFill = zFillFunc; }
@@ -478,6 +484,7 @@ private:
   // Does the result go to a PolyTree or Paths?
   bool                  m_UsingPolyTree; 
   bool                  m_StrictSimple;
+  double                m_CleanDistance;
 #ifdef CLIPPERLIB_USE_XYZ
   ZFillCallback         m_ZFill; //custom callback 
 #endif
@@ -523,6 +530,7 @@ private:
   bool FixupIntersectionOrder();
   void FixupOutPolygon(OutRec &outrec);
   void FixupOutPolyline(OutRec &outrec);
+  void CleanOutPolygons();
   bool FindOwnerFromSplitRecs(OutRec &outRec, OutRec *&currOrfl);
   void FixHoleLinkage(OutRec &outrec);
   bool JoinPoints(Join *j, OutRec* outRec1, OutRec* outRec2);
@@ -541,7 +549,7 @@ class ClipperOffset
 {
 public:
   ClipperOffset(double miterLimit = 2.0, double roundPrecision = 0.25, double shortestEdgeLength = 0.) :
-    MiterLimit(miterLimit), ArcTolerance(roundPrecision), ShortestEdgeLength(shortestEdgeLength), m_lowest(-1, 0) {}
+    MiterLimit(miterLimit), ArcTolerance(roundPrecision), ShortestEdgeLength(shortestEdgeLength), ShrinkWithPositiveFill(false), m_lowest(-1, 0) {}
   ~ClipperOffset() { Clear(); }
   void AddPath(const Path& path, JoinType joinType, EndType endType);
   template<typename PathsProvider>
@@ -551,10 +559,18 @@ public:
   }
   void Execute(Paths& solution, double delta);
   void Execute(PolyTree& solution, double delta);
+  // Raw offset paths before the clean-up union: they may self-intersect and
+  // must be united by the caller with a positive fill.
+  void ExecuteRaw(Paths& solution, double delta);
   void Clear();
   double MiterLimit;
   double ArcTolerance;
   double ShortestEdgeLength;
+  // Clean up negative offsets with a positive-fill union of the offset paths,
+  // as Clipper2 does, instead of a negative-fill union of their complement in
+  // a bounding rectangle. Both cover the same area; the positive fill skips the
+  // rectangle and is cheaper.
+  bool ShrinkWithPositiveFill;
 
 private:
   Paths m_destPolys;

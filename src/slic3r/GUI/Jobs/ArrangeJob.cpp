@@ -1,29 +1,32 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Tomáš Mészáros @tamasmeszaros, Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, David Kocík @kocikdav, Filip Sykala @Jony01, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Arrange input and result application. Model instances and the global tower
+   have arrange polygons; instance-tower proxies are excluded and follow their
+   model-instance translations after arrangement. */
 #include "ArrangeJob.hpp"
 
+#include <numeric>
+#include <random>
+
 #include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/SLAPrint.hpp"
-#include "libslic3r/Geometry/ConvexHull.hpp"
 
-#include "slic3r/GUI/Plater.hpp"
+#include "libnest2d/common.hpp"
+#include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI_ObjectManipulation.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
-#include "slic3r/GUI/format.hpp"
-
-
-#include "libnest2d/common.hpp"
-
-#include <numeric>
-#include <random>
-
+#include "slic3r/GUI/Plater.hpp"
 namespace Slic3r { namespace GUI {
 
 // Cache the wti info
@@ -40,22 +43,22 @@ public:
 
     void apply_arrange_result(const Vec2d& tr, double rotation)
     {
-        m_pos = unscaled(tr); m_rotation = rotation;
+        m_pos = unscale_p(tr); m_rotation = rotation;
         apply_wipe_tower();
     }
     
     ArrangePolygon get_arrange_polygon() const
     {
         Polygon ap({
-            {scaled(m_bb.min)},
-            {scaled(m_bb.max.x()), scaled(m_bb.min.y())},
-            {scaled(m_bb.max)},
-            {scaled(m_bb.min.x()), scaled(m_bb.max.y())}
+            {scale_p(m_bb.min)},
+            {scale_i(m_bb.max.x()), scale_i(m_bb.min.y())},
+            {scale_p(m_bb.max)},
+            {scale_i(m_bb.min.x()), scale_i(m_bb.max.y())}
             });
         
         ArrangePolygon ret;
         ret.poly.contour = std::move(ap);
-        ret.translation  = scaled(m_pos);
+        ret.translation  = scale_p(m_pos);
         ret.rotation     = m_rotation;
         ++ret.priority;
 
@@ -73,8 +76,8 @@ void ArrangeJob::clear_input()
     const Model &model = m_plater->model();
     
     size_t count = 0, cunprint = 0; // To know how much space to reserve
-    for (auto obj : model.objects)
-        for (auto mi : obj->instances)
+    for (const ModelObject &obj : model.objects())
+        for (ModelInstance *mi : obj.instances)
             mi->printable ? count++ : cunprint++;
     
     m_selected.clear();
@@ -105,7 +108,7 @@ void add_brim(arrangement::ArrangePolygon &ap, const ModelConfigObject &config, 
 void ArrangeJob::prepare_all() {
     clear_input();
     
-    for (ModelObject *obj: m_plater->model().objects)
+    for (ModelObject *obj: m_plater->model().object_ptrs())
         for (ModelInstance *mi : obj->instances) {
             ArrangePolygons & cont = mi->printable ? m_selected : m_unprintable;
             arrangement::ArrangePolygon &&ap = get_arrange_poly_(mi);
@@ -118,22 +121,23 @@ void ArrangeJob::prepare_all() {
     }
 }
 
+// Borrow plater model/selection and populate owned arrange inputs including only the global tower; instance proxies do not select it, empty model selection arranges all, and allocation failures propagate.
 void ArrangeJob::prepare_selected() {
     clear_input();
 
     Model &model = m_plater->model();
 
     std::vector<const Selection::InstanceIdxsList *>
-            obj_sel(model.objects.size(), nullptr);
+            obj_sel(model.objects().size(), nullptr);
     
     for (auto &s : m_plater->get_selection().get_content())
         if (s.first < int(obj_sel.size()))
             obj_sel[size_t(s.first)] = &s.second;
 
     // Go through the objects and check if inside the selection
-    for (size_t oidx = 0; oidx < model.objects.size(); ++oidx) {
+    for (size_t oidx = 0; oidx < model.objects().size(); ++oidx) {
         const Selection::InstanceIdxsList * instlist = obj_sel[oidx];
-        ModelObject *mo = model.objects[oidx];
+        ModelObject *mo = &model.objects()[oidx];
 
         std::vector<bool> inst_sel(mo->instances.size(), false);
 
@@ -150,7 +154,7 @@ void ArrangeJob::prepare_selected() {
                                        m_unselected) :
                         m_unprintable;
 
-            add_brim(ap, model.objects[oidx]->config, m_plater);
+            add_brim(ap, model.objects()[oidx].config, m_plater);
             cont.emplace_back(std::move(ap));
         }
     }
@@ -158,8 +162,9 @@ void ArrangeJob::prepare_selected() {
     if (auto wti = get_wipe_tower(*m_plater)) {
         ArrangePolygon &&ap = get_arrange_poly(wti, m_plater);
 
-        auto &cont = m_plater->get_selection().is_wipe_tower() ? m_selected :
-                                                                 m_unselected;
+        const Selection &selection = m_plater->get_selection();
+        ArrangePolygons &cont = selection.is_wipe_tower() && selection.get_first_volume()->volume_idx() == 0 ?
+            m_selected : m_unselected;
 
         cont.emplace_back(std::move(ap));
     }
@@ -182,7 +187,7 @@ static void update_arrangepoly_slaprint(arrangement::ArrangePolygon &ret,
                         po.config().pad_around_object.getBool() *
                           po.config().pad_object_gap.getFloat() );
 
-        pad_infl = scaled(1.1 * infl);
+        pad_infl = scale_i(1.1 * infl);
     }
 
     auto laststep = po.last_completed_step();
@@ -213,13 +218,14 @@ static void update_arrangepoly_slaprint(arrangement::ArrangePolygon &ret,
 static coord_t brim_offset(const PrintObject &po, const ModelInstance &inst)
 {
     const BrimType brim_type         = po.config().brim_type.value;
-    const float    brim_separation   = po.config().brim_separation.getFloat();
+    const ConfigOptionFloat *brim_separation_option = po.config().option<ConfigOptionFloat>("brim_separation");
+    const float    brim_separation   = float(brim_separation_option != nullptr ? brim_separation_option->value : 0.);
     const float    brim_width        = po.config().brim_width.getFloat();
     const bool     has_outer_brim    = brim_type == BrimType::btOuterOnly ||
                                        brim_type == BrimType::btOuterAndInner;
 
     // How wide is the brim? (in scaled units)
-    return  has_outer_brim ? scaled(brim_width + brim_separation) : 0;
+    return  has_outer_brim ? scale_i(brim_width + brim_separation) : 0;
 }
 
 arrangement::ArrangePolygon ArrangeJob::get_arrange_poly_(ModelInstance *mi)
@@ -245,7 +251,7 @@ coord_t get_skirt_offset(const Plater* plater) {
         if (!print.objects().empty() && print.config().skirts.value > 0) {
             double max_skirt_width = 0;
             double max_skirt_spacing = 0;
-            for (unsigned int extruder_id : print.object_extruders()) {
+            for (extruder_index_t extruder_id : print.object_extruders()) {
                 Flow   flow = print.skirt_flow(extruder_id);
                 max_skirt_width = std::max(max_skirt_width, flow.width());
                 max_skirt_spacing = std::max(max_skirt_spacing, flow.spacing());
@@ -256,7 +262,7 @@ coord_t get_skirt_offset(const Plater* plater) {
         }
     }
 
-    return scaled(skirt_inset);
+    return scale_i(skirt_inset);
 }
 
 void ArrangeJob::prepare()
@@ -413,7 +419,7 @@ get_wipe_tower_arrangepoly(const Plater &plater)
 
 double bed_stride(const Plater *plater) {
     double bedwidth = plater->build_volume().bounding_volume().size().x();
-    return scaled<double>((1. + LOGICAL_BED_GAP) * bedwidth);
+    return scale_d((1. + LOGICAL_BED_GAP) * bedwidth);
 }
 
 template<>
@@ -450,8 +456,8 @@ arrangement::ArrangeParams get_arrange_params(Plater *p)
 
     arrangement::ArrangeParams params;
     params.allow_rotations = settings->is_rotation_enabled();
-    params.min_obj_distance = scaled(settings->get_distance_from_objects());
-    params.min_bed_distance = scaled(settings->get_distance_from_bed());
+    params.min_obj_distance = scale_i(settings->get_distance_from_objects());
+    params.min_bed_distance = scale_i(settings->get_distance_from_bed());
 
     arrangement::Pivots pivot = arrangement::Pivots::Center;
 

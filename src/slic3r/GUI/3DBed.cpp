@@ -1,27 +1,12 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, Filip Sykala @Jony01, Lukáš Matěna @lukasmatena, Oleksandra Iushchenko @YuSanka
 ///|/ Copyright (c) 2022 Michael Kirsch
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/libslic3r.h"
 
 #include "3DBed.hpp"
-
-#include "libslic3r/Polygon.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/BoundingBox.hpp"
-#include "libslic3r/GCode/PostProcessor.hpp"
-#include "libslic3r/Geometry/Circle.hpp"
-#include "libslic3r/Tesselate.hpp"
-#include "libslic3r/PresetBundle.hpp"
-
-#include "GUI.hpp"
-#include "GUI_App.hpp"
-#include "GLCanvas3D.hpp"
-#include "Plater.hpp"
-#include "Camera.hpp"
-
-#include <GL/glew.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -31,6 +16,49 @@
 #include <boost/property_tree/ini_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
+#include <GL/glew.h>
+
+#include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/Geometry/Circle.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Polygon.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Tesselate.hpp"
+
+#include "Camera.hpp"
+#include "GLCanvas3D.hpp"
+#include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "OpenGLManager.hpp"
+#include "Plater.hpp"
+
+/*
+Build and render the print bed displayed by the 3D canvas. The configured bed
+shape supplies its outline; this module prepares the surface, grid, coordinate
+axes and optional model or texture used for display. Changing the bed invalidates
+the corresponding render data before it is drawn again.
+
+These meshes and buffers are display resources, not printable model geometry.
+Bed3D owns its prepared resources and uses the active OpenGL context when it
+creates, updates or releases GPU objects.
+SVG textures retain their alpha above the bed as well as below it; the shader's
+bottom-side attenuation remains separate from transparent pixels in the image.
+
+Representative direct calls (branches are not a timeline):
+
+    Bed3D::set_shape()
+        |-- detect_type()
+        |-- check_texture()
+        |-- check_model()
+        |-- this->calc_extended_bounding_box()
+        `-- remove_raycasters_for_picking()
+
+    Bed3D::render()
+        `-- render_internal()
+            `-- render_texture(): load/cache SVG or PNG, then blend through printbed
+*/
 static const float GROUND_Z = -0.02f;
 static const Slic3r::ColorRGBA DEFAULT_MODEL_COLOR             = Slic3r::ColorRGBA::DARK_GRAY();
 static const Slic3r::ColorRGBA PICKING_MODEL_COLOR             = Slic3r::ColorRGBA::BLACK();
@@ -135,12 +163,13 @@ bool Bed3D::set_shape(const Pointfs& bed_shape, const double max_print_height, c
     const BoundingBox bbox = m_contour.contour.bounding_box();
     if (!bbox.defined)
         throw RuntimeError(std::string("Invalid bed shape"));
-    m_polygon = offset(m_contour.contour, (float)bbox.radius() * 1.7f, jtRound, scale_(0.5)).front();
+    m_polygon = offset(m_contour.contour, (float)bbox.radius() * 1.7f, jtRound, (float)scale_d(0.5)).front();
 
     m_triangles.reset();
     m_gridlines.reset();
     m_gridlines_big.reset();
     m_gridlines_small.reset();
+    m_gridlines_camera.reset();
     m_contourlines.reset();
     m_texture.reset();
     m_model.reset();
@@ -166,18 +195,18 @@ Point Bed3D::point_projection(const Point& point) const
     return m_polygon.point_projection(point).first;
 }
 
-void Bed3D::render(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, float scale_factor, bool show_texture)
+void Bed3D::render(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, float scale_factor, bool show_texture, double show_camera_grid)
 {
-    render_internal(canvas, view_matrix, projection_matrix, bottom, scale_factor, show_texture, false);
+    render_internal(canvas, view_matrix, projection_matrix, bottom, scale_factor, show_texture, false, show_camera_grid);
 }
 
 void Bed3D::render_for_picking(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, float scale_factor)
 {
-    render_internal(canvas, view_matrix, projection_matrix, bottom, scale_factor, false, true);
+    render_internal(canvas, view_matrix, projection_matrix, bottom, scale_factor, false, true, 0);
 }
 
 void Bed3D::render_internal(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, float scale_factor,
-    bool show_texture, bool picking)
+    bool show_texture, bool picking, double show_camera_grid)
 {
     m_scale_factor = scale_factor;
 
@@ -187,9 +216,9 @@ void Bed3D::render_internal(GLCanvas3D& canvas, const Transform3d& view_matrix, 
 
     switch (m_type)
     {
-    case Type::System: { render_system(canvas, view_matrix, projection_matrix, bottom, show_texture); break; }
+    case Type::System: { render_system(canvas, view_matrix, projection_matrix, bottom, show_texture, show_camera_grid); break; }
     default:
-    case Type::Custom: { render_custom(canvas, view_matrix, projection_matrix, bottom, show_texture, picking); break; }
+    case Type::Custom: { render_custom(canvas, view_matrix, projection_matrix, bottom, show_texture, picking, show_camera_grid); break; }
     }
 
     glsafe(::glDisable(GL_DEPTH_TEST));
@@ -282,7 +311,8 @@ void Bed3D::init_gridlines()
     Polylines axes_lines;
     Polylines axes_lines_big;
     Polylines axes_lines_small;
-    coord_t step = scale_t(5);
+    Polylines axes_lines_camera;
+    coord_t step = scale_i(5);
     while (bed_bbox.radius() > step * 100) {
         step *= 10;
     }
@@ -296,6 +326,7 @@ void Bed3D::init_gridlines()
             axes_lines_small.push_back(line);
         else
             axes_lines.push_back(line);
+        axes_lines_camera.push_back(line);
     }
     for (coord_t y = bed_bbox.min.y(), idx = 0; y <= bed_bbox.max.y(); y += step, idx++) {
         Polyline line;
@@ -307,6 +338,7 @@ void Bed3D::init_gridlines()
             axes_lines_small.push_back(line);
         else
             axes_lines.push_back(line);
+        axes_lines_camera.push_back(line);
     }
 
     // clip with a slightly grown expolygon because our lines lay on the contours and may get erroneously clipped
@@ -314,6 +346,7 @@ void Bed3D::init_gridlines()
     Lines gridlines = to_lines(intersection_pl(axes_lines, contour_offset));
     Lines gridlines_big = to_lines(intersection_pl(axes_lines_big, contour_offset));
     Lines gridlines_small = to_lines(intersection_pl(axes_lines_small, contour_offset));
+    Lines gridlines_camera = to_lines(intersection_pl(axes_lines_camera, contour_offset));
 
     // append bed contours
     Lines contour_lines = to_lines(m_contour);
@@ -326,8 +359,8 @@ void Bed3D::init_gridlines()
 	    init_data.reserve_indices(2 * grid_lines.size());
 
 	    for (const Slic3r::Line& l : grid_lines) {
-	        init_data.add_vertex(Vec3f(unscale<float>(l.a.x()), unscale<float>(l.a.y()), GROUND_Z));
-	        init_data.add_vertex(Vec3f(unscale<float>(l.b.x()), unscale<float>(l.b.y()), GROUND_Z));
+	        init_data.add_vertex(Vec3f((float)unscaled(l.a.x()), (float)unscaled(l.a.y()), GROUND_Z));
+	        init_data.add_vertex(Vec3f((float)unscaled(l.b.x()), (float)unscaled(l.b.y()), GROUND_Z));
 	        const unsigned int vertices_counter = (unsigned int)init_data.vertices_count();
 	        init_data.add_line(vertices_counter - 2, vertices_counter - 1);
 	    }
@@ -337,6 +370,7 @@ void Bed3D::init_gridlines()
     createGrid(gridlines, m_gridlines);
     createGrid(gridlines_big, m_gridlines_big);
     createGrid(gridlines_small, m_gridlines_small);
+    createGrid(gridlines_camera, m_gridlines_camera);
 }
 
 void Bed3D::init_contourlines()
@@ -355,8 +389,8 @@ void Bed3D::init_contourlines()
     init_data.reserve_indices(2 * contour_lines.size());
 
     for (const Slic3r::Line& l : contour_lines) {
-        init_data.add_vertex(Vec3f(unscale<float>(l.a.x()), unscale<float>(l.a.y()), GROUND_Z));
-        init_data.add_vertex(Vec3f(unscale<float>(l.b.x()), unscale<float>(l.b.y()), GROUND_Z));
+        init_data.add_vertex(Vec3f((float)unscaled(l.a.x()), (float)unscaled(l.a.y()), GROUND_Z));
+        init_data.add_vertex(Vec3f((float)unscaled(l.b.x()), (float)unscaled(l.b.y()), GROUND_Z));
         const unsigned int vertices_counter = (unsigned int)init_data.vertices_count();
         init_data.add_line(vertices_counter - 2, vertices_counter - 1);
     }
@@ -407,28 +441,32 @@ void Bed3D::render_grid(bool bottom, bool has_model)
         grid_color = DEFAULT_SOLID_GRID_COLOR;
     else if (bottom)
         grid_color = DEFAULT_TRANSPARENT_GRID_COLOR;
-#if ENABLE_GL_CORE_PROFILE
-    if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
-        glsafe(::glLineWidth(0.5f * m_scale_factor));
-    m_gridlines_small.set_color(grid_color);
-    m_gridlines_small.render();
-#if ENABLE_GL_CORE_PROFILE
-    if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
-         glsafe(::glLineWidth(1.5f * m_scale_factor));
+    float line_width = OpenGLManager::get_gl_info().get_min_line_width();
+    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
+        glsafe(::glLineWidth(line_width * m_scale_factor));
+        m_gridlines_small.set_color(grid_color);
+        m_gridlines_small.render();
+        line_width += 1;
+    }
+    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
+        glsafe(::glLineWidth(line_width * m_scale_factor));
+        line_width *= 2;
+    }
     m_gridlines.set_color(grid_color);
     m_gridlines.render();
-#if ENABLE_GL_CORE_PROFILE
-    if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
-        glsafe(::glLineWidth(3.0f * m_scale_factor));
+    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
+        glsafe(::glLineWidth(line_width * m_scale_factor));
+    }
     m_gridlines_big.set_color(grid_color);
     m_gridlines_big.render();
 }
 
-void Bed3D::render_system(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, bool show_texture)
-{
+void Bed3D::render_system(GLCanvas3D &canvas,
+                          const Transform3d &view_matrix,
+                          const Transform3d &projection_matrix,
+                          bool bottom,
+                          bool show_texture,
+                          double show_camera_grid) {
     if (!bottom)
         render_model(view_matrix, projection_matrix);
 
@@ -436,6 +474,47 @@ void Bed3D::render_system(GLCanvas3D& canvas, const Transform3d& view_matrix, co
         render_texture(bottom, canvas, view_matrix, projection_matrix);
     else if (bottom)
         render_contour(view_matrix, projection_matrix);
+
+    if (show_camera_grid != 0) {
+        render_camera_grid(view_matrix, projection_matrix, bottom, show_camera_grid);
+    }
+}
+
+void Bed3D::render_camera_grid(const Transform3d &view_matrix,
+                               const Transform3d &projection_matrix,
+                               bool bottom,
+                               double camera_z) {
+    init_gridlines();
+
+    GLShaderProgram *shader = wxGetApp().get_shader("flat");
+    if (shader != nullptr) {
+
+        shader->start_using();
+
+        Transform3d translate = Geometry::translation_transform(Vec3d(0,0,camera_z));
+        Transform3d finalmat = view_matrix * translate;
+        shader->set_uniform("view_model_matrix", finalmat);
+        shader->set_uniform("projection_matrix", projection_matrix);
+
+        glsafe(::glEnable(GL_DEPTH_TEST));
+        glsafe(::glEnable(GL_BLEND));
+        glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+
+        // draw grid
+        ColorRGBA grid_color = m_grid_color;
+        if (!bottom)
+            grid_color = DEFAULT_SOLID_GRID_COLOR;
+        else
+            grid_color = DEFAULT_TRANSPARENT_GRID_COLOR;
+        if (OpenGLManager::get_gl_info().get_max_line_width() > 1)
+            glsafe(::glLineWidth(std::max(OpenGLManager::get_gl_info().get_min_line_width(), 0.5f) * m_scale_factor));
+        m_gridlines_camera.set_color(grid_color);
+        m_gridlines_camera.render();
+
+        glsafe(::glDisable(GL_BLEND));
+
+        shader->stop_using();
+    }
 }
 
 void Bed3D::render_texture(bool bottom, GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix)
@@ -509,6 +588,7 @@ void Bed3D::render_texture(bool bottom, GLCanvas3D& canvas, const Transform3d& v
         shader->set_uniform("view_model_matrix", view_matrix);
         shader->set_uniform("projection_matrix", projection_matrix);
         shader->set_uniform("transparent_background", bottom);
+        shader->set_uniform("solid_color", false);
         shader->set_uniform("svg_source", boost::algorithm::iends_with(m_texture.get_source(), ".svg"));
 
         glsafe(::glEnable(GL_DEPTH_TEST));
@@ -593,20 +673,34 @@ void Bed3D::render_model(const Transform3d& view_matrix, const Transform3d& proj
     }
 }
 
-void Bed3D::render_custom(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, bool show_texture, bool picking)
-{
+void Bed3D::render_custom(GLCanvas3D &canvas,
+                          const Transform3d &view_matrix,
+                          const Transform3d &projection_matrix,
+                          bool bottom,
+                          bool show_texture,
+                          bool picking,
+                          double show_camera_grid) {
     if (m_texture_filename.empty() && m_model_filename.empty()) {
+        if (show_camera_grid < 0) {
+            render_camera_grid(view_matrix, projection_matrix, bottom, show_camera_grid);
+        }
         render_default(bottom, picking, show_texture, view_matrix, projection_matrix);
-        return;
+        if (show_camera_grid > 0) {
+            render_camera_grid(view_matrix, projection_matrix, bottom, show_camera_grid);
+        }
+    } else {
+        if (!bottom)
+            render_model(view_matrix, projection_matrix);
+
+        if (show_texture)
+            render_texture(bottom, canvas, view_matrix, projection_matrix);
+        else if (bottom)
+            render_contour(view_matrix, projection_matrix);
+        if (show_camera_grid != 0) {
+            render_camera_grid(view_matrix, projection_matrix, bottom, show_camera_grid);
+        }
     }
 
-    if (!bottom)
-        render_model(view_matrix, projection_matrix);
-
-    if (show_texture)
-        render_texture(bottom, canvas, view_matrix, projection_matrix);
-    else if (bottom)
-        render_contour(view_matrix, projection_matrix);
 }
 
 void Bed3D::render_default(bool bottom, bool picking, bool show_texture, const Transform3d& view_matrix, const Transform3d& projection_matrix)
@@ -661,10 +755,9 @@ void Bed3D::render_contour(const Transform3d& view_matrix, const Transform3d& pr
         glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 
         // draw contour
-#if ENABLE_GL_CORE_PROFILE
-        if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
-            glsafe(::glLineWidth(1.5f * m_scale_factor));
+        if (OpenGLManager::get_gl_info().get_max_line_width() > 1)
+            glsafe(::glLineWidth(std::max(OpenGLManager::get_gl_info().get_min_line_width() + 1.f, 1.5f) *
+                                 m_scale_factor));
         m_contourlines.render();
 
         glsafe(::glDisable(GL_BLEND));

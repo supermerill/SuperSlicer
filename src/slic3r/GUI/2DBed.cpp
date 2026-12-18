@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2022 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Vojtěch Král @vojtechkral
 ///|/
 ///|/ ported from lib/Slic3r/GUI/2DBed.pm:
@@ -5,16 +6,19 @@
 ///|/ Copyright (c) Slic3r 2015 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "2DBed.hpp"
-#include "GUI_App.hpp"
 
 #include <wx/dcbuffer.h>
 
 #include "libslic3r/BoundingBox.hpp"
-#include "libslic3r/Geometry.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/PointUtils.hpp"
 
+#include "GUI_App.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -126,8 +130,8 @@ void Bed_2D::repaint(const std::vector<Vec2d>& shape)
 	for (auto pl : polylines_small)
 	{
 		for (size_t i = 0; i < pl.points.size() - 1; i++) {
-			Point pt1 = to_pixels(unscale(pl.points[i]), ch);
-			Point pt2 = to_pixels(unscale(pl.points[i + 1]), ch);
+			Point pt1 = to_pixels(unscale_p(pl.points[i]), ch);
+			Point pt2 = to_pixels(unscale_p(pl.points[i + 1]), ch);
 			dc.DrawLine(pt1(0), pt1(1), pt2(0), pt2(1));
 		}
 	}
@@ -135,8 +139,8 @@ void Bed_2D::repaint(const std::vector<Vec2d>& shape)
 	for (auto pl : polylines)
 	{
 		for (size_t i = 0; i < pl.points.size() - 1; i++) {
-			Point pt1 = to_pixels(unscale(pl.points[i]), ch);
-			Point pt2 = to_pixels(unscale(pl.points[i + 1]), ch);
+			Point pt1 = to_pixels(unscale_p(pl.points[i]), ch);
+			Point pt2 = to_pixels(unscale_p(pl.points[i + 1]), ch);
 			dc.DrawLine(pt1(0), pt1(1), pt2(0), pt2(1));
 		}
 	}
@@ -144,8 +148,8 @@ void Bed_2D::repaint(const std::vector<Vec2d>& shape)
 	for (auto pl : polylines_big)
 	{
 		for (size_t i = 0; i < pl.points.size() - 1; i++) {
-			Point pt1 = to_pixels(unscale(pl.points[i]), ch);
-			Point pt2 = to_pixels(unscale(pl.points[i + 1]), ch);
+			Point pt1 = to_pixels(unscale_p(pl.points[i]), ch);
+			Point pt2 = to_pixels(unscale_p(pl.points[i + 1]), ch);
 			dc.DrawLine(pt1(0), pt1(1), pt2(0), pt2(1));
 		}
 	}

@@ -5,9 +5,32 @@
 #include "NFPConcave_Tesselate.hpp"
 
 #include <libslic3r/ClipperUtils.hpp>
+#include <libslic3r/PointUtils.hpp>
 #include <libslic3r/Tesselate.hpp>
 
 #include "NFP.hpp"
+
+// This file splits concave parts into triangles on the integer grid for arrangement.
+// It also merges convex no-fit polygons for pairs of triangles from two parts.
+// A no-fit polygon is the set of positions of a movable part's reference vertex
+// (largest Y, then largest X) where it would overlap a fixed part.
+// Because nfp_convex_convex() starts each result at (0, 0) without using the fixed
+// triangle's position, the deprecated nfp_concave_concave_tess() does not place the region relative to fixed.
+// Use arr2::calculate_nfp() instead.
+//
+//   convex_decomposition_tess(Polygon) wraps the polygon with no holes.
+//     convex_decomposition_tess(ExPolygon) builds integer-grid triangles for one part.
+//       triangulate_expolygon_2d() supplies triangle vertices in millimetres.
+//       Each vertex is rounded to the nearest grid point; two-point triangles are dropped.
+//   convex_decomposition_tess(ExPolygons) concatenates triangles from every part.
+//     convex_decomposition_tess(ExPolygon) decomposes each part in turn.
+//
+//   nfp_concave_concave_tess() combines convex no-fit polygons for two parts.
+//     convex_decomposition_tess() splits each part into triangles.
+//     nfp_convex_convex() builds one polygon per triangle pair from edge directions.
+//     translate() moves each polygon by the whole movable part's reference vertex
+//       minus the movable triangle's reference vertex.
+//     union_ex() merges the moved polygons.
 
 namespace Slic3r {
 
@@ -22,8 +45,15 @@ Polygons convex_decomposition_tess(const ExPolygon &expoly)
 
     auto ret = Slic3r::reserve_polygons(tr.size() / 3);
     for (size_t i = 0; i < tr.size(); i += 3) {
-        ret.emplace_back(
-            Polygon{scaled(tr[i]), scaled(tr[i + 1]), scaled(tr[i + 2])});
+        // Round to the nearest grid point to reduce the risk of reversing a narrow triangle.
+        Polygon tri{
+            Point::round(tr[i] * UNSCALING_FACTOR),
+            Point::round(tr[i + 1] * UNSCALING_FACTOR),
+            Point::round(tr[i + 2] * UNSCALING_FACTOR)};
+        // Polygon's constructor drops the last point when both coordinates are within
+        // SCALED_EPSILON / 2 of the first; skip triangles reduced to two points.
+        if (tri.size() == 3)
+            ret.emplace_back(std::move(tri));
     }
 
     return ret;

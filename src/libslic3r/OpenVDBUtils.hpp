@@ -1,11 +1,18 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef OPENVDBUTILS_HPP
 #define OPENVDBUTILS_HPP
 
-#include <libslic3r/TriangleMesh.hpp>
+#include <functional>
+#include <memory>
+
+#include <libslic3r/Point.hpp>
+
+struct indexed_triangle_set;
 
 namespace Slic3r {
 

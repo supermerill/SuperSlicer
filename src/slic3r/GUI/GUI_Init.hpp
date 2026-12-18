@@ -1,14 +1,20 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 David Kocík @kocikdav, Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_Init_hpp_
 #define slic3r_GUI_Init_hpp_
 
-#include <libslic3r/Preset.hpp>
-#include <libslic3r/PrintConfig.hpp>
+#include <memory>
 
+#include "libslic3r/Config/Preset.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 namespace Slic3r {
+
+class AppConfig;
 
 namespace GUI {
 
@@ -28,11 +34,13 @@ struct GUI_InitParams
     std::vector<std::string>    load_configs;
     DynamicPrintConfig          extra_config;
     std::vector<std::string>    input_files;
+    std::string                 open_project; // Path to open as a project instead of importing positional inputs.
 
     bool                        start_as_gcodeviewer;
     bool                        start_downloader;
     bool                        delete_after_load;
     std::string                 download_url;
+    std::unique_ptr<AppConfig>  app_config;
 #if ENABLE_GL_CORE_PROFILE
 		std::pair<int, int>         opengl_version;
 		bool                        opengl_debug;

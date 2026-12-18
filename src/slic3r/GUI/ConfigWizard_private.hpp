@@ -1,39 +1,41 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 David Kocík @kocikdav, Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Enrico Turri @enricoturri1966, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2022 Sebastian Nadorp @snadorp
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_ConfigWizard_private_hpp_
 #define slic3r_ConfigWizard_private_hpp_
 
-#include "ConfigWizard.hpp"
-
-#include <vector>
+#include <functional>
 #include <set>
 #include <unordered_map>
-#include <functional>
+#include <vector>
+
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 
-#include <wx/panel.h>
 #include <wx/button.h>
-#include <wx/choice.h>
-#include <wx/spinctrl.h>
-#include <wx/listbox.h>
 #include <wx/checklst.h>
-#include <wx/radiobut.h>
+#include <wx/choice.h>
 #include <wx/html/htmlwin.h>
+#include <wx/listbox.h>
+#include <wx/panel.h>
+#include <wx/radiobut.h>
+#include <wx/spinctrl.h>
 
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "slic3r/Utils/PresetUpdater.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+
 #include "BedShapeDialog.hpp"
+#include "ConfigWizard.hpp"
 #include "GUI.hpp"
 #include "SavePresetDialog.hpp"
-#include "wxExtensions.hpp"
-
+#include "slic3r/Utils/PresetUpdater.hpp"
 #include "Widgets/SpinInput.hpp"
-
+#include "wxExtensions.hpp"
 namespace fs = boost::filesystem;
 
 namespace Slic3r {
@@ -174,6 +176,9 @@ struct PageWelcome: ConfigWizardPage
     wxStaticText *welcome_text;
     wxCheckBox *cbox_reset;
     wxCheckBox *cbox_integrate;
+    wxButton   *bt_new_vendor;
+
+    ConfigWizard::RunReason run_reason;
 
     PageWelcome(ConfigWizard *parent);
 
@@ -481,7 +486,9 @@ struct PageFirmware: ConfigWizardPage
     const ConfigOptionDef &gcode_opt;
     wxChoice *gcode_picker;
 
-    PageFirmware(ConfigWizard *parent);
+    // Show the firmware labels. Select the entry that matches the gcode_flavor default in firmware_selector,
+    // or the first entry if none matches.
+    PageFirmware(ConfigWizard *parent, const ConfigOptionDef &firmware_selector);
     virtual void apply_custom_config(DynamicPrintConfig &config);
 };
 
@@ -654,6 +661,7 @@ struct ConfigWizard::priv
         , sla_materials(T_SLA)
     {}
 
+    // Rebuild the index of pages. Include only the pages the user can visit, given their choices.
     void load_pages();
     void init_dialog_size();
 
@@ -677,6 +685,8 @@ struct ConfigWizard::priv
 
     bool on_bnt_finish();
     bool check_and_install_missing_materials(Technology technology, const std::string &only_for_model_id = std::string());
+    // Apply the selected profiles and settings. Return false if setup cannot finish.
+    // Set apply_keeped_changes to true if unsaved preset edits must be reapplied; otherwise leave it unchanged.
     bool apply_config(AppConfig *app_config, PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes);
     // #ys_FIXME_alise
     void update_presets_in_config(const std::string& section, const std::string& alias_key, bool add);

@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # This script can download and compile dependencies, compile SuperSlicer
-# and optional build a .tgz and an appimage.
+# and optionally publish a .tgz and a DMG.
 #
 # Original script from SuperSlicer by supermerill https://github.com/supermerill/SuperSlicer
 #
@@ -74,8 +74,7 @@ then
     exit -1
 fi
 
-BUILD_ARCH="x86_64"
-BUILD_ARCH_x86="x86_64"
+BUILD_ARCH="$Processor"
 
 while getopts ":idaxbhcsltwrv" opt; do
   case ${opt} in
@@ -108,36 +107,22 @@ while getopts ":idaxbhcsltwrv" opt; do
     c)
         BUILD_XCODE="1"
         ;;
-	v )
-		VERSION_DATE="1"
-		;;
+    v) VERSION_DATE=1 ;;
     w )
         BUILD_WIPE="1"
         ;;
     r )
         BUILD_CLEANDEPEND="1"
         ;;
-    h ) echo "Usage: ./BuildMacOS.sh [-h][-w][-d][-r][-a][-x][-b][-c][-s][-t][-i]"
-        echo "   -h: this message"
-        echo "   -w: wipe build directories before building"
-        echo "   -d: build dependencies"
-        echo "   -r: clean dependencies building files (reduce disk usage)"
-        echo "   -a: build for arm64 (Apple Silicon)"
-        echo "   -x: build for x86_64 (Intel)"
-        echo "   -b: build with debug symbols"
-        echo "   -c: build for XCode"
-        echo "   -s: build Slic3r/SuperSlicer"
-        echo "   -t: build tests (in combination with -s)"
-        echo "   -i: generate DMG image (optional)\n"
-		echo "   -v: change the version 'UNKNOWN' to the date of the day"
-        exit 0
+    h ) show_help=yes
         ;;
+    * ) exit 2 ;;
   esac
 done
 
-if [ $OPTIND -eq 1 ]
+if [[ $OPTIND -eq 1 || -n "$show_help" ]]
 then
-    echo "Usage: ./BuildLinux.sh [-h][-w][-d][-r][-a][-x][-b][-c][-s][-t][-i]"
+    echo "Usage: ./BuildMacOS.sh [-h][-w][-d][-r][-a][-x][-b][-c][-s][-l][-t][-i][-v]"
     echo "   -h: this message"
     echo "   -w: wipe build directories before building"
     echo "   -d: build dependencies"
@@ -146,89 +131,37 @@ then
     echo "   -x: build for x86_64 (Intel)"
     echo "   -b: build with debug symbols"
     echo "   -c: build for XCode"
-    echo "   -s: build Slic3r/SuperSlicer"
-    echo "   -t: build tests (in combination with -s)"
-    echo -e "   -i: Generate DMG image (optional)\n"
+    echo "   -s: build Slic3r and prepare the staging bundle"
+    echo "   -l: update the language .pot file (requires -s)"
+    echo "   -t: enable tests when configuring a native build with -s"
+    echo "   -v: replace UNKNOWN with today's date when configuring with -s"
+    echo "   -i: publish .tgz and DMG without modifying staging from this or an earlier -s"
     exit 0
 fi
 
 echo "Build architecture: ${BUILD_ARCH}"
 echo "Build IMG_ARCH=${BUILD_IMG_ARCH}\n"
 
-echo "\nls /Applications:\n"
-ls /Applications
-echo "\nnls /Applications/Xcode_14.3.1.app:\n"
-ls /Applications/Xcode_14.3.1.app
-echo "\nnls /Applications/Xcode_14.3.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs:\n"
-ls /Applications/Xcode_14.3.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs
-echo "\nnls /Applications/Xcode_14.3.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX13.3.sdk/usr/lib:\n"
-ls /Applications/Xcode_14.3.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX13.3.sdk/usr/lib
-echo "\nnls /Applications/Xcode_15.2.0.app:\n"
-ls /Applications/Xcode_15.2.0.app
-echo "\nnls /Applications/Xcode_15.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs:\n"
-ls /Applications/Xcode_15.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs
-echo "\nnls /Applications/Xcode_15.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX14.2.sdk/usr/lib:\n"
-ls /Applications/Xcode_15.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX14.2.sdk/usr/lib
-echo "\nnls /Applications/Xcode_15.4.0.app:\n"
-ls /Applications/Xcode_15.4.0.app
-echo "\nnls /Applications/Xcode_15.4.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs:\n"
-ls /Applications/Xcode_15.4.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs
-echo "\nnls /Applications/Xcode_15.4.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX14.4.sdk/usr/lib:\n"
-ls /Applications/Xcode_15.4.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX14.4.sdk/usr/lib
-echo "\nnls /Applications/Xcode_16.2.0.app:\n"
-ls /Applications/Xcode_16.2.0.app
-echo "\nnls /Applications/Xcode_16.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs:\n"
-ls /Applications/Xcode_16.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs
-echo "\nnls /Applications/Xcode_16.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk/usr/lib:\n"
-ls /Applications/Xcode_16.2.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk/usr/lib
-
-# if [[ "$BUILD_ARCH" == "$BUILD_ARCH_x86" ]]
-# then
-    # echo "Switch to xcode Xcode_14.3.1"
-    # sudo xcode-select -s /Applications/Xcode_14.3.1.app/Contents/Developer
-    # sudo mv -f /Applications/Xcode_15.0.1.app /Applications/NO_Xcode_15.0.1.app
-    # sudo mv -f /Applications/Xcode_15.0.app /Applications/NO_Xcode_15.0.app
-    # sudo mv -f /Applications/Xcode_15.1.0.app Applications/NO_Xcode_15.1.0.app
-    # sudo mv -f /Applications/Xcode_15.1.app /Applications/NO_Xcode_15.1.app
-    # sudo mv -f /Applications/Xcode_15.2.0.app /Applications/NO_Xcode_15.2.0.app
-    # sudo mvv /Applications/Xcode_15.2.app /Applications/NO_Xcode_15.2.app
-# fi
-
-# Iconv: /Applications/Xcode_13.2.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.1.sdk/usr/lib/libiconv.tbd
-echo "\nbrew --prefix libiconv:\n"
-brew --prefix libiconv
-echo "\nbrew --prefix zstd:\n"
-brew --prefix zstd
-# not enough to fix the issue on cross-compiling
-#if [[ -n "$BUILD_ARCH" ]]
-#then
-#    export LIBRARY_PATH=$LIBRARY_PATH:$(brew --prefix libiconv)/lib/
-#fi
-
-export $BUILD_ARCH
-export LIBRARY_PATH=$LIBRARY_PATH:$(brew --prefix zstd)/lib/
+export BUILD_ARCH
+set -e
+zstd_prefix=$(brew --prefix zstd)
+export LIBRARY_PATH=$LIBRARY_PATH:$zstd_prefix/lib/
 
 echo -n "[1/8] Updating submodules..."
 {
     # update submodule profiles
-    pushd resources/profiles
-    git submodule update --init
-    popd
+    pushd resources/profiles || { echo "Cannot enter resources/profiles; rerun -s" >&2; exit 1; }
+    git submodule update --init || { echo "Profile update failed; rerun -s" >&2; exit 1; }
+    popd || { echo "Cannot leave resources/profiles; rerun -s" >&2; exit 1; }
 } #> $ROOT/build/Build.log # Capture all command output
 echo "done"
 
 
-if [[ -n "$VERSION_DATE" ]]
-then
-    echo -n "[2/8] Changing date in version ... "
-    # change date in version
-    sed "s/+UNKNOWN/-$(date '+%F')/" version.inc > version.date.inc
-    echo "done"
-else
-    echo -n "[2/8] Changing date in version: remove UNKNOWN ... "
-    sed "s/+UNKNOWN//" version.inc > version.date.inc
-    echo "done"
-fi
+config=Release
+if [[ -n "$BUILD_DEBUG" ]]; then config=Debug; fi
+export SLIC3R_IMAGE_CONFIG="$config"
+deployment=15.0
+selection="$deployment $BUILD_ARCH $config"
 
 if [[ -n "$BUILD_DEPS" ]]
 then
@@ -244,95 +177,24 @@ then
         mkdir deps/build
     fi
     echo -e " \n[3/8] Configuring dependencies ... \n"
-    BUILD_ARGS=""
-    if [[ -n "$BUILD_ARCH" ]]
-    then
-        BUILD_ARGS="${BUILD_ARGS}  -DCMAKE_OSX_ARCHITECTURES:STRING=${BUILD_ARCH}"
-    fi
-    if [[ -n "$BUILD_DEBUG" ]]
-    then
-        BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TYPE=Debug"
-    fi
-    pushd deps/build > /dev/null
-    # cmake deps
-    if [[ "$BUILD_ARCH" == "$BUILD_ARCH_x86" ]]
-    then
-        echo "Cmake command: cmake .. -DCMAKE_OSX_DEPLOYMENT_TARGET=\"10.14\" ${BUILD_ARCH} "
-        cmake .. -DCMAKE_OSX_DEPLOYMENT_TARGET="10.14" $BUILD_ARGS
-    else
-        echo "Cmake command: cmake .. -DCMAKE_OSX_DEPLOYMENT_TARGET=\"10.14\" ${BUILD_ARCH} "
-        cmake .. -DCMAKE_OSX_DEPLOYMENT_TARGET="10.14" $BUILD_ARGS
-    fi
-    if [ $? -eq 0 ]
-    then
-        echo -e "\n ... done\n"
-    else
-        echo -e "\n ... fail\n"
-        exit 1 # terminate and indicate error
-    fi
+    pushd deps/build > /dev/null || { echo "Cannot enter deps/build; rerun -d" >&2; exit 1; }
+    cmake .. -DCMAKE_OSX_ARCHITECTURES:STRING="$BUILD_ARCH" -DCMAKE_BUILD_TYPE:STRING="$config" \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET:STRING="$deployment" || {
+        echo "Dependency configuration failed; rerun -d" >&2
+        exit 1
+    }
     
     echo -e "[4/8] Building dependencies ...\n"
-    if [[ "$BUILD_ARCH" == "$BUILD_ARCH_x86" ]]
-    then
-        # build each dep separatly, seems like it fails less to compile this way.
-        ls .
-        echo -e "[4/8] Building dep_OCCT ...\n"
-        make dep_OCCT -j$NCORES
-        echo -e "[4/8] Building dep_CGAL ...\n"
-        make dep_CGAL -j$NCORES
-        echo -e "[4/8] Building dep_GLEW ...\n"
-        make dep_GLEW -j$NCORES
-        echo -e "[4/8] Building dep_OpenCSG ...\n"
-        make dep_OpenCSG -j$NCORES
-        echo -e "[4/8] Building dep_Cereal ...\n"
-        make dep_Cereal -j$NCORES
-        echo -e "[4/8] Building dep_NLopt ...\n"
-        make dep_NLopt -j$NCORES
-        echo -e "[4/8] Building dep_TBB ...\n"
-        make dep_TBB -j$NCORES
-        echo -e "[4/8] Building dep_OpenEXR ...\n"
-        make dep_OpenEXR -j$NCORES
-        echo -e "[4/8] Building dep_Qhull ...\n"
-        make dep_Qhull -j$NCORES
-        echo -e "[4/8] Building dep_wxWidgets ...\n"
-        make dep_wxWidgets -j$NCORES
-        echo -e "[4/8] Building dep_EXPAT ...\n"
-        make dep_EXPAT -j$NCORES
-        echo -e "[4/8] Building dep_PNG ...\n"
-        make dep_PNG -j$NCORES
-        echo -e "[4/8] Building dep_JPEG ...\n"
-        make dep_JPEG -j$NCORES
-        echo -e "[4/8] Building dep_NanoSVG ...\n"
-        make dep_NanoSVG -j$NCORES
-        echo -e "[4/8] Building dep_Boost ...\n"
-        make dep_Boost -j$NCORES
-        echo -e "[4/8] Building dep_Blosc ...\n"
-        make dep_Blosc -j$NCORES
-        echo -e "[4/8] Building dep_OpenVDB ...\n"
-        make dep_OpenVDB -j$NCORES
-        echo -e "[4/8] Building dep_heatshrink ...\n"
-        make dep_heatshrink -j$NCORES
-        echo -e "[4/8] Building dep_LibBGCode ...\n"
-        make dep_LibBGCode -j$NCORES
-        echo -e "[4/8] Building dep_GMP ...\n"
-        make dep_GMP -j$NCORES
-        echo -e "[4/8] Building dep_MPFR ...\n"
-        make dep_MPFR -j$NCORES
-        echo -e "[4/8] Building dep_Catch2 ...\n"
-        make dep_Catch2 -j$NCORES
-    fi
-
-    # make deps
-    make -j$NCORES
-    if [ $? -eq 0 ]
-    then
-        echo -e "\n ... done\n"
-    else
-        echo -e "\n ... fail\n"
-        exit 1 # terminate and indicate error
-    fi
-
-    popd > /dev/null
+    # Use the configured dependency graph. macOS supplies CURL and does not need the Linux OpenSSL build.
+    cmake --build . --config "$config" --parallel "$NCORES" --target deps || {
+        echo "Dependency build failed for $selection; rerun -d" >&2; exit 1;
+    }
+    for entry in "CMAKE_OSX_ARCHITECTURES:STRING=$BUILD_ARCH" "CMAKE_OSX_DEPLOYMENT_TARGET:STRING=$deployment" \
+        "CMAKE_BUILD_TYPE:STRING=$config"; do
+        grep -Fx "$entry" CMakeCache.txt || { echo "Expected $entry in dependency cache; rerun -d" >&2; exit 1; }
+    done
+    echo "$selection" > destdir/macos-build.txt || { echo "Cannot record dependency selection; rerun -d" >&2; exit 1; }
+    popd > /dev/null || { echo "Cannot leave deps/build; rerun -d" >&2; exit 1; }
 fi
 
 if [[ -n "$BUILD_CLEANDEPEND" ]]
@@ -345,9 +207,20 @@ then
     echo -e "\n ... done\n"
 fi
 
+
+if [[ -z "$BUILD_SLIC3R$BUILD_IMAGE" ]]; then exit 0; fi
+grep -Fx "$selection" deps/build/destdir/macos-build.txt || {
+    echo "Missing or incompatible macOS dependencies: rerun -d for $selection" >&2
+    exit 1
+}
+generator="Unix Makefiles"
+if [[ -n "$BUILD_XCODE" ]]; then generator=Xcode; fi
 if [[ -n "$BUILD_SLIC3R" ]]
 then
     echo -e "[4/8] Configuring Slicer ...\n"
+    suffix=""
+    if [[ -n "$VERSION_DATE" ]]; then suffix="-$(date '+%F')"; fi
+    sed "s/+UNKNOWN/$suffix/" version.inc > version.date.inc || { echo "Cannot generate version.date.inc; rerun -s" >&2; exit 1; }
 
     if [[ -n $BUILD_WIPE ]]
     then
@@ -362,112 +235,42 @@ then
         mkdir build
     fi
 
-    BUILD_ARGS=""
-    if [[ -n "$BUILD_ARCH" ]]
-    then
-        BUILD_ARGS="${BUILD_ARGS} -DCMAKE_OSX_ARCHITECTURES=${BUILD_ARCH}"
-    fi
-    if [[ -n "$BUILD_DEBUG" ]]
-    then
-        BUILD_ARGS="-DCMAKE_BUILD_TYPE=Debug ${BUILD_ARGS}"
-    fi
-    if [[ -n "$BUILD_XCODE" ]]
-    then
-        BUILD_ARGS="-GXcode ${BUILD_ARGS}"
-    fi
-
-    if [[ -n "$BUILD_TESTS" ]]
-    then
-        BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TESTS=1"
-    else
-        BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TESTS=0"
-    fi
-
-    # cmake
-    pushd build > /dev/null
-    if [[ "$BUILD_ARCH" == "$BUILD_ARCH_x86" ]]
-    then
-        cmake .. -DCMAKE_PREFIX_PATH="$PWD/../deps/build/destdir/usr/local" -DCMAKE_OSX_DEPLOYMENT_TARGET="10.14" -DSLIC3R_STATIC=1 ${BUILD_ARGS}
-    else
-        cmake .. -DCMAKE_PREFIX_PATH="$PWD/../deps/build/destdir/usr/local" -DCMAKE_OSX_DEPLOYMENT_TARGET="10.14" -DSLIC3R_STATIC=1 ${BUILD_ARGS}
-    fi
-    if [ $? -eq 0 ]
-    then
-        echo -e "\n ... done\n"
-    else
-        echo -e "\n ... fail\n"
-        exit 1 # terminate and indicate error
-    fi
-
-    # make Slic3r
-    if [[ -z "$BUILD_XCODE" ]]
-    then
-        echo -e "\n[5/8] Building Slicer ...\n"
-        make -j$NCORES Slic3r
-        if [ $? -eq 0 ]
-        then
-            echo -e "\n ... done\n"
-        else
-            echo -e "\n ... fail\n"
-            exit 1 # terminate and indicate error
-        fi
-    fi
-
-    echo -e "\n[6/8] Generating language files ...\n"
-    #make .mo
-    if [[ -n "$UPDATE_POTFILE" ]]
-    then
-        make gettext_make_pot
-    fi
-    make gettext_po_to_mo
-    if [ $? -eq 0 ]
-    then
-        echo -e "\n ... done\n"
-    else
-        echo -e "\n ... fail\n"
-        exit 1 # terminate and indicate error
-    fi
-
-    popd  > /dev/null
-
-    echo "> ls ROOT"
-    ls -al $ROOT
-    echo "> ls ROOT/build"
-    ls -al $ROOT/build
-    echo "> ls -al ROOT/build/bin"
-    ls -al $ROOT/build/bin
-    echo "> ls -al ROOT/build/src"
-    ls -al $ROOT/build/src
+    tests=OFF
+    if [[ -n "$BUILD_TESTS" ]]; then tests=ON; fi
+    cmake -S . -B build -G "$generator" -DCMAKE_PREFIX_PATH="$PWD/deps/build/destdir/usr/local" \
+        -DCMAKE_OSX_ARCHITECTURES:STRING="$BUILD_ARCH" -DCMAKE_BUILD_TYPE:STRING="$config" \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET:STRING="$deployment" -DSLIC3R_STATIC=1 \
+        -DSLIC3R_MACOS_DISTRIBUTION:BOOL=ON -DSLIC3R_BUILD_TESTS:BOOL="$tests" || {
+        echo "Application configuration failed; rerun -s" >&2; exit 1;
+    }
+    grep -Fx "SLIC3R_BUILD_TESTS:BOOL=$tests" build/CMakeCache.txt || {
+        echo "Expected SLIC3R_BUILD_TESTS=$tests; rerun -s" >&2; exit 1;
+    }
 fi
 
-if [[ -n "$BUILD_IMAGE" ]]
-then
-    # Give proper permissions to script
-    chmod 755 $ROOT/build/src/BuildMacOSImage.sh
-    pushd build  > /dev/null
-    echo "> $ROOT/build/src/BuildMacOSImage.sh -i ${BUILD_IMG_ARCH}"
-    if [[ "$BUILD_ARCH" == "$BUILD_ARCH_x86" ]]
-    then
-        $ROOT/build/src/BuildMacOSImage.sh -i $BUILD_IMG_ARCH -z
-    else
-        $ROOT/build/src/BuildMacOSImage.sh -i $BUILD_IMG_ARCH -z
-    fi
-    if [ $? -eq 0 ]
-    then
-        echo -e "\n BuildMacOSImage done\n"
-    else
-        echo -e "\n BuildMacOSImage fail\n"
-#        exit 1 # terminate and indicate error
-    fi
-    popd  > /dev/null
-    echo "> ls ROOT"
-    ls -al $ROOT
-    echo "> ls ROOT/build"
-    ls -al $ROOT/build
-    echo "> ls -al ROOT/build/bin"
-    ls -al $ROOT/build/bin
-    echo "> ls -al ROOT/build/bin"
-    ls -al $ROOT/build/bin
-    echo "> ls -al ROOT/build/src"
-    ls -al $ROOT/build/src
+for entry in "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" "CMAKE_GENERATOR:INTERNAL=$generator" \
+    "CMAKE_OSX_ARCHITECTURES:STRING=$BUILD_ARCH" "CMAKE_OSX_DEPLOYMENT_TARGET:STRING=$deployment" \
+    "CMAKE_BUILD_TYPE:STRING=$config" "SLIC3R_MACOS_DISTRIBUTION:BOOL=ON"; do
+    grep -Fx "$entry" build/CMakeCache.txt || { echo "Reconfigure with -s: expected $entry" >&2; exit 1; }
+done
+version=version.inc
+if [[ -f version.date.inc ]]; then version=version.date.inc; fi
+grep -Fx "$version $(shasum -a 256 "$version" | cut -d' ' -f1)" build/src/generated-resources/version-input || {
+    echo "Build version does not match $version; rerun -s" >&2; exit 1;
+}
+cd build || { echo "Cannot enter build directory; rerun -s" >&2; exit 1; }
+targets=(Slic3r plugin_packages)
+if [[ -n "$BUILD_SLIC3R" && -n "$UPDATE_POTFILE" ]]; then targets+=(gettext_make_pot); fi
+for target in "${targets[@]}" gettext_po_to_mo; do
+    retry=-s
+    if [[ "$target" == gettext_make_pot ]]; then retry="-s -l"; fi
+    cmake --build . --config "$config" --parallel "$NCORES" --target "$target" || {
+        echo "Failed to build $target; rerun BuildMacOS.sh $retry with the original configuration, generator and architecture options" >&2; exit 1;
+    }
+done
+if [[ -n "$BUILD_SLIC3R" ]]; then
+    bash src/BuildMacOSImage.sh --prepare "$BUILD_IMG_ARCH" -z || { echo "Bundle preparation failed; rerun -s" >&2; exit 1; }
+fi
+if [[ -n "$BUILD_IMAGE" ]]; then
+    bash src/BuildMacOSImage.sh -i "$BUILD_IMG_ARCH" -z || { echo "Publication failed; rerun -s -i" >&2; exit 1; }
 fi

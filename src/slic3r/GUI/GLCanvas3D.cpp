@@ -7,46 +7,90 @@
 ///|/ Copyright (c) 2019 Thomas Moore
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/libslic3r.h"
+
+/*
+GLCanvas3D displays and interacts with the platter and the G-code preview.
+Scene rebuilding creates renderable volumes from model or print results;
+rendering draws those volumes, while mouse and keyboard handlers update the
+selection or send editing requests to Plater. The canvas does not own the core
+model and slicing results merely because it displays them.
+
+Generated features need their own display identities so interaction can find
+their owner without treating them as ordinary model volumes. The tower rules
+below describe that mapping, not an extra source of printable geometry.
+
+Canvas scene rebuilding and interaction. Tower proxies have object_id INT_MAX;
+volume_id 0 is global, while owner-object-index+1 and instance_id identify an
+instance tower. Move events use Z=owner+1, XY=relative offset (global: Z=0,
+XY=platter position). Tower geometry and placement come only from config.
+All By object modes use the same clearance predicate for manipulation updates
+and rendering. Filled red contours are advisory; slicing eligibility belongs to
+Print validation, not the overlay. Positive steps use global skirt previews.
+
+Print now includes tbb, and tbb includes Windows. This breaks compilation of wxWidgets if included before wx.
+
+Representative direct calls (branches are not a timeline):
+
+    GLCanvas3D::reload_scene()
+        |-- std::make_pair()
+        |-- std::sort()
+        |-- sort_remove_duplicates()
+        |-- m_volumes.load_object_volume()
+        |-- m_volumes.load_object_auxiliary()
+        `-- m_volumes.load_wipe_tower_preview()
+
+    GLCanvas3D::render()
+        |-- _picking_pass()
+        |-- _render_background()
+        |-- _render_bed()
+        |-- _render_objects()
+        |-- _render_gcode()
+        `-- _render_overlays()
+*/
 #include "GLCanvas3D.hpp"
+#include "libslic3r/WipeTowerFootprint.hpp"
 
 #include <igl/unproject.h>
 
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/GCode/ThumbnailData.hpp"
-#include "libslic3r/GCode/GCodeWriter.hpp"
-#include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityVisitors.hpp"
+#include "libslic3r/GCode/GCodeWriter.hpp"
+#include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_gcode_thumbnail.h"
+#include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/Layer.hpp"
-#include "libslic3r/Utils.hpp"
+#include "libslic3r/libslic3r.h"
 #include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Technologies.hpp"
 #include "libslic3r/Tesselate.hpp"
-#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Utils.hpp"
+
 #include "3DBed.hpp"
 #include "3DScene.hpp"
 #include "BackgroundSlicingProcess.hpp"
+#include "format.hpp"
 #include "GLShader.hpp"
 #include "GUI.hpp"
-#include "Tab.hpp"
-#include "GUI_Preview.hpp"
-#include "OpenGLManager.hpp"
-#include "Plater.hpp"
-#include "MainFrame.hpp"
 #include "GUI_App.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GUI_ObjectManipulation.hpp"
-#include "Mouse3DController.hpp"
+#include "GUI_Preview.hpp"
 #include "I18N.hpp"
+#include "MainFrame.hpp"
+#include "Mouse3DController.hpp"
 #include "NotificationManager.hpp"
-#include "format.hpp"
-
+#include "OpenGLManager.hpp"
+#include "Plater.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoPainterBase.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
-
+#include "Tab.hpp"
 #if ENABLE_RETINA_GL
 #include "slic3r/Utils/RetinaHelper.hpp"
 #endif
@@ -62,8 +106,10 @@
 #include <wx/debug.h>
 #include <wx/fontutil.h>
 
-// Print now includes tbb, and tbb includes Windows. This breaks compilation of wxWidgets if included before wx.
+
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/SLAPrint.hpp"
 
 #include "wxExtensions.hpp"
@@ -82,7 +128,7 @@
 #include "DoubleSlider.hpp"
 
 #include <imgui/imgui_internal.h>
-#include <slic3r/GUI/Gizmos/GLGizmoMmuSegmentation.hpp>
+#include "slic3r/GUI/Gizmos/GLGizmoMmuSegmentation.hpp"
 
 static constexpr const float TRACKBALLSIZE = 0.8f;
 
@@ -101,6 +147,11 @@ static bool show_imgui_demo_window = false;
 
 namespace Slic3r {
 namespace GUI {
+
+namespace {
+// Resolve the borrowed configuration's builder; all By object modes display non-blocking clearance contours.
+bool sequential_clearance_enabled(const PrintConfig &config);
+}
 
 #ifdef __WXGTK3__
 // wxGTK3 seems to simulate OSX behavior in regard to HiDPI scaling support.
@@ -151,7 +202,7 @@ void GLCanvas3D::LayersEditing::set_config(const DynamicPrintConfig* config)
 
 void GLCanvas3D::LayersEditing::select_object(const Model &model, int object_id)
 {
-    const ModelObject *model_object_new = (object_id >= 0) ? model.objects[object_id] : nullptr;
+    const ModelObject *model_object_new = (object_id >= 0) ? &model.objects()[object_id] : nullptr;
     // Maximum height of an object changes when the object gets rotated or scaled.
     // Changing maximum height of an object will invalidate the layer heigth editing profile.
     // m_model_object->bounding_box() is cached, therefore it is cheap even if this method is called frequently.
@@ -198,8 +249,8 @@ std::tuple<float, float, float> get_min_max_step_layer_height(const DynamicPrint
     assert(extruders_min_height->size() == extruders_max_height->size());
     assert(extruders_min_height->size() == nozzle_diameter->size());
     for (size_t idx_extruder = 0; idx_extruder < extruders_min_height->size(); ++idx_extruder) {
-        min_height = (float)std::min((double)min_height, (extruders_min_height->get_abs_value(idx_extruder, nozzle_diameter->get_float(idx_extruder))));
-        max_height = (float)std::max((double)max_height, (extruders_max_height->get_abs_value(idx_extruder, nozzle_diameter->get_float(idx_extruder))));
+        min_height = (float)std::min((double)min_height, (extruders_min_height->get_effective_value(nozzle_diameter->get_float(idx_extruder), idx_extruder)));
+        max_height = (float)std::max((double)max_height, (extruders_max_height->get_effective_value(nozzle_diameter->get_float(idx_extruder), idx_extruder)));
     }
     min_height = (float)check_z_step(min_height, z_step);
     max_height = (float)check_z_step(max_height, z_step);
@@ -874,7 +925,7 @@ void GLCanvas3D::Labels::render(const std::vector<const ModelInstance*>& sorted_
     const GLVolumeCollection& volumes = m_canvas.get_volumes();
     for (const std::unique_ptr<GLVolume> &volume : volumes.volumes) {
         int obj_idx = volume->object_idx();
-        if (0 <= obj_idx && obj_idx < (int)model->objects.size()) {
+        if (0 <= obj_idx && obj_idx < (int)model->objects().size()) {
             int inst_idx = volume->instance_idx();
             std::vector<Owner>::iterator it = std::find_if(owners.begin(), owners.end(), [obj_idx, inst_idx](const Owner& owner) {
                 return (owner.obj_idx == obj_idx) && (owner.inst_idx == inst_idx);
@@ -883,7 +934,7 @@ void GLCanvas3D::Labels::render(const std::vector<const ModelInstance*>& sorted_
                 it->world_box.merge(volume->transformed_bounding_box());
                 it->selected &= volume->selected;
             } else {
-                const ModelObject* model_object = model->objects[obj_idx];
+                const ModelObject *model_object = &model->objects()[obj_idx];
                 Owner owner;
                 owner.obj_idx = obj_idx;
                 owner.inst_idx = inst_idx;
@@ -1230,7 +1281,7 @@ static std::vector<int> processed_objects_idxs(const Model& model, const SLAPrin
     }
     for (const GLVolume* v : matching_volumes) {
         const int mo_idx = v->object_idx();
-        const ModelObject* model_object = (mo_idx < (int)model.objects.size()) ? model.objects[mo_idx] : nullptr;
+        const ModelObject *model_object = (mo_idx < (int)model.objects().size()) ? &model.objects()[mo_idx] : nullptr;
         if (model_object != nullptr && model_object->instances[v->instance_idx()]->is_printable()) {
             const SLAPrintObject* print_object = sla_print.get_print_object_by_model_object_id(model_object->id());
             if (print_object != nullptr && print_object->get_parts_to_slice().size() > 1)
@@ -1248,11 +1299,11 @@ static bool composite_id_match(const GLVolume::CompositeID& id1, const GLVolume:
 }
 
 static bool object_contains_negative_volumes(const Model& model, int obj_id) {
-    return (0 <= obj_id && obj_id < (int)model.objects.size()) ? model.objects[obj_id]->has_negative_volume_mesh() : false;
+    return (0 <= obj_id && obj_id < (int)model.objects().size()) ? model.objects()[obj_id].has_negative_volume_mesh() : false;
 }
 
 static bool object_has_sla_drain_holes(const Model& model, int obj_id) {
-    return (0 <= obj_id && obj_id < (int)model.objects.size()) ? model.objects[obj_id]->has_sla_drain_holes() : false;
+    return (0 <= obj_id && obj_id < (int)model.objects().size()) ? model.objects()[obj_id].has_sla_drain_holes() : false;
 }
 
 void GLCanvas3D::SLAView::detect_type_from_volumes(const GLVolumeUPtrs& volumes)
@@ -1647,7 +1698,7 @@ bool GLCanvas3D::check_volumes_outside_state(GLVolumeCollection& volumes, ModelI
     { return volume_sinking(volume) ? volume.transformed_non_sinking_bounding_box() : volume.transformed_convex_hull_bounding_box(); };
     // Cached 3D convex hull of a volume above the print bed.
     auto                volume_convex_mesh = [this, volume_sinking](GLVolume& volume) -> const TriangleMesh&
-    { return volume_sinking(volume) ? m_model->objects[volume.object_idx()]->volumes[volume.volume_idx()]->mesh() : *volume.convex_hull(); };
+    { return volume_sinking(volume) ? m_model->objects()[volume.object_idx()].volumes[volume.volume_idx()]->mesh() : *volume.convex_hull(); };
 
     auto volumes_to_process_idxs = [this, &volumes, selection_only]() {
       std::vector<unsigned int> ret;
@@ -1731,7 +1782,7 @@ void GLCanvas3D::toggle_sla_auxiliaries_visibility(bool visible, const ModelObje
     std::vector<std::shared_ptr<SceneRaycasterItem>>* raycasters = get_raycasters_for_picking(SceneRaycaster::EType::Volume);
 
     for (const std::unique_ptr<GLVolume> &vol : m_volumes.volumes) {
-      if ((mo == nullptr || m_model->objects[vol->composite_id.object_id] == mo)
+      if ((mo == nullptr || &m_model->objects()[vol->composite_id.object_id] == mo)
             && (instance_idx == -1 || vol->composite_id.instance_id == instance_idx)
             && vol->composite_id.volume_id < 0) {
             vol->is_active = visible;
@@ -1749,9 +1800,9 @@ void GLCanvas3D::toggle_model_objects_visibility(bool visible, const ModelObject
         if (vol->is_wipe_tower)
             vol->is_active = (visible && mo == nullptr);
         else {
-            if ((mo == nullptr || m_model->objects[vol->composite_id.object_id] == mo)
+            if ((mo == nullptr || &m_model->objects()[vol->composite_id.object_id] == mo)
             && (instance_idx == -1 || vol->composite_id.instance_id == instance_idx)
-            && (mv == nullptr || m_model->objects[vol->composite_id.object_id]->volumes[vol->composite_id.volume_id] == mv)) {
+            && (mv == nullptr || m_model->objects()[vol->composite_id.object_id].volumes[vol->composite_id.volume_id] == mv)) {
                 vol->is_active = visible;
                 if (!vol->is_modifier)
                     vol->color.a(1.f);
@@ -1762,14 +1813,11 @@ void GLCanvas3D::toggle_model_objects_visibility(bool visible, const ModelObject
                 } else {
                     const GLGizmosManager& gm = get_gizmos_manager();
                     auto gizmo_type = gm.get_current_type();
-                    if (  (gizmo_type == GLGizmosManager::FdmSupports
-                        || gizmo_type == GLGizmosManager::Seam
-                        || gizmo_type == GLGizmosManager::Cut)
-                        && !vol->is_modifier) {
+                    if (gizmo_type == GLGizmosManager::MmuSegmentation)
+                        vol->is_active = false;
+                    else if ((gm.is_current_painter() || gizmo_type == GLGizmosManager::Cut) && !vol->is_modifier) {
                         vol->force_neutral_color = true;
                     }
-                    else if (gizmo_type == GLGizmosManager::MmuSegmentation)
-                        vol->is_active = false;
                     else
                         vol->force_native_color = true;
                 }
@@ -1784,7 +1832,7 @@ void GLCanvas3D::toggle_model_objects_visibility(bool visible, const ModelObject
     if (visible && !mo)
         toggle_sla_auxiliaries_visibility(true, mo, instance_idx);
 
-    if (!mo && !visible && !m_model->objects.empty() && (m_model->objects.size() > 1 || m_model->objects.front()->instances.size() > 1))
+    if (!mo && !visible && !m_model->objects().empty() && (m_model->objects().size() > 1 || m_model->objects().front().instances.size() > 1))
         _set_warning_notification(EWarning::SomethingNotShown, true);
 
     if (!mo && visible)
@@ -1793,7 +1841,7 @@ void GLCanvas3D::toggle_model_objects_visibility(bool visible, const ModelObject
 
 void GLCanvas3D::update_instance_printable_state_for_object(const size_t obj_idx)
 {
-    ModelObject* model_object = m_model->objects[obj_idx];
+    ModelObject *model_object = &m_model->objects()[obj_idx];
     for (int inst_idx = 0; inst_idx < (int)model_object->instances.size(); ++inst_idx) {
         ModelInstance* instance = model_object->instances[inst_idx];
 
@@ -1823,8 +1871,7 @@ void GLCanvas3D::set_config(const DynamicPrintConfig* config)
         if (ptech == ptSLA) {
             slot = ArrangeSettingsDb_AppCfg::slotSLA;
         } else if (ptech == ptFFF) {
-            auto co_opt = config->option<ConfigOptionBool>("complete_objects");
-            if (co_opt && co_opt->value)
+            if (print_complete_objects(*config))
                 slot = ArrangeSettingsDb_AppCfg::slotFFFSeqPrint;
             else
                 slot = ArrangeSettingsDb_AppCfg::slotFFF;
@@ -1833,8 +1880,8 @@ void GLCanvas3D::set_config(const DynamicPrintConfig* config)
         m_arrange_settings_db.set_active_slot(slot);
 
         double objdst = min_object_distance(config, 0);
-        double min_obj_dst = slot == ArrangeSettingsDb_AppCfg::slotFFFSeqPrint ? objdst : 0.;
-        m_arrange_settings_db.set_distance_from_obj_range(slot, min_obj_dst, std::max(100., min_obj_dst*2));
+        // Clearance is the default spacing, not a lower bound on explicit FFF gaps.
+        m_arrange_settings_db.set_distance_from_obj_range(slot, 0., std::max(100., objdst * 2));
         
         if (std::abs(m_arrange_settings_db.get_defaults(slot).d_obj - objdst) > EPSILON) {
             m_arrange_settings_db.get_defaults(slot).d_obj = objdst;
@@ -2023,6 +2070,7 @@ void GLCanvas3D::update_volumes_colors_by_extruder()
 
 void GLCanvas3D::render()
 {
+
     if (m_in_render) {
         // if called recursively, return
         m_dirty = true;
@@ -2108,6 +2156,8 @@ void GLCanvas3D::render()
     _render_background();
     // render bed first as grid lines may be rendred without GL_DEPTH
     _render_bed_axes();
+    if(m_show_position_axle)
+        camera.render_axes();
     if (is_looking_downward)
         _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), false);
     if(m_show_objects)
@@ -2272,7 +2322,7 @@ void GLCanvas3D::deselect_all()
     // close actual opened gizmo before deselection(m_selection.remove_all()) write to undo/redo snapshot
     if (GLGizmosManager::EType current_type = m_gizmos.get_current_type();
         current_type != GLGizmosManager::Undefined)
-        m_gizmos.open_gizmo(current_type);            
+        m_gizmos.open_gizmo(current_type, false);
 
     m_selection.remove_all();
     wxGetApp().obj_manipul()->set_dirty();
@@ -2320,9 +2370,21 @@ const std::vector<double>& GLCanvas3D::get_gcode_layers_zs() const
     return m_gcode_viewer.get_layers_zs();
 }
 
+// Returns a value copy of the viewer's per-layer heights without changing canvas state; allocation failures propagate.
+std::vector<double> GLCanvas3D::get_gcode_layers_max_heights() const
+{
+    return m_gcode_viewer.get_layers_max_heights();
+}
+
 std::vector<double> GLCanvas3D::get_volumes_print_zs(bool active_only) const
 {
-    return m_volumes.get_current_print_zs(active_only);
+    std::vector<double> print_zs_mm;
+    std::vector<coord_t> print_zs = m_volumes.get_current_print_zs(active_only);
+    print_zs_mm.reserve(print_zs.size());
+    for (coord_t z : print_zs) {
+        print_zs_mm.push_back(unscaled(z));
+    }
+    return print_zs_mm;
 }
 
 void GLCanvas3D::set_gcode_options_visibility_from_flags(unsigned int flags)
@@ -2363,8 +2425,8 @@ std::vector<int> GLCanvas3D::load_object(const ModelObject& model_object, int ob
 
 std::vector<int> GLCanvas3D::load_object(const Model& model, int obj_idx)
 {
-    if (0 <= obj_idx && obj_idx < (int)model.objects.size()) {
-        const ModelObject* model_object = model.objects[obj_idx];
+    if (0 <= obj_idx && obj_idx < (int)model.objects().size()) {
+        const ModelObject *model_object = &model.objects()[obj_idx];
         if (model_object != nullptr)
             return load_object(*model_object, obj_idx, std::vector<int>());
     }
@@ -2395,6 +2457,7 @@ void GLCanvas3D::mirror_selection(Axis axis)
 // 3) SLA support meshes for their respective ModelObjects / ModelInstances
 // 4) Wipe tower preview
 // 5) Out of bed collision status & message overlay (texture)
+// Rebuild owned volumes from borrowed model/config and preserve selection; towers use approximate purge-based display depths and model heights of at least 10 mm, refresh flags control redraw/reuse, delayed reloads retain existing state, and allocation failures propagate.
 void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_refresh)
 {
     if (m_canvas == nullptr || m_config == nullptr || m_model == nullptr)
@@ -2460,12 +2523,12 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
     m_reload_delayed = !m_canvas->IsShown() && !refresh_immediately && !force_full_scene_refresh;
 
     PrinterTechnology printer_technology = current_printer_technology();
-    int               volume_idx_wipe_tower_old = -1;
+    std::map<size_t, int> volume_idx_wipe_tower_old;
 
     // Release invalidated volumes to conserve GPU memory in case of delayed refresh (see m_reload_delayed).
     // First initialize model_volumes_new_sorted & model_instances_new_sorted.
-    for (int object_idx = 0; object_idx < (int)m_model->objects.size(); ++object_idx) {
-        const ModelObject* model_object = m_model->objects[object_idx];
+    for (int object_idx = 0; object_idx < (int)m_model->objects().size(); ++object_idx) {
+        const ModelObject *model_object = &m_model->objects()[object_idx];
         for (int instance_idx = 0; instance_idx < (int)model_object->instances.size(); ++instance_idx) {
             const ModelInstance* model_instance = model_object->instances[instance_idx];
             for (int volume_idx = 0; volume_idx < (int)model_object->volumes.size(); ++volume_idx) {
@@ -2518,7 +2581,7 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
             if (it != aux_volume_state.end() && it->geometry_id == key.geometry_id)
                 // This can be an SLA support structure that should not be rendered (in case someone used undo
                 // to revert to before it was generated). We only reuse the volume if that's not the case.
-                if (m_model->objects[volume->composite_id.object_id]->sla_points_status != sla::PointsStatus::NoPoints)
+                if (m_model->objects()[volume->composite_id.object_id].sla_points_status != sla::PointsStatus::NoPoints)
                     mvs = &(*it);
         }
         else {
@@ -2533,12 +2596,10 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
         if (mvs == nullptr || force_full_scene_refresh) {
             // This GLVolume will be released.
             if (volume->is_wipe_tower) {
-                // There is only one wipe tower.
-                assert(volume_idx_wipe_tower_old == -1);
 #if ENABLE_OPENGL_ES
                 m_wipe_tower_mesh.clear();
 #endif // ENABLE_OPENGL_ES
-                volume_idx_wipe_tower_old = (int)volume_id;
+                volume_idx_wipe_tower_old[volume->geometry_id.first] = int(volume_id);
             }
             if (!m_reload_delayed) {
                 deleted_volumes.emplace_back(volume.get(), volume_id);
@@ -2616,8 +2677,8 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
         }
         m_volumes.volumes = std::move(new_list);
     }
-    for (unsigned int obj_idx = 0; obj_idx < (unsigned int)m_model->objects.size(); ++ obj_idx) {
-        const ModelObject &model_object = *m_model->objects[obj_idx];
+    for (unsigned int obj_idx = 0; obj_idx < (unsigned int)m_model->objects().size(); ++ obj_idx) {
+        const ModelObject &model_object = m_model->objects()[obj_idx];
         for (int volume_idx = 0; volume_idx < (int)model_object.volumes.size(); ++ volume_idx) {
             const ModelVolume &model_volume = *model_object.volumes[volume_idx];
             for (int instance_idx = 0; instance_idx < (int)model_object.instances.size(); ++ instance_idx) {
@@ -2656,7 +2717,7 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
     if (printer_technology == ptSLA) {
         size_t idx = 0;
         const SLAPrint *sla_print = this->sla_print();
-        std::vector<double> shift_zs(m_model->objects.size(), 0);
+        std::vector<double> shift_zs(m_model->objects().size(), 0);
         double relative_correction_z = sla_print->relative_correction().z();
         if (relative_correction_z <= EPSILON)
             relative_correction_z = 1.;
@@ -2667,9 +2728,10 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
             int object_idx;
             // There may be new SLA volumes added to the scene for this print_object.
             // Find the object index of this print_object in the Model::objects list.
-            auto it = std::find(sla_print->model().objects.begin(), sla_print->model().objects.end(), model_object);
-            assert(it != sla_print->model().objects.end());
-            object_idx = it - sla_print->model().objects.begin();
+            ModelObjectPtrs model_objects = sla_print->model().object_ptrs();
+            ModelObjectPtrs::const_iterator it = std::find(model_objects.begin(), model_objects.end(), model_object);
+            assert(it != model_objects.end());
+            object_idx = int(it - model_objects.begin());
             // Cache the Z offset to be applied to all volumes with this object_idx.
             shift_zs[object_idx] = print_object->get_current_elevation() / relative_correction_z;
             // Collect indices of this print_object's instances, for which the SLA support meshes are to be added to the scene.
@@ -2715,7 +2777,7 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
 
         // Shift-up all volumes of the object so that it has the right elevation with respect to the print bed
         for (const std::unique_ptr<GLVolume> &volume : m_volumes.volumes) {
-            const ModelObject* model_object = (volume->object_idx() < (int)m_model->objects.size()) ? m_model->objects[volume->object_idx()] : nullptr;
+            const ModelObject *model_object = (volume->object_idx() < (int)m_model->objects().size()) ? &m_model->objects()[volume->object_idx()] : nullptr;
             if (model_object != nullptr && model_object->instances[volume->instance_idx()]->is_printable()) {
                 const SLAPrintObject* po = sla_print->get_print_object_by_model_object_id(model_object->id());
                 if (po != nullptr)
@@ -2725,52 +2787,35 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
     }
 
     if (printer_technology == ptFFF && m_config->has("nozzle_diameter")) {
-        // Should the wipe tower be visualized ?
-        unsigned int extruders_count = (unsigned int)m_config->option<ConfigOptionFloats>("nozzle_diameter")->size();
-
-        const bool wt = m_config->option("wipe_tower")->get_bool();
-        const bool co = m_config->option("complete_objects")->get_bool() || m_config->option("parallel_objects_step")->get_float() > 0;
-
-        if (extruders_count > 1 && wt && !co) {
-            // can't get these one from wipe_tower_data, as these use the platter's config, not the print one.
-            const float x = dynamic_cast<const ConfigOptionFloat*>(m_config->option("wipe_tower_x"))->value;
-            const float y = dynamic_cast<const ConfigOptionFloat*>(m_config->option("wipe_tower_y"))->value;
-            const float w = dynamic_cast<const ConfigOptionFloat*>(m_config->option("wipe_tower_width"))->value;
-            const float a = dynamic_cast<const ConfigOptionFloat*>(m_config->option("wipe_tower_rotation_angle"))->value;
-            const float ca = dynamic_cast<const ConfigOptionFloat*>(m_config->option("wipe_tower_cone_angle"))->value;
-
-            const Print *print = m_process->fff_print();
-            //FIXME use real nozzle diameter, or the biggest
-            const double first_nozzle_diameter = m_config->option<ConfigOptionFloats>("nozzle_diameter")->get_at(0);
-            const WipeTowerData& wipe_tower_data = print->wipe_tower_data(m_config, first_nozzle_diameter);
-            const float depth = wipe_tower_data.depth;
-            const float bw = wipe_tower_data.brim_width;
-            const std::vector<std::pair<float, float>> z_and_depth_pairs = wipe_tower_data.z_and_depth_pairs;
-            const float height_real = wipe_tower_data.height; // -1.f = unknown
-            
-
-            // Height of a print (Show at least a slab).
-            const double height = height_real < 0.f ? std::max(m_model->max_z(), 10.0) : height_real;
-
-            if (depth != 0.) {
-    #if ENABLE_OPENGL_ES
-                int volume_idx_wipe_tower_new = m_volumes.load_wipe_tower_preview(
-                    x, y, w, depth, z_and_depth_pairs, (float)height, ca, a, !print->is_step_done(psWipeTower),
-                    bw, &m_wipe_tower_mesh);
-    #else
-                int volume_idx_wipe_tower_new = m_volumes.load_wipe_tower_preview(
-                    x, y, w, depth, z_and_depth_pairs, (float)height, ca, a, !print->is_step_done(psWipeTower),
-                    bw);
-    #endif // ENABLE_OPENGL_ES
-                if (volume_idx_wipe_tower_old != -1)
-                    map_glvolume_old_to_new[volume_idx_wipe_tower_old] = volume_idx_wipe_tower_new;
+        for (const WipeTowerFootprint &tower : wipe_tower_footprints(*m_model, *m_config)) {
+            const float height = float(std::max(tower.object == nullptr ? m_model->max_z() : tower.object->max_z(), 10.0));
+            const float depth = float(wipe_tower_preview_depth(*m_config, tower.width));
+#if ENABLE_OPENGL_ES
+            const int new_index = m_volumes.load_wipe_tower_preview(float(tower.origin.x()), float(tower.origin.y()),
+                float(tower.width), depth, height, float(tower.rotation), float(tower.brim_width), tower.object == nullptr ? &m_wipe_tower_mesh : nullptr);
+#else
+            const int new_index = m_volumes.load_wipe_tower_preview(float(tower.origin.x()), float(tower.origin.y()),
+                float(tower.width), depth, height, float(tower.rotation), float(tower.brim_width));
+#endif
+            GLVolume &volume = *m_volumes.volumes[new_index];
+            if (tower.object != nullptr) {
+                int object_idx = 0;
+                while (&m_model->objects()[object_idx] != tower.object)
+                    ++object_idx;
+                const int instance_idx = int(std::find(tower.object->instances.begin(), tower.object->instances.end(), tower.instance) - tower.object->instances.begin());
+                // INT_MAX separates proxies from model parts; volume_id stores owner+1.
+                volume.composite_id = GLVolume::CompositeID(INT_MAX, object_idx + 1, instance_idx);
+                volume.geometry_id.first = tower.instance->id().id;
             }
+            const std::map<size_t, int>::const_iterator old = volume_idx_wipe_tower_old.find(volume.geometry_id.first);
+            if (old != volume_idx_wipe_tower_old.end())
+                map_glvolume_old_to_new[old->second] = new_index;
         }
     }
 
     update_volumes_colors_by_extruder();
     // Update selection indices based on the old/new GLVolumeCollection.
-    if (m_selection.get_mode() == Selection::Instance)
+    if (m_selection.get_mode() == Selection::Instance && !m_selection.is_wipe_tower())
         m_selection.instances_changed(instance_ids_selected);
     else
         m_selection.volumes_changed(map_glvolume_old_to_new);
@@ -2830,7 +2875,7 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
         }
 
         post_event(Event<bool>(EVT_GLCANVAS_ENABLE_ACTION_BUTTONS, 
-                               contained_min_one && !m_model->objects.empty() && !partlyOut));
+                               contained_min_one && !m_model->objects().empty() && !partlyOut));
     }
     else {
         _set_warning_notification(EWarning::ObjectOutside, false);
@@ -2863,8 +2908,8 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
 
     // check activity/visibility of the modifiers in SLA mode
     for (const std::unique_ptr<GLVolume> &volume : m_volumes.volumes)
-        if (volume->object_idx() < (int)m_model->objects.size() && m_model->objects[volume->object_idx()]->instances[volume->instance_idx()]->is_printable()) {
-            if (volume->is_active && volume->is_modifier && m_model->objects[volume->object_idx()]->volumes[volume->volume_idx()]->is_modifier())
+        if (volume->object_idx() < (int)m_model->objects().size() && m_model->objects()[volume->object_idx()].instances[volume->instance_idx()]->is_printable()) {
+            if (volume->is_active && volume->is_modifier && m_model->objects()[volume->object_idx()].volumes[volume->volume_idx()]->is_modifier())
                 volume->is_active = printer_technology != ptSLA;
         }
 
@@ -2889,7 +2934,11 @@ void GLCanvas3D::load_gcode_shells()
 }
 
 bool GLCanvas3D::is_gcode_preview_dirty(const GCodeProcessorResult& gcode_result) {
-    return last_showned_gcode != gcode_result.computed_timestamp;
+    // computed_timestamp has one-second granularity, while an interactive slice
+    // can produce two different G-code results inside the same second. The
+    // processor result id is the reliable identity used by GCodeViewer::load().
+    return last_showned_gcode != gcode_result.computed_timestamp ||
+           !m_gcode_viewer.is_loaded(gcode_result);
 }
 
 void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult     &gcode_result,
@@ -2938,6 +2987,7 @@ bool GLCanvas3D::is_preview_dirty() {
     return last_showned_print != print->timestamp_last_change();
 }
 
+// Borrow preview colours/events and append owned skirt/object toolpath volumes; wipe preview comes from G-code rather than legacy tower data, and allocation failures propagate.
 void GLCanvas3D::load_preview(const std::vector<std::string>& str_tool_colors, const std::vector<CustomGCode::Item>& color_print_values)
 {
     const Print *print = this->fff_print();
@@ -2954,9 +3004,8 @@ void GLCanvas3D::load_preview(const std::vector<std::string>& str_tool_colors, c
 
         const BuildVolume &build_volume = m_bed.build_volume();
         _load_skirt_brim_preview_toolpaths(build_volume);
-        _load_wipe_tower_toolpaths(build_volume, str_tool_colors);
-        for (const PrintObject* object : print->objects())
-            _load_print_object_toolpaths(*object, build_volume, str_tool_colors, color_print_values);
+        for (const PrintObject& object : print->objects())
+            _load_print_object_toolpaths(object, build_volume, str_tool_colors, color_print_values);
 
         m_gcode_viewer.set_force_shells_visible(false);
         _set_warning_notification_if_needed(EWarning::ToolpathOutside);
@@ -3193,7 +3242,7 @@ void GLCanvas3D::on_char(wxKeyEvent& evt)
         case WXK_DELETE: { post_event(SimpleEvent(EVT_GLTOOLBAR_DELETE)); break; }
         case WXK_ESCAPE: { deselect_all(); break; }
         case WXK_F5: {
-            if ((wxGetApp().is_editor() && !wxGetApp().plater()->model().objects.empty()) ||
+            if ((wxGetApp().is_editor() && !wxGetApp().plater()->model().objects().empty()) ||
                 (wxGetApp().is_gcode_viewer() && !wxGetApp().plater()->get_last_loaded_gcode().empty()))
                 post_event(SimpleEvent(EVT_GLCANVAS_RELOAD_FROM_DISK));
             break;
@@ -3443,6 +3492,9 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
                     }
                     m_ctrl_kar_filter.reset_count();
                     m_dirty = true;
+                } else if (keyCode == 'X') {
+                    m_dirty = m_show_position_axle;
+                    m_show_position_axle = false;
                 }
                 else if (m_gizmos.is_enabled() && !m_selection.is_empty()) {
                     translationProcessor.process(evt);
@@ -3494,6 +3546,9 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
                         m_dirty = true;
 
                     m_ctrl_kar_filter.increase_count();
+                } else if (keyCode == 'X') {
+                    m_dirty = !m_show_position_axle;
+                    m_show_position_axle = true;
                 }
                 else if (m_gizmos.is_enabled() && !m_selection.is_empty()) {
                     auto do_rotate = [this](double angle_z_rad) {
@@ -3628,6 +3683,11 @@ void GLCanvas3D::on_render_timer(wxTimerEvent& evt)
     // right after this event, idle event is fired
     // m_dirty = true; 
     // wxWakeUpIdle(); 
+    if (still_mouse_down && !m_show_z_axle && !m_show_xy_plane) {
+            m_show_z_axle = true;
+            m_show_xy_plane = true;
+            m_dirty = true;
+    }
 }
 
 // can be only called from main thread
@@ -3645,17 +3705,17 @@ void GLCanvas3D::schedule_extra_frame(int miliseconds)
             return;
         }
     } 
-    int remaining_time = m_render_timer.GetInterval();
-    // Timer is not running
-    if (!m_render_timer.IsRunning()) {
-        m_render_timer.StartOnce(miliseconds);
-    // Timer is running - restart only if new period is shorter than remaning period
-    } else {
-        if (miliseconds + 20 < remaining_time) {
-            m_render_timer.Stop(); 
-            m_render_timer.StartOnce(miliseconds);
-        }
-    }
+    //int remaining_time = m_render_timer.GetInterval();
+    //// Timer is not running
+    //if (!m_render_timer.IsRunning()) {
+    //    m_render_timer.StartOnce(miliseconds);
+    //// Timer is running - restart only if new period is shorter than remaning period
+    //} else {
+    //    if (miliseconds + 20 < remaining_time) {
+    //        m_render_timer.Stop(); 
+    //        m_render_timer.StartOnce(miliseconds);
+    //    }
+    //}
 }
 
 #ifndef NDEBUG
@@ -3710,6 +3770,8 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
 {
     if (!m_initialized || !_set_current())
         return;
+
+    const PrintConfig *print_config = current_printer_technology() == ptFFF ? &fff_print()->config() : nullptr;
 
 #if ENABLE_RETINA_GL
     const float scale = m_retina_helper->get_scale_factor();
@@ -3819,8 +3881,7 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                 c == GLGizmosManager::EType::Scale ||
                 c == GLGizmosManager::EType::Rotate) {
                 show_sinking_contours();
-                if (current_printer_technology() == ptFFF && (fff_print()->config().complete_objects || fff_print()->config().parallel_objects_step > 0))
-                    update_sequential_clearance(true);
+                update_sequential_clearance(true);
             }
         }
         else if (evt.LeftUp() &&
@@ -3845,9 +3906,10 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         m_mouse.set_move_start_threshold_position_2D_as_invalid();
     }
 
-    if (evt.ButtonDown() && wxWindow::FindFocus() != m_canvas)
+    if (evt.ButtonDown() && wxWindow::FindFocus() != m_canvas) {
         // Grab keyboard focus on any mouse click event.
         m_canvas->SetFocus();
+    }
 
     if (evt.Entering()) {
         if (m_mouse.dragging && !evt.LeftIsDown() && !evt.RightIsDown() && !evt.MiddleIsDown()) {
@@ -3915,11 +3977,9 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
             const bool rectangle_selection_dragging = m_rectangle_selection.is_dragging();
             if (evt.LeftDown() && (evt.ShiftDown() || evt.AltDown()) && m_picking_enabled) {
                 if (m_gizmos.get_current_type() != GLGizmosManager::SlaSupports &&
-                    m_gizmos.get_current_type() != GLGizmosManager::FdmSupports &&
-                    m_gizmos.get_current_type() != GLGizmosManager::Seam &&
+                    !m_gizmos.is_current_painter() &&
                     m_gizmos.get_current_type() != GLGizmosManager::Cut &&
-                    m_gizmos.get_current_type() != GLGizmosManager::Measure &&
-                    m_gizmos.get_current_type() != GLGizmosManager::MmuSegmentation) {
+                    m_gizmos.get_current_type() != GLGizmosManager::Measure) {
                     m_rectangle_selection.start_dragging(m_mouse.position, evt.ShiftDown() ? GLSelectionRectangle::EState::Select : GLSelectionRectangle::EState::Deselect);
                     m_dirty = true;
                 }
@@ -3975,8 +4035,10 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                             // The dragging operation is initiated.
                             m_mouse.drag.move_volume_idx = volume_idx;
                             m_selection.setup_cache();
-                            if (!evt.CmdDown())
+                            if (!evt.CmdDown()) {
                                 m_mouse.drag.start_position_3D = m_mouse.scene_position;
+                                m_mouse.drag.start_position_2D = pos;
+                            }
                             m_sequential_print_clearance_first_displacement = true;
                             m_sequential_print_clearance.start_dragging();
                         }
@@ -3984,16 +4046,36 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                 }
             }
         }
+        if (evt.RightDown() && !wxGetApp().app_config->get_bool("3D_mouse_drag")) {
+            still_mouse_down = true;
+            //const std::chrono::system_clock::time_point time_now = std::chrono::system_clock::now();
+            //if (m_date_mouse_bt_pressed == 0) {
+            //    m_date_mouse_bt_pressed = std::chrono::system_clock::to_time_t(time_now);
+            //    std::cout<<"down "<<m_date_mouse_bt_pressed<<"\n";
+                if (!m_render_timer.IsRunning()) {
+                    m_render_timer.StartOnce(600);
+                }
+            //}
+        }
+        if (evt.MiddleDown() && wxGetApp().app_config->get_bool("mouse_middle_target")) {
+            // set camera target to ray pos at z=0
+            Camera& camera = wxGetApp().plater()->get_camera();
+            camera.set_target(_mouse_to_bed_3d(pos));
+            m_show_z_axle = true;
+            m_show_xy_plane = true;
+            m_dirty = true;
+        }
     }
-    else if (evt.Dragging() && evt.LeftIsDown() && !evt.CmdDown() && m_layers_editing.state == LayersEditing::Unknown &&
+    else if (evt.Dragging() && evt.LeftIsDown() /*&& !evt.CmdDown()*/ && m_layers_editing.state == LayersEditing::Unknown &&
              m_mouse.drag.move_volume_idx != -1 && m_mouse.is_start_position_3D_defined()) {
         if (!m_mouse.drag.move_requires_threshold) {
             m_mouse.dragging = true;
             Vec3d cur_pos = m_mouse.drag.start_position_3D;
+            Vec3d cur_scale(1,1,1);
             // we do not want to translate objects if the user just clicked on an object while pressing shift to remove it from the selection and then drag
             if (m_selection.contains_volume(get_first_hover_volume_idx())) {
                 const Camera& camera = wxGetApp().plater()->get_camera();
-                if (std::abs(camera.get_dir_forward().z()) < EPSILON) {
+                if (!evt.CmdDown() && (std::abs(camera.get_dir_forward().z()) < EPSILON || evt.ShiftDown())) {
                     // side view -> move selected volumes orthogonally to camera view direction
                     const Linef3 ray = mouse_ray(pos);
                     const Vec3d dir = ray.unit_vector();
@@ -4013,9 +4095,27 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                     const double projection_z = inters_vec.dot(camera_up);
 
                     // apply offset
-                    cur_pos = m_mouse.drag.start_position_3D + projection_x * camera_right + projection_z * camera_up;
-                }
-                else {
+                    if (std::abs(camera.get_dir_forward().z()) < EPSILON) {
+                        cur_pos = m_mouse.drag.start_position_3D + projection_x * camera_right +
+                            projection_z * camera_up;
+                    } else if (evt.ShiftDown()) {
+                        cur_pos = m_mouse.drag.start_position_3D + Vec3d(0,0,projection_z);
+                    }
+                } else if(evt.CmdDown()) {
+                    assert(m_mouse.is_start_position_2D_defined());
+                    if (m_mouse.is_start_position_2D_defined()) {
+                        cur_pos = m_mouse.drag.start_position_3D;
+                        auto val_fit = [](double val)->double {
+                            val /= 100;
+                            if (val > 0) {val -= 1; if(val < 0) val = 0;}
+                            if (val < 0) {val += 1; if(val > 0) val = 0;}
+                            return std::exp(val/2);
+                        };
+                        double xy = val_fit(pos.x() - m_mouse.drag.start_position_2D.x());
+                        double z = val_fit(m_mouse.drag.start_position_2D.y() - pos.y());
+                        cur_scale = Vec3d(xy, xy, z);
+                    }
+                } else {
                     // Generic view
                     // Get new position at the same Z of the initial click point.
                     cur_pos = mouse_ray(pos).intersect_plane(m_mouse.drag.start_position_3D.z());
@@ -4026,8 +4126,10 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
             TransformationType trafo_type;
             trafo_type.set_relative();
             m_selection.translate(cur_pos - m_mouse.drag.start_position_3D, trafo_type);
-            if (current_printer_technology() == ptFFF && (fff_print()->config().complete_objects || fff_print()->config().parallel_objects_step > 0))
-                update_sequential_clearance(false);
+            if (cur_scale != Vec3d(1, 1, 1)) {
+                m_selection.scale(cur_scale, trafo_type);
+            }
+            update_sequential_clearance(false);
             wxGetApp().obj_manipul()->set_dirty();
             m_dirty = true;
         }
@@ -4053,10 +4155,10 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
             if (!m_moving) {
                 if ((any_gizmo_active || evt.CmdDown() || m_hover_volume_idxs.empty()) && m_mouse.is_start_position_3D_defined()) {
                     const Vec3d rot = (Vec3d(pos.x(), pos.y(), 0.0) - m_mouse.drag.start_position_3D) * (PI * TRACKBALLSIZE / 180.0);
-                    if (wxGetApp().app_config->get_bool("use_free_camera"))
+                    if (wxGetApp().app_config->get_bool("use_free_camera")) {
                         // Virtual track ball (similar to the 3DConnexion mouse).
                         wxGetApp().plater()->get_camera().rotate_local_around_target(Vec3d(rot.y(), rot.x(), 0.0));
-                    else {
+                    } else {
                         // Forces camera right vector to be parallel to XY plane in case it has been misaligned using the 3D mouse free rotation.
                         // It is cheaper to call this function right away instead of testing wxGetApp().plater()->get_mouse3d_controller().connected(),
                         // which checks an atomics (flushes CPU caches).
@@ -4071,28 +4173,106 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                 m_mouse.drag.start_position_3D = Vec3d((double)pos.x(), (double)pos.y(), 0.0);
             }
         }
-        else if (evt.MiddleIsDown() || evt.RightIsDown()) {
-            // If dragging over blank area with right/middle button, pan.
+        else if (evt.RightIsDown() || (evt.MiddleIsDown() && !wxGetApp().app_config->get_bool("mouse_middle_target"))) {
+            // If dragging over blank area with right button, pan.
             if (m_mouse.is_start_position_2D_defined()) {
-                // get point in model space at Z = 0
-                float z = 0.0f;
-                const Vec3d cur_pos = _mouse_to_3d(pos, &z);
-                const Vec3d orig = _mouse_to_3d(m_mouse.drag.start_position_2D, &z);
-                Camera& camera = wxGetApp().plater()->get_camera();
-                if (!wxGetApp().app_config->get_bool("use_free_camera"))
-                    // Forces camera right vector to be parallel to XY plane in case it has been misaligned using the 3D mouse free rotation.
-                    // It is cheaper to call this function right away instead of testing wxGetApp().plater()->get_mouse3d_controller().connected(),
-                    // which checks an atomics (flushes CPU caches).
-                    // See GH issue #3816.
+                    // get point in model space at Z = 0
+                Camera &camera = wxGetApp().plater()->get_camera();
+                if (!wxGetApp().app_config->get_bool("use_free_camera")) {
+                    // Forces camera right vector to be parallel to XY plane in case it has been misaligned using
+                    // the 3D mouse free rotation. It is cheaper to call this function right away instead of
+                    // testing wxGetApp().plater()->get_mouse3d_controller().connected(), which checks an atomics
+                    // (flushes CPU caches). See GH issue #3816.
                     camera.recover_from_free_camera();
+                }
+                if (wxGetApp().app_config->get_bool("3D_mouse_drag")) {
+                    float z = 0.0f;
+                    const Vec3d cur_pos = _mouse_to_3d(pos, &z);
+                    const Vec3d orig = _mouse_to_3d(m_mouse.drag.start_position_2D, &z);
+                    camera.set_target(camera.get_target() + orig - cur_pos);
+                } else {
+                    if (!evt.ShiftDown()) {
+                        m_show_z_axle = true;
+                        m_show_xy_plane = false;
+                        const Vec3d cur_pos = _mouse_to_bed_3d(pos);
+                        const Vec3d orig = _mouse_to_bed_3d(m_mouse.drag.start_position_2D);
+                        Vec3d delta = orig - cur_pos;
+                        delta.z() = 0;
+                        camera.set_target(camera.get_target() + delta);
+                    } else {
+                        m_show_z_axle = false;
+                        m_show_xy_plane = true;
+                        float z = 0.0f;
+                        const Vec3d orig = _mouse_to_3d(m_mouse.drag.start_position_2D, &z);
+                        // Ideally, we should project the into a plane that pass by the _mouse_to_bed_3d(pos)
+                        // and has the vector (0,0,1) and (mouse_ray(mouse_pos) CROSS (0,0,1))
+                        
+                        // Here, reusing the algo for the object x/z pan, the mouse isn't lock to the bed like for XY pan.
+                        // because we're just transfering the 2D pan into the Z component.
+                        const Linef3 ray = mouse_ray(pos);
+                        const Vec3d dir = ray.unit_vector();
+                        // finds the intersection of the mouse ray with the plane parallel to the camera viewport and passing throught the starting position
+                        // use ray-plane intersection see i.e. https://en.wikipedia.org/wiki/Line%E2%80%93plane_intersection algebric form
+                        // in our case plane normal and ray direction are the same (orthogonal view)
+                        // when moving to perspective camera the negative z unit axis of the camera needs to be transformed in world space and used as plane normal
+                        const Vec3d inters = ray.a + (orig/*m_mouse.drag.start_position_3D*/ - ray.a).dot(dir) / dir.squaredNorm() * dir;
+                        // vector from the starting position to the found intersection
+                        const Vec3d inters_vec = inters - orig/*m_mouse.drag.start_position_3D*/;
 
-                camera.set_target(camera.get_target() + orig - cur_pos);
+                        const Vec3d camera_right = camera.get_dir_right();
+                        const Vec3d camera_up = camera.get_dir_up();
+
+                        // finds projection of the vector along the camera axes
+                        const double projection_x = inters_vec.dot(camera_right);
+                        const double projection_z = inters_vec.dot(camera_up);
+                        //const Vec3d cur_pos = _mouse_to_3d(pos, &z);
+                        //Vec3d delta = orig - cur_pos;
+                        //camera.set_target(camera.get_target() + Vec3d(0.,0., delta.z() >= 0 ? delta.norm() : - delta.norm()) );
+                        camera.set_target(camera.get_target() + Vec3d(0.,0., -projection_z) );
+                    }
+                }
                 m_dirty = true;
             }
 
             m_mouse.drag.start_position_2D = pos;
+        } else if (evt.MiddleIsDown() && wxGetApp().app_config->get_bool("mouse_middle_target")) {
+            // If dragging over blank area with middle button, pan z.
+            if (m_mouse.is_start_position_2D_defined()) {
+                Camera &camera = wxGetApp().plater()->get_camera();
+                m_show_z_axle = false;
+                m_show_xy_plane = true;
+                float z = 0.0f;
+                const Vec3d orig = _mouse_to_3d(m_mouse.drag.start_position_2D, &z);
+                // Ideally, we should project the into a plane that pass by the _mouse_to_bed_3d(pos)
+                // and has the vector (0,0,1) and (mouse_ray(mouse_pos) CROSS (0,0,1))
+                        
+                // Here, reusing the algo for the object x/z pan, the mouse isn't lock to the bed like for XY pan.
+                // because we're just transfering the 2D pan into the Z component.
+                const Linef3 ray = mouse_ray(pos);
+                const Vec3d dir = ray.unit_vector();
+                // finds the intersection of the mouse ray with the plane parallel to the camera viewport and passing throught the starting position
+                // use ray-plane intersection see i.e. https://en.wikipedia.org/wiki/Line%E2%80%93plane_intersection algebric form
+                // in our case plane normal and ray direction are the same (orthogonal view)
+                // when moving to perspective camera the negative z unit axis of the camera needs to be transformed in world space and used as plane normal
+                const Vec3d inters = ray.a + (orig/*m_mouse.drag.start_position_3D*/ - ray.a).dot(dir) / dir.squaredNorm() * dir;
+                // vector from the starting position to the found intersection
+                const Vec3d inters_vec = inters - orig/*m_mouse.drag.start_position_3D*/;
+
+                const Vec3d camera_right = camera.get_dir_right();
+                const Vec3d camera_up = camera.get_dir_up();
+
+                // finds projection of the vector along the camera axes
+                const double projection_x = inters_vec.dot(camera_right);
+                const double projection_z = inters_vec.dot(camera_up);
+                //const Vec3d cur_pos = _mouse_to_3d(pos, &z);
+                //Vec3d delta = orig - cur_pos;
+                //camera.set_target(camera.get_target() + Vec3d(0.,0., delta.z() >= 0 ? delta.norm() : - delta.norm()) );
+                camera.set_target(camera.get_target() + Vec3d(0.,0., -projection_z) );
+                m_dirty = true;
+            }
+            m_mouse.drag.start_position_2D = pos;
         }
-    }
+    } 
     else if (evt.LeftUp() || evt.MiddleUp() || evt.RightUp()) {
         m_mouse.position = pos.cast<double>();
 
@@ -4185,8 +4365,8 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         for (int hover_volume_id : m_hover_volume_idxs) { 
             const GLVolume &hover_gl_volume = *m_volumes.volumes[hover_volume_id];
             int object_idx = hover_gl_volume.object_idx();
-            if (object_idx < 0 || static_cast<size_t>(object_idx) >= m_model->objects.size()) continue;
-            const ModelObject* hover_object = m_model->objects[object_idx];
+            if (object_idx < 0 || static_cast<size_t>(object_idx) >= m_model->objects().size()) continue;
+            const ModelObject *hover_object = &m_model->objects()[object_idx];
             int hover_volume_idx = hover_gl_volume.volume_idx();
             if (hover_volume_idx < 0 || static_cast<size_t>(hover_volume_idx) >= hover_object->volumes.size()) continue;
             const ModelVolume* hover_volume = hover_object->volumes[hover_volume_idx];
@@ -4194,13 +4374,13 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
             if (hover_volume->text_configuration.has_value()) {
                 m_selection.add_volumes(Selection::EMode::Volume, {(unsigned) hover_volume_id});
                 if (type != GLGizmosManager::EType::Emboss)
-                    m_gizmos.open_gizmo(GLGizmosManager::EType::Emboss);            
+                    m_gizmos.open_gizmo(GLGizmosManager::EType::Emboss, false);
                 wxGetApp().obj_list()->update_selections();
                 return;
             } else if (hover_volume->emboss_shape.has_value()) {
                 m_selection.add_volumes(Selection::EMode::Volume, {(unsigned) hover_volume_id});
                 if (type != GLGizmosManager::EType::Svg)
-                    m_gizmos.open_gizmo(GLGizmosManager::EType::Svg);
+                    m_gizmos.open_gizmo(GLGizmosManager::EType::Svg, false);
                 wxGetApp().obj_list()->update_selections();
                 return;
             }
@@ -4272,6 +4452,7 @@ void GLCanvas3D::set_tooltip(const std::string& tooltip)
         m_tooltip.set_text(tooltip);
 }
 
+// Persist selected borrowed model transforms or emit a tower move event; instance-tower XY is relative to ModelInstance translation, event Z encodes owner+1 (zero global), and ownership stays unchanged.
 void GLCanvas3D::do_move(const std::string& snapshot_type)
 {
     if (m_model == nullptr)
@@ -4283,6 +4464,7 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
     std::set<std::pair<int, int>> done;  // keeps track of modified instances
     bool object_moved = false;
     Vec3d wipe_tower_origin = Vec3d::Zero();
+    bool tower_moved = false;
 
     Selection::EMode selection_mode = m_selection.get_mode();
 
@@ -4296,11 +4478,11 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
 
         std::pair<int, int> done_id(object_idx, instance_idx);
 
-        if (0 <= object_idx && object_idx < (int)m_model->objects.size()) {
+        if (0 <= object_idx && object_idx < (int)m_model->objects().size()) {
             done.insert(done_id);
 
             // Move instances/volumes
-            ModelObject* model_object = m_model->objects[object_idx];
+            ModelObject *model_object = &m_model->objects()[object_idx];
             if (model_object != nullptr) {
                 if (selection_mode == Selection::Instance)
                     model_object->instances[instance_idx]->set_transformation(v->get_instance_transformation());
@@ -4311,15 +4493,21 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
                 model_object->invalidate_bounding_box();
             }
         }
-        else if (m_selection.is_wipe_tower() && v->is_wipe_tower)
-            // Move a wipe tower proxy.
+        else if (m_selection.is_wipe_tower() && v->is_wipe_tower && m_selection.contains_volume(unsigned(&v - &m_volumes.volumes.front()))) {
             wipe_tower_origin = v->get_volume_offset();
+            if (v->volume_idx() > 0) {
+                const ModelObject &owner = m_model->objects()[v->volume_idx() - 1];
+                wipe_tower_origin -= owner.instances[v->instance_idx()]->get_offset();
+            }
+            wipe_tower_origin.z() = v->volume_idx();
+            tower_moved = true;
+        }
     }
 
     // Fixes flying instances
     std::set<int> obj_idx_for_update_info_items;
     for (const std::pair<int, int>& i : done) {
-        ModelObject* m = m_model->objects[i.first];
+        ModelObject *m = &m_model->objects()[i.first];
         const double shift_z = m->get_instance_min_z(i.second);
         if (current_printer_technology() == ptSLA || shift_z > SINKING_Z_THRESHOLD) {
             const Vec3d shift(0.0, 0.0, -shift_z);
@@ -4340,10 +4528,10 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
     if (object_moved)
         post_event(SimpleEvent(EVT_GLCANVAS_INSTANCE_MOVED));
 
-    if (wipe_tower_origin != Vec3d::Zero())
+    if (tower_moved)
         post_event(Vec3dEvent(EVT_GLCANVAS_WIPETOWER_MOVED, std::move(wipe_tower_origin)));
 
-    if (current_printer_technology() == ptFFF && fff_print()->config().complete_objects) {
+    if (current_printer_technology() == ptFFF && sequential_clearance_enabled(fff_print()->config())) {
         update_sequential_clearance(true);
         m_sequential_print_clearance.m_evaluating = true;
     }
@@ -4351,6 +4539,7 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
     m_dirty = true;
 }
 
+// Persist selected borrowed model rotations or global-tower rotation with undo bookkeeping; instance towers stay config-rotated and no ownership transfers.
 void GLCanvas3D::do_rotate(const std::string& snapshot_type)
 {
     if (m_model == nullptr)
@@ -4361,8 +4550,8 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
 
     // stores current min_z of instances
     std::map<std::pair<int, int>, double> min_zs;
-    for (int i = 0; i < static_cast<int>(m_model->objects.size()); ++i) {
-        const ModelObject* obj = m_model->objects[i];
+    for (int i = 0; i < static_cast<int>(m_model->objects().size()); ++i) {
+        const ModelObject *obj = &m_model->objects()[i];
         for (int j = 0; j < static_cast<int>(obj->instances.size()); ++j) {
             if (snapshot_type == L("Gizmo-Place on Face") && m_selection.get_object_idx() == i) {
                 // This means we are flattening this object. In that case pretend
@@ -4381,14 +4570,14 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
     Selection::EMode selection_mode = m_selection.get_mode();
 
     for (const std::unique_ptr<GLVolume> &v : m_volumes.volumes) {
-        if (v->is_wipe_tower) {
+        if (v->is_wipe_tower && v->volume_idx() == 0 && m_selection.contains_volume(unsigned(&v - &m_volumes.volumes.front()))) {
             const Vec3d offset = v->get_volume_offset();
             Vec3d rot_unit_x = v->get_volume_transformation().get_matrix().linear() * Vec3d::UnitX();
             double z_rot = std::atan2(rot_unit_x.y(), rot_unit_x.x());
             post_event(Vec3dEvent(EVT_GLCANVAS_WIPETOWER_ROTATED, Vec3d(offset.x(), offset.y(), z_rot)));
         }
         const int object_idx = v->object_idx();
-        if (object_idx < 0 || (int)m_model->objects.size() <= object_idx)
+        if (object_idx < 0 || (int)m_model->objects().size() <= object_idx)
             continue;
 
         const int instance_idx = v->instance_idx();
@@ -4400,7 +4589,7 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
         done.insert(std::pair<int, int>(object_idx, instance_idx));
 
         // Rotate instances/volumes.
-        ModelObject* model_object = m_model->objects[object_idx];
+        ModelObject *model_object = &m_model->objects()[object_idx];
         if (model_object != nullptr) {
             if (selection_mode == Selection::Instance)
                 model_object->instances[instance_idx]->set_transformation(v->get_instance_transformation());
@@ -4413,7 +4602,7 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
     // Fixes sinking/flying instances
     std::set<int> obj_idx_for_update_info_items;
     for (const std::pair<int, int>& i : done) {
-        ModelObject* m = m_model->objects[i.first];
+        ModelObject *m = &m_model->objects()[i.first];
         const double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
         if (min_zs.find({ i.first, i.second })->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) {
@@ -4431,7 +4620,7 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
     if (!done.empty())
         post_event(SimpleEvent(EVT_GLCANVAS_INSTANCE_ROTATED));
 
-    if (current_printer_technology() == ptFFF && fff_print()->config().complete_objects) {
+    if (current_printer_technology() == ptFFF && sequential_clearance_enabled(fff_print()->config())) {
         update_sequential_clearance(true);
         m_sequential_print_clearance.m_evaluating = true;
     }
@@ -4450,8 +4639,8 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
     // stores current min_z of instances
     std::map<std::pair<int, int>, double> min_zs;
     if (!snapshot_type.empty()) {
-        for (int i = 0; i < static_cast<int>(m_model->objects.size()); ++i) {
-            const ModelObject* obj = m_model->objects[i];
+        for (int i = 0; i < static_cast<int>(m_model->objects().size()); ++i) {
+            const ModelObject *obj = &m_model->objects()[i];
             for (int j = 0; j < static_cast<int>(obj->instances.size()); ++j) {
                 min_zs[{ i, j }] = obj->instance_bounding_box(j).min.z();
             }
@@ -4464,7 +4653,7 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
 
     for (const std::unique_ptr<GLVolume> &v : m_volumes.volumes) {
         const int object_idx = v->object_idx();
-        if (object_idx < 0 || (int)m_model->objects.size() <= object_idx)
+        if (object_idx < 0 || (int)m_model->objects().size() <= object_idx)
             continue;
 
         const int instance_idx = v->instance_idx();
@@ -4476,7 +4665,7 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
         done.insert(std::pair<int, int>(object_idx, instance_idx));
 
         // Rotate instances/volumes
-        ModelObject* model_object = m_model->objects[object_idx];
+        ModelObject *model_object = &m_model->objects()[object_idx];
         if (model_object != nullptr) {
             if (selection_mode == Selection::Instance)
                 model_object->instances[instance_idx]->set_transformation(v->get_instance_transformation());
@@ -4491,7 +4680,7 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
     // Fixes sinking/flying instances
     std::set<int> obj_idx_for_update_info_items;
     for (const std::pair<int, int>& i : done) {
-        ModelObject* m = m_model->objects[i.first];
+        ModelObject *m = &m_model->objects()[i.first];
         const double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
         if (min_zs.empty() || min_zs.find({ i.first, i.second })->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) {
@@ -4508,7 +4697,7 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
     if (!done.empty())
         post_event(SimpleEvent(EVT_GLCANVAS_INSTANCE_SCALED));
 
-    if (current_printer_technology() == ptFFF && fff_print()->config().complete_objects) {
+    if (current_printer_technology() == ptFFF && sequential_clearance_enabled(fff_print()->config())) {
         update_sequential_clearance(true);
         m_sequential_print_clearance.m_evaluating = true;
     }
@@ -4527,8 +4716,8 @@ void GLCanvas3D::do_mirror(const std::string& snapshot_type)
     // stores current min_z of instances
     std::map<std::pair<int, int>, double> min_zs;
     if (!snapshot_type.empty()) {
-        for (int i = 0; i < static_cast<int>(m_model->objects.size()); ++i) {
-            const ModelObject* obj = m_model->objects[i];
+        for (int i = 0; i < static_cast<int>(m_model->objects().size()); ++i) {
+            const ModelObject *obj = &m_model->objects()[i];
             for (int j = 0; j < static_cast<int>(obj->instances.size()); ++j) {
                 min_zs[{ i, j }] = obj->instance_bounding_box(j).min.z();
             }
@@ -4541,7 +4730,7 @@ void GLCanvas3D::do_mirror(const std::string& snapshot_type)
 
     for (const std::unique_ptr<GLVolume> &v : m_volumes.volumes) {
         int object_idx = v->object_idx();
-        if (object_idx < 0 || (int)m_model->objects.size() <= object_idx)
+        if (object_idx < 0 || (int)m_model->objects().size() <= object_idx)
             continue;
 
         int instance_idx = v->instance_idx();
@@ -4550,7 +4739,7 @@ void GLCanvas3D::do_mirror(const std::string& snapshot_type)
         done.insert(std::pair<int, int>(object_idx, instance_idx));
 
         // Mirror instances/volumes
-        ModelObject* model_object = m_model->objects[object_idx];
+        ModelObject *model_object = &m_model->objects()[object_idx];
         if (model_object != nullptr) {
             if (selection_mode == Selection::Instance)
                 model_object->instances[instance_idx]->set_transformation(v->get_instance_transformation());
@@ -4563,7 +4752,7 @@ void GLCanvas3D::do_mirror(const std::string& snapshot_type)
     // Fixes sinking/flying instances
     std::set<int> obj_idx_for_update_info_items;
     for (const std::pair<int, int>& i : done) {
-        ModelObject* m = m_model->objects[i.first];
+        ModelObject *m = &m_model->objects()[i.first];
         double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
         if (min_zs.empty() || min_zs.find({ i.first, i.second })->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) {
@@ -4593,8 +4782,8 @@ void GLCanvas3D::do_reset_skew(const std::string& snapshot_type)
     // stores current min_z of instances
     std::map<std::pair<int, int>, double> min_zs;
     if (!snapshot_type.empty()) {
-        for (int i = 0; i < static_cast<int>(m_model->objects.size()); ++i) {
-            const ModelObject* obj = m_model->objects[i];
+        for (int i = 0; i < static_cast<int>(m_model->objects().size()); ++i) {
+            const ModelObject *obj = &m_model->objects()[i];
             for (int j = 0; j < static_cast<int>(obj->instances.size()); ++j) {
                 min_zs[{ i, j }] = obj->instance_bounding_box(j).min.z();
             }
@@ -4607,7 +4796,7 @@ void GLCanvas3D::do_reset_skew(const std::string& snapshot_type)
 
     for (const std::unique_ptr<GLVolume> &v : m_volumes.volumes) {
         int object_idx = v->object_idx();
-        if (object_idx < 0 || (int)m_model->objects.size() <= object_idx)
+        if (object_idx < 0 || (int)m_model->objects().size() <= object_idx)
             continue;
 
         int instance_idx = v->instance_idx();
@@ -4616,7 +4805,7 @@ void GLCanvas3D::do_reset_skew(const std::string& snapshot_type)
         done.insert(std::pair<int, int>(object_idx, instance_idx));
 
         // Mirror instances/volumes
-        ModelObject* model_object = m_model->objects[object_idx];
+        ModelObject *model_object = &m_model->objects()[object_idx];
         if (model_object != nullptr) {
             if (selection_mode == Selection::Instance)
                 model_object->instances[instance_idx]->set_transformation(v->get_instance_transformation());
@@ -4629,7 +4818,7 @@ void GLCanvas3D::do_reset_skew(const std::string& snapshot_type)
     // Fixes sinking/flying instances
     std::set<int> obj_idx_for_update_info_items;
     for (const std::pair<int, int>& i : done) {
-        ModelObject* m = m_model->objects[i.first];
+        ModelObject *m = &m_model->objects()[i.first];
         double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
         if (min_zs.empty() || min_zs.find({ i.first, i.second })->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) {
@@ -4696,12 +4885,13 @@ void GLCanvas3D::update_ui_from_settings()
         wxGetApp().plater()->enable_collapse_toolbar(wxGetApp().app_config->get_bool("show_collapse_button"));
 }
 
+// Read the borrowed global proxy's local arrangement box and configured pose; return empty info if only instance towers exist, without mutation or ownership transfer.
 GLCanvas3D::WipeTowerInfo GLCanvas3D::get_wipe_tower_info() const
 {
     WipeTowerInfo wti;
     
     for (const std::unique_ptr<GLVolume> &vol : m_volumes.volumes) {
-        if (vol->is_wipe_tower) {
+        if (vol->is_wipe_tower && vol->volume_idx() == 0) {
             wti.m_pos = Vec2d(m_config->opt_float("wipe_tower_x"),
                             m_config->opt_float("wipe_tower_y"));
             wti.m_rotation = (M_PI/180.) * m_config->opt_float("wipe_tower_rotation_angle");
@@ -4775,6 +4965,10 @@ void GLCanvas3D::mouse_up_cleanup()
     m_mouse.dragging = false;
     m_mouse.ignore_left_up = false;
     m_dirty = true;
+    m_show_z_axle = false;
+    m_show_xy_plane = false;
+    still_mouse_down = false;
+    m_z_axle.reset();
 
     if (m_canvas->HasCapture())
         m_canvas->ReleaseMouse();
@@ -4782,7 +4976,11 @@ void GLCanvas3D::mouse_up_cleanup()
 
 void GLCanvas3D::update_sequential_clearance(bool force_contours_generation)
 {
-    if (current_printer_technology() != ptFFF || (!fff_print()->config().complete_objects && fff_print()->config().parallel_objects_step == 0))
+    if (current_printer_technology() != ptFFF)
+        return;
+
+    const PrintConfig &config = fff_print()->config();
+    if (!sequential_clearance_enabled(config))
         return;
 
     if (m_layers_editing.is_enabled())
@@ -4809,9 +5007,9 @@ void GLCanvas3D::update_sequential_clearance(bool force_contours_generation)
     // first: define temporary cache
     unsigned int instances_count = 0;
     std::vector<std::vector<std::optional<Geometry::Transformation>>> instance_transforms;
-    for (size_t obj = 0; obj < m_model->objects.size(); ++obj) {
+    for (size_t obj = 0; obj < m_model->objects().size(); ++obj) {
         instance_transforms.emplace_back(std::vector<std::optional<Geometry::Transformation>>());
-        const ModelObject* model_object = m_model->objects[obj];
+        const ModelObject *model_object = &m_model->objects()[obj];
         for (size_t i = 0; i < model_object->instances.size(); ++i) {
             instance_transforms[obj].emplace_back(std::optional<Geometry::Transformation>());
             ++instances_count;
@@ -4847,12 +5045,16 @@ void GLCanvas3D::update_sequential_clearance(bool force_contours_generation)
     if (force_contours_generation || m_sequential_print_clearance_first_displacement) {
         m_sequential_print_clearance.m_evaluating = false;
         m_sequential_print_clearance.m_hulls_2d_cache.clear();
-        const double clearance_dist = min_object_distance(&fff_print()->default_region_config(), 0);
-        const float shrink_factor = static_cast<float>(scale_(0.5 * clearance_dist - EPSILON));
-        const double mitter_limit = scale_(0.1);
-        m_sequential_print_clearance.m_hulls_2d_cache.reserve(m_model->objects.size());
-        for (size_t i = 0; i < m_model->objects.size(); ++i) {
-            ModelObject* model_object = m_model->objects[i];
+        const Print &print = *fff_print();
+        const ConfigOption *step_option = print.full_print_config().option("complete_objects_step");
+        const double step = step_option == nullptr ? 0. : step_option->get_float();
+        const double clearance_height = step > 0. ? std::min(step, config.extruder_clearance_height.value) : 0.;
+        const double clearance_dist = min_object_distance(&print.full_print_config(), clearance_height);
+        const coordf_t shrink_factor = scale_d(0.5 * clearance_dist - BuildVolume::BedEpsilon);
+        const coordf_t mitter_limit = scale_d(0.1);
+        m_sequential_print_clearance.m_hulls_2d_cache.reserve(m_model->objects().size());
+        for (size_t i = 0; i < m_model->objects().size(); ++i) {
+            ModelObject *model_object = &m_model->objects()[i];
             Geometry::Transformation trafo = instance_transform_from_volumes((int)i, 0);
             trafo.set_offset({ 0.0, 0.0, trafo.get_offset().z() });
             Pointf3s& new_hull_2d = m_sequential_print_clearance.m_hulls_2d_cache.emplace_back(std::make_pair(Pointf3s(), trafo.get_matrix())).first;
@@ -4870,7 +5072,7 @@ void GLCanvas3D::update_sequential_clearance(bool force_contours_generation)
 
             new_hull_2d.reserve(hull_2d.points.size());
             for (const Point& p : hull_2d.points) {
-                new_hull_2d.emplace_back(Vec3d(unscale<double>(p.x()), unscale<double>(p.y()), 0.0));
+                new_hull_2d.emplace_back(Vec3d(unscaled(p.x()), unscaled(p.y()), 0.0));
             }
         }
 
@@ -4883,7 +5085,7 @@ void GLCanvas3D::update_sequential_clearance(bool force_contours_generation)
             Points hull_pts;
             hull_pts.reserve(hull.size());
             for (size_t j = 0; j < hull.size(); ++j) {
-                hull_pts.emplace_back(scaled<double>(hull[j].x()), scaled<double>(hull[j].y()));
+                hull_pts.emplace_back(scale_d(hull[j].x()), scale_d(hull[j].y()));
             }
             contours.contours.emplace_back(Geometry::convex_hull(std::move(hull_pts)));
 
@@ -5070,6 +5272,91 @@ bool GLCanvas3D::_render_arrange_menu(float pos_x)
     return true;
 }
 
+// orient button from BambuSlicer
+bool GLCanvas3D::_render_orient_menu(float left, float right, float bottom, float top, bool current_bed)
+{
+    ImGuiWrapper* imgui = wxGetApp().imgui();
+
+    auto canvas_w = float(get_canvas_size().get_width());
+    auto canvas_h = float(get_canvas_size().get_height());
+    //BBS: GUI refactor: move main toolbar to the right
+    //original use center as {0.0}, and top is (canvas_h/2), bottom is (-canvas_h/2), also plus inv_camera
+    //now change to left_up as {0,0}, and top is 0, bottom is canvas_h
+#if BBS_TOOLBAR_ON_TOP
+    const float x = (1 + left) * canvas_w / 2;
+    ImGuiWrapper::push_toolbar_style(get_scale());
+    imgui->set_next_window_pos(x, m_main_toolbar.get_height(), ImGuiCond_Always, 0.5f, 0.0f);
+#else
+    const float x = canvas_w - m_main_toolbar.get_width();
+    const float y = 0.5f * canvas_h - top * float(wxGetApp().plater()->get_camera().get_zoom());
+    imgui->set_next_window_pos(x, y, ImGuiCond_Always, 1.0f, 0.0f);
+#endif
+
+    //imgui->begin(_L("Auto Orientation options"), ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
+
+    OrientSettings settings = get_orient_settings();
+    OrientSettings& settings_out = get_orient_settings();
+
+    auto& appcfg = wxGetApp().app_config;
+    PrinterTechnology ptech = current_printer_technology();
+
+    bool settings_changed = false;
+    float angle_min = 45.f;
+    std::string angle_key = "overhang_angle", rot_key = "enable_rotation";
+    std::string key_min_area = "min_area";
+    std::string postfix = "_fff";
+
+    if (ptech == ptSLA) {
+        angle_min = 45.f;
+        postfix = "_sla";
+    }
+
+
+    angle_key += postfix;
+    rot_key += postfix;
+
+    //if (imgui->slider_float(_L("Overhang Angle"), &settings.overhang_angle, angle_min, 90.0f, "%5.2f") || angle_min > settings.overhang_angle) {
+    //    settings.overhang_angle = std::max(angle_min, settings.overhang_angle);
+    //    settings_out.overhang_angle = settings.overhang_angle;
+    //    appcfg->set("orient", angle_key, std::to_string(settings_out.overhang_angle));
+    //    settings_changed = true;
+    //}
+
+    if (imgui->checkbox(_L("Enable rotation"), settings.enable_rotation)) {
+        settings_out.enable_rotation = settings.enable_rotation;
+        appcfg->set("orient", rot_key, settings_out.enable_rotation ? "1" : "0");
+        settings_changed = true;
+    }
+
+    if (imgui->checkbox(_L("Optimize support interface area"), settings.min_area)) {
+        settings_out.min_area = settings.min_area;
+        appcfg->set("orient", key_min_area, settings_out.min_area ? "1" : "0");
+        settings_changed = true;
+    }
+
+    ImGui::Separator();
+
+    if (imgui->button(_L("Orient"))) {
+        //wxGetApp().plater()->set_prepare_state(Job::PREPARE_STATE_DEFAULT);
+        wxGetApp().plater()->orient();
+    }
+
+    ImGui::SameLine();
+
+    if (imgui->button(_L("Reset"))) {
+        settings_out = OrientSettings{};
+        settings_out.overhang_angle = 60.f;
+        appcfg->set("orient", angle_key, std::to_string(settings_out.overhang_angle));
+        appcfg->set("orient", rot_key, settings_out.enable_rotation ? "1" : "0");
+        appcfg->set("orient", key_min_area, settings_out.min_area? "1" : "0");
+        settings_changed = true;
+    }
+
+    imgui->end();
+    //ImGuiWrapper::pop_toolbar_style();
+    return settings_changed;
+}
+
 #define ENABLE_THUMBNAIL_GENERATOR_DEBUG_OUTPUT 0
 #if ENABLE_THUMBNAIL_GENERATOR_DEBUG_OUTPUT
 static void debug_output_thumbnail(const ThumbnailData& thumbnail_data)
@@ -5092,6 +5379,9 @@ static void debug_output_thumbnail(const ThumbnailData& thumbnail_data)
     image.SaveFile("C:/prusa/test/test.png", wxBITMAP_TYPE_PNG);
 }
 #endif // ENABLE_THUMBNAIL_GENERATOR_DEBUG_OUTPUT
+
+
+
 
 void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const ThumbnailsParams& thumbnail_params, const GLVolumeCollection& volumes, Camera::EType camera_type)
 {
@@ -5121,11 +5411,13 @@ void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const
         volumes_box = m_bed.extended_bounding_box();
 
     Camera camera;
-    camera.set_type(camera_type);
+    camera.set_type(Camera::EType::Ortho);
+    camera.select_view("iso");
     camera.set_scene_box(scene_bounding_box());
     camera.set_viewport(0, 0, thumbnail_data.width, thumbnail_data.height);
     camera.apply_viewport();
     camera.zoom_to_box(volumes_box);
+    // Custom camera controls are not implemented by this host yet.
 
     const Transform3d& view_matrix = camera.get_view_matrix();
 
@@ -5143,12 +5435,60 @@ void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const
 
     camera.apply_projection(volumes_box, near_z, far_z);
 
-    const ModelObjectPtrs &model_objects                = GUI::wxGetApp().model().objects;
-    std::vector<ColorRGBA> extruders_colors             = get_extruders_colors();
-    const bool             is_enabled_painted_thumbnail = !model_objects.empty() && !extruders_colors.empty();
+    const ModelObjectPtrs model_objects                 = GUI::wxGetApp().model().object_ptrs();
+    // A filament-colored thumbnail follows the filament palette and keeps MMU
+    // facet painting. An extruder-colored thumbnail deliberately uses the
+    // physical tool palette and ignores per-facet filament assignments.
+    // Resolve each entry independently: an absent/invalid color must not turn
+    // into a valid black entry before fallback. A deliberately black color is
+    // valid and must be preserved. The application preference is the last resort.
+    // decode_color() accepts malformed hex digits, so validate them first.
+    const auto decode_palette_color = [](const std::string &text, ColorRGBA &color) {
+        return text.size() == 7 && text.front() == '#' &&
+            std::all_of(text.begin() + 1, text.end(), [](char digit) {
+                return (digit >= '0' && digit <= '9') ||
+                       (digit >= 'a' && digit <= 'f') ||
+                       (digit >= 'A' && digit <= 'F');
+            }) && decode_color(text, color);
+    };
+    ColorRGBA default_thumbnail_color = ColorRGBA::YELLOW();
+    std::string app_color = wxGetApp().app_config->get("color");
+    if (app_color.size() == 6)
+        app_color.insert(app_color.begin(), '#');
+    decode_palette_color(app_color, default_thumbnail_color);
+
+    const DynamicPrintConfig *thumbnail_config = wxGetApp().plater()->config();
+    const ConfigOptionStrings *extruder_palette = thumbnail_config ?
+        thumbnail_config->option<ConfigOptionStrings>("extruder_colour") : nullptr;
+    const ConfigOptionStrings *filament_palette = thumbnail_config ?
+        thumbnail_config->option<ConfigOptionStrings>("filament_colour") : nullptr;
+    const bool by_extruder = thumbnail_params.color_mode == RAW_GCODE_THUMBNAIL_COLOR_BY_EXTRUDER;
+    const ConfigOptionStrings *preferred_palette = by_extruder ? extruder_palette : filament_palette;
+    const ConfigOptionStrings *fallback_palette = by_extruder ? filament_palette : extruder_palette;
+    const size_t palette_size = std::max(size_t(1), std::max(
+        extruder_palette ? extruder_palette->size() : size_t(0),
+        filament_palette ? filament_palette->size() : size_t(0)));
+    std::vector<ColorRGBA> thumbnail_colors(palette_size, default_thumbnail_color);
+    for (size_t index = 0; index < palette_size; ++index) {
+        ColorRGBA color = default_thumbnail_color;
+        const bool preferred_valid = preferred_palette && index < preferred_palette->size() &&
+            decode_palette_color(preferred_palette->get_at(index), color);
+        if (!preferred_valid && fallback_palette && index < fallback_palette->size())
+            decode_palette_color(fallback_palette->get_at(index), color);
+        thumbnail_colors[index] = color;
+    }
+    const bool is_enabled_painted_thumbnail =
+        thumbnail_params.color_mode == RAW_GCODE_THUMBNAIL_COLOR_BY_FILAMENT &&
+        !model_objects.empty() && !thumbnail_colors.empty();
 
     if (thumbnail_params.transparent_background)
         glsafe(::glClearColor(0.0f, 0.0f, 0.0f, 0.0f));
+    else
+        glsafe(::glClearColor(
+            thumbnail_params.background_color[0] / 255.0f,
+            thumbnail_params.background_color[1] / 255.0f,
+            thumbnail_params.background_color[2] / 255.0f,
+            thumbnail_params.background_color[3] / 255.0f));
 
     glsafe(::glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
     glsafe(::glEnable(GL_DEPTH_TEST));
@@ -5159,29 +5499,19 @@ void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const
     //parse custom color from config, if we need to set a special color to objects for thumbnail.
     ColorRGBA custom_color = { 0.0f, 0.0f, 1.0f, 1.0f };
     bool use_custom_color = false;
-    if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_PRINTER)) {
-        if (const DynamicPrintConfig *printer_config = tab->get_config()) {
-            if (const ConfigOptionBool *conf_ok = printer_config->option<ConfigOptionBool>("thumbnails_custom_color")) {
-                if (conf_ok->value) {
-                    if (const ConfigOptionString *conf_color = printer_config->option<ConfigOptionString>("thumbnails_color")) {
-                        if (conf_color->value.length() > 6) {
-                            wxColour clr(conf_color->value);
-                            custom_color.r(clr.Red() / 255.f);
-                            custom_color.g(clr.Green() / 255.f);
-                            custom_color.b(clr.Blue() / 255.f);
-                            use_custom_color = true;
-                        }
-                    }
-                }
-            }
-        }
+    if (thumbnail_params.color_mode == 0) {
+        custom_color.r(thumbnail_params.uniform_color[0] / 255.f);
+        custom_color.g(thumbnail_params.uniform_color[1] / 255.f);
+        custom_color.b(thumbnail_params.uniform_color[2] / 255.f);
+        custom_color.a(thumbnail_params.uniform_color[3] / 255.f);
+        use_custom_color = true;
     }
-
     const int extruders_count = wxGetApp().extruders_edited_cnt();
     for (GLVolume *vol : visible_volumes) {
         const int obj_idx = vol->object_idx();
         const int vol_idx = vol->volume_idx();
-        const bool render_as_painted = is_enabled_painted_thumbnail && obj_idx >= 0 && vol_idx >= 0 && !model_objects[obj_idx]->volumes[vol_idx]->mm_segmentation_facets.empty();
+        const bool render_as_painted = is_enabled_painted_thumbnail && obj_idx >= 0 &&
+            vol_idx >= 0 && !model_objects[obj_idx]->volumes[vol_idx]->mm_segmentation_facets.empty();
         GLShaderProgram* shader = wxGetApp().get_shader(render_as_painted ? "mm_gouraud" : "gouraud_light");
         if (shader == nullptr)
             continue;
@@ -5198,8 +5528,12 @@ void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const
         }
         else {
             shader->set_uniform("emission_factor", 0.0f);
-            vol->model.set_color((vol->printable && !vol->is_outside) 
-                ? (use_custom_color ? custom_color : vol->color)
+            ColorRGBA requested_color = default_thumbnail_color;
+            const int palette_index = std::max(0, vol->extruder_id - 1);
+            if (!use_custom_color && size_t(palette_index) < thumbnail_colors.size())
+                requested_color = thumbnail_colors[size_t(palette_index)];
+            vol->model.set_color((vol->printable && !vol->is_outside)
+                ? (use_custom_color ? custom_color : requested_color)
                 : ColorRGBA::GRAY());
         }
 
@@ -5218,7 +5552,10 @@ void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const
         if (render_as_painted) {
             const ModelVolume& model_volume = *model_objects[obj_idx]->volumes[vol_idx];
             const size_t extruder_idx = get_extruder_color_idx(model_volume, extruders_count);
-            TriangleSelectorMmGui ts(model_volume.mesh(), extruders_colors, use_custom_color ? custom_color : extruders_colors[extruder_idx]);
+            const ColorRGBA base_color = extruder_idx < thumbnail_colors.size() ?
+                thumbnail_colors[extruder_idx] : default_thumbnail_color;
+            TriangleSelectorMmGui ts(model_volume.mesh(), thumbnail_colors,
+                use_custom_color ? custom_color : base_color);
             ts.deserialize(model_volume.mm_segmentation_facets.get_data(), true);
             ts.request_update_render_data();
 
@@ -5241,8 +5578,7 @@ void GLCanvas3D::_render_thumbnail_internal(ThumbnailData& thumbnail_data, const
         _render_bed(view_matrix, projection_matrix, !camera.is_looking_downward());
 
     // restore background color
-    if (thumbnail_params.transparent_background)
-        glsafe(::glClearColor(1.0f, 1.0f, 1.0f, 1.0f));
+    glsafe(::glClearColor(1.0f, 1.0f, 1.0f, 1.0f));
 }
 
 void GLCanvas3D::_render_thumbnail_framebuffer(ThumbnailData &           thumbnail_data,
@@ -5526,11 +5862,12 @@ bool GLCanvas3D::_init_main_toolbar()
     m_main_toolbar.set_gap_size(4);
 
     GLToolbarItem::Data item;
+    int sprite_id = 0;
 
     item.name = "add";
     item.icon_filename = "add.svg";
     item.tooltip = _u8L("Add...") + " [" + GUI::shortkey_ctrl_prefix() + "I]";
-    item.sprite_id = 0;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_ADD)); };
     if (!m_main_toolbar.add_item(item))
         return false;
@@ -5538,7 +5875,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "delete";
     item.icon_filename = "remove.svg";
     item.tooltip = _u8L("Delete") + " [Del]";
-    item.sprite_id = 1;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_DELETE)); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_delete(); };
     if (!m_main_toolbar.add_item(item))
@@ -5547,16 +5884,35 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "deleteall";
     item.icon_filename = "delete_all.svg";
     item.tooltip = _u8L("Delete all") + " [" + GUI::shortkey_ctrl_prefix() + "Del]";
-    item.sprite_id = 2;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_DELETE_ALL)); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()/*->can_delete_all()*/; };
+    if (!m_main_toolbar.add_item(item))
+        return false;
+
+    item.name = "orient";
+    item.icon_filename = "toolbar_orient.svg";
+    item.tooltip = _u8L("Auto orient");
+    item.sprite_id = sprite_id++;
+    item.left.render_callback = nullptr;
+    item.enabling_callback = []()->bool { return wxGetApp().plater()->can_orient(); };
+    item.left.toggable = false;  // allow right mouse click
+    //BBS: GUI refactor: adjust the main toolbar position
+    item.left.action_callback = [this]() {
+        if (m_canvas != nullptr)
+        {
+            wxGetApp().plater()->orient();
+            //BBS do not show orient menu
+           // _render_orient_menu(left, right, bottom, top, false);
+        }
+    };
     if (!m_main_toolbar.add_item(item))
         return false;
 
     item.name = "arrange";
     item.icon_filename = "arrange.svg";
     item.tooltip = _u8L("Arrange") + " [A]\n" + _u8L("Arrange selection") + " [Shift+A]\n" + _u8L("Click right mouse button to show arrangement options");
-    item.sprite_id = 3;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_ARRANGE)); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_arrange(); };
     item.right.toggable = true;
@@ -5576,7 +5932,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "copy";
     item.icon_filename = "copy.svg";
     item.tooltip = _u8L("Copy") + " [" + GUI::shortkey_ctrl_prefix() + "C]";
-    item.sprite_id = 4;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_COPY)); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_copy_to_clipboard(); };
     if (!m_main_toolbar.add_item(item))
@@ -5585,7 +5941,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "paste";
     item.icon_filename = "paste.svg";
     item.tooltip = _u8L("Paste") + " [" + GUI::shortkey_ctrl_prefix() + "V]";
-    item.sprite_id = 5;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_PASTE)); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_paste_from_clipboard(); };
     if (!m_main_toolbar.add_item(item))
@@ -5597,7 +5953,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "more";
     item.icon_filename = "instance_add.svg";
     item.tooltip = _u8L("Add instance") + " [+]";
-    item.sprite_id = 6;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_MORE)); };
     item.visibility_callback = []()->bool { return wxGetApp().get_mode() != comSimple || get_app_config()->get_bool("objects_always_expert"); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_increase_instances(); };
@@ -5608,7 +5964,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "fewer";
     item.icon_filename = "instance_remove.svg";
     item.tooltip = _u8L("Remove instance") + " [-]";
-    item.sprite_id = 7;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_FEWER)); };
     item.visibility_callback = []()->bool { return wxGetApp().get_mode() != comSimple || get_app_config()->get_bool("objects_always_expert"); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_decrease_instances(); };
@@ -5621,7 +5977,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "splitobjects";
     item.icon_filename = "split_objects.svg";
     item.tooltip = _u8L("Split to objects");
-    item.sprite_id = 8;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_SPLIT_OBJECTS)); };
     item.visibility_callback = []()->bool { return wxGetApp().get_mode() != comSimple || get_app_config()->get_bool("objects_always_expert"); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_split_to_objects(); };
@@ -5631,7 +5987,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "splitvolumes";
     item.icon_filename = "split_parts.svg";
     item.tooltip = _u8L("Split to parts");
-    item.sprite_id = 9;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_SPLIT_VOLUMES)); };
     item.visibility_callback = []()->bool { return wxGetApp().get_mode() != comSimple || get_app_config()->get_bool("objects_always_expert"); };
     item.enabling_callback = []()->bool { return wxGetApp().plater()->can_split_to_volumes(); };
@@ -5646,7 +6002,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.tooltip = _u8L("Switch to Settings") + "\n" + "[" + GUI::shortkey_ctrl_prefix() + "4] - " + _u8L("Print Settings Tab")    + 
                                                 "\n" + "[" + GUI::shortkey_ctrl_prefix() + "5] - " + (current_printer_technology() == ptFFF ? _u8L("Filament Settings Tab") : _u8L("Material Settings Tab") +
                                                 "\n" + "[" + GUI::shortkey_ctrl_prefix() + "6] - " + _u8L("Printer Settings Tab")) ;
-    item.sprite_id = 10;
+    item.sprite_id = sprite_id++;
     item.enabling_callback    = GLToolbarItem::Default_Enabling_Callback;
     item.visibility_callback  = []() { return get_app_config()->get_bool("new_settings_layout_mode") ||
                                                    get_app_config()->get_bool("dlg_settings_layout_mode"); };
@@ -5662,7 +6018,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "search";
     item.icon_filename = "search_.svg";
     item.tooltip = _u8L("Search") + " [" + GUI::shortkey_ctrl_prefix() + "F]";
-    item.sprite_id = 11;
+    item.sprite_id = sprite_id++;
     item.left.toggable = true;
     item.left.render_callback = [this](float left, float right, float, float) {
         if (m_canvas != nullptr) {
@@ -5684,7 +6040,7 @@ bool GLCanvas3D::_init_main_toolbar()
     item.name = "layersediting";
     item.icon_filename = "layers_white.svg";
     item.tooltip = _u8L("Variable layer height");
-    item.sprite_id = 12;
+    item.sprite_id = sprite_id++;
     item.left.action_callback = [this]() { if (m_canvas != nullptr) wxPostEvent(m_canvas, SimpleEvent(EVT_GLTOOLBAR_LAYERSEDITING)); };
     item.visibility_callback = [this]()->bool {
         bool res = current_printer_technology() == ptFFF;
@@ -5833,6 +6189,10 @@ void GLCanvas3D::_resize(unsigned int w, unsigned int h)
     if (m_canvas == nullptr && m_context == nullptr)
         return;
 
+    // ImGui scaling may destroy and recreate GL font textures, so the canvas
+    // context has to be current before touching it.
+    _set_current();
+
     const std::array<unsigned int, 2> new_size = { w, h };
     if (m_old_size == new_size)
         return;
@@ -5849,9 +6209,6 @@ void GLCanvas3D::_resize(unsigned int w, unsigned int h)
 #endif
 
     this->request_extra_frame();
-
-    // ensures that this canvas is current
-    _set_current();
 }
 
 BoundingBoxf3 GLCanvas3D::_max_bounding_box(bool include_gizmos, bool include_bed_model) const
@@ -6323,18 +6680,64 @@ void GLCanvas3D::_render_bed(const Transform3d& view_matrix, const Transform3d& 
 #endif // ENABLE_RETINA_GL
 
     bool show_texture = ! bottom ||
-            (m_gizmos.get_current_type() != GLGizmosManager::FdmSupports
+            (!m_gizmos.is_current_painter()
           && m_gizmos.get_current_type() != GLGizmosManager::SlaSupports
           && m_gizmos.get_current_type() != GLGizmosManager::Hollow
-          && m_gizmos.get_current_type() != GLGizmosManager::Seam
           && m_gizmos.get_current_type() != GLGizmosManager::MmuSegmentation);
 
-    m_bed.render(*this, view_matrix, projection_matrix, bottom, scale_factor, show_texture);
+    double show_xy_plane = 0.;
+    if (m_show_xy_plane) {
+        const Camera& camera = wxGetApp().plater()->get_camera();
+        show_xy_plane = camera.get_target().z();
+    }
+    m_bed.render(*this, view_matrix, projection_matrix, bottom, scale_factor, show_texture, show_xy_plane);
 }
 
 void GLCanvas3D::_render_bed_axes()
 {
-  m_bed.render_axes();
+    m_bed.render_axes();
+    if (m_show_z_axle) {
+        const Camera& camera = wxGetApp().plater()->get_camera();
+        GLShaderProgram *curr_shader = wxGetApp().get_current_shader();
+        GLShaderProgram *shader = wxGetApp().get_shader("gouraud_light");
+        if (shader == nullptr)
+            return;
+
+        if (curr_shader != nullptr)
+            curr_shader->stop_using();
+
+        shader->start_using();
+        shader->set_uniform("emission_factor", 0.25f);
+
+        if (m_show_z_axle) {
+            if (!m_z_axle.is_initialized()) {
+                    // construct an axle that is the right size for our zoom & position
+                    BoundingBoxf3 side_bb(Vec3d(0, 0, 0), Vec3d(10, 10, 10));
+                    const double length_zoom = camera.calc_zoom_to_bounding_box_factor(side_bb);
+                    m_z_axle_length = 17 * (length_zoom / camera.get_zoom());
+                    m_z_axle.init_from(stilized_arrow(16, m_z_axle_length / 300, m_z_axle_length / 50, m_z_axle_length / 300, m_z_axle_length));
+                    m_z_axle.set_color(ColorRGBA::Z());
+            }
+            Transform3d scale_tr = Transform3d::Identity();
+            scale_tr.scale(std::min(1., camera.get_inv_zoom() * 10.));
+
+            Transform3d trafo = camera.get_view_matrix();
+            Vec3d position = camera.get_target();
+            position.z() -= m_z_axle_length / 2;
+            const Transform3d &transform = Geometry::translation_transform(position);
+            const Transform3d &view_matrix = camera.get_view_matrix();
+            const Transform3d matrix = view_matrix * transform;
+            shader->set_uniform("view_model_matrix", matrix);
+            shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+            shader->set_uniform("view_normal_matrix",
+                               (Matrix3d) (view_matrix.matrix().block(0, 0, 3, 3) *
+                                           transform.matrix().block(0, 0, 3, 3).inverse().transpose()));
+            m_z_axle.render();
+        }
+        shader->stop_using();
+        if (curr_shader != nullptr)
+            curr_shader->start_using();
+    }
 }
 
 void GLCanvas3D::_render_bed_for_picking(const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom)
@@ -6371,7 +6774,7 @@ void GLCanvas3D::_render_objects(GLVolumeCollection::ERenderType type)
         }
         case BuildVolume::Type::Circle: {
             m_volumes.set_print_volume({ 1, // rectangle
-                { unscaled<float>(build_volume.circle().center.x()), unscaled<float>(build_volume.circle().center.y()), unscaled<float>(build_volume.circle().radius + BuildVolume::SceneEpsilon), 0.0f },
+                { float(unscaled(build_volume.circle().center.x())), float(unscaled(build_volume.circle().center.y())), float(unscaled(build_volume.circle().radius + BuildVolume::SceneEpsilon)), 0.0f },
                 { 0.0f, float(build_volume.max_print_height() + BuildVolume::SceneEpsilon) } });
             break;
         }
@@ -6480,22 +6883,23 @@ void GLCanvas3D::_render_selection()
 
 void GLCanvas3D::_render_sequential_clearance()
 {
-    if (current_printer_technology() != ptFFF || !fff_print()->config().complete_objects)
+    if (current_printer_technology() != ptFFF || !sequential_clearance_enabled(fff_print()->config()))
         return;
 
     if (m_layers_editing.is_enabled())
+        return;
+
+    if (m_gizmos.is_current_painter())
         return;
 
     switch (m_gizmos.get_current_type())
     {
     case GLGizmosManager::EType::Flatten:
     case GLGizmosManager::EType::Cut:
-    case GLGizmosManager::EType::MmuSegmentation:
     case GLGizmosManager::EType::Measure:
     case GLGizmosManager::EType::Emboss:
     case GLGizmosManager::EType::Simplify:
-    case GLGizmosManager::EType::FdmSupports:
-    case GLGizmosManager::EType::Seam: { return; }
+    { return; }
     default: { break; }
     }
  
@@ -6577,12 +6981,11 @@ void GLCanvas3D::_render_overlays()
     if (m_layers_editing.last_object_id >= 0 && m_layers_editing.object_max_z() > 0.0f)
         m_layers_editing.render_overlay(*this);
 
-    const ConfigOptionBool* opt = dynamic_cast<const ConfigOptionBool*>(m_config->option("complete_objects"));
-    bool sequential_print = opt != nullptr && opt->value;
+    bool sequential_print = print_complete_objects(*m_config);
     std::vector<const ModelInstance*> sorted_instances;
     if (sequential_print) {
-        for (ModelObject* model_object : m_model->objects)
-            for (ModelInstance* model_instance : model_object->instances) {
+        for (ModelObject &model_object : m_model->objects())
+            for (ModelInstance* model_instance : model_object.instances) {
                 sorted_instances.push_back(model_instance);
             }
     }
@@ -6897,7 +7300,7 @@ void GLCanvas3D::_render_sla_slices()
             for (const SLAPrintObject::Instance& inst : obj->instances()) {
                 const Camera& camera = wxGetApp().plater()->get_camera();
                 Transform3d view_model_matrix = camera.get_view_matrix() *
-                    Geometry::translation_transform({ unscale<double>(inst.shift.x()), unscale<double>(inst.shift.y()), 0.0 }) *
+                    Geometry::translation_transform({ unscaled(inst.shift.x()), unscaled(inst.shift.y()), 0.0 }) *
                     Geometry::rotation_transform(inst.rotation * Vec3d::UnitZ());
                 if (obj->is_left_handed())
                     view_model_matrix = view_model_matrix * Geometry::scale_transform({ -1.0f, 1.0f, 1.0f });
@@ -7064,38 +7467,49 @@ void GLCanvas3D::_load_skirt_brim_preview_toolpaths(const BuildVolume &build_vol
     if (print == nullptr)
         return;
 
-    if (! print->is_step_done(psSkirtBrim))
+    if (! print->slices_ready())
         return;
 
     if (!print->has_skirt() && !print->has_brim())
         return;
+
+    const PrintConfig &config = print->config();
 
     //get skirt & brim color
     const ColorRGBA color = m_gcode_viewer.get_extrusion_colors()[uint8_t(GCodeExtrusionRole::Skirt)];
 
     // number of skirt layers
     size_t total_layer_count = 0;
-    for (const PrintObject* print_object : print->objects()) {
-        total_layer_count = std::max(total_layer_count, print_object->total_layer_count());
+    for (const PrintObject& print_object : print->objects()) {
+        total_layer_count = std::max(total_layer_count, print_object.total_layer_count());
     }
-    size_t skirt_height = print->has_infinite_skirt() ? total_layer_count : std::min<size_t>(print->config().skirt_height.value, total_layer_count);
+    size_t skirt_height = print->has_infinite_skirt() ? total_layer_count : std::min<size_t>(config.skirt_height.value, total_layer_count);
     if (skirt_height == 0 && print->has_brim())
         skirt_height = 1;
 
     // Get first skirt_height layers.
     //FIXME This code is fishy. It may not work for multiple objects with different layering due to variable layer height feature.
     // This is not critical as this is just an initial preview.
-    const PrintObject* highest_object = *std::max_element(print->objects().begin(), print->objects().end(), [](auto l, auto r){ return l->layers().size() < r->layers().size(); });
-    std::vector<float> print_zs;
-    print_zs.reserve(skirt_height * 2);
-    for (size_t i = 0; i < std::min(skirt_height, highest_object->layers().size()); ++ i)
-        print_zs.push_back(float(highest_object->layers()[i]->print_z));
+    const PrintObject &highest_object = *std::max_element(print->objects().begin(), print->objects().end(),
+                                                          [](auto &l, auto &r) {
+                                                              return l.layers().size() < r.layers().size();
+                                                          });
+    std::vector<float> print_zs_mm;
+    print_zs_mm.reserve(skirt_height * 2);
+    for (size_t i = 0; i < std::min(skirt_height, highest_object.layers().size()); ++ i)
+        print_zs_mm.push_back(float(highest_object.layer(i).unscaled_print_z()));
     // Only add skirt for the raft layers.
-    for (size_t i = 0; i < std::min(skirt_height, std::min(highest_object->slicing_parameters().raft_layers(), highest_object->support_layers().size())); ++ i)
-        print_zs.push_back(float(highest_object->support_layers()[i]->print_z));
-    sort_remove_duplicates(print_zs);
-    skirt_height = std::min(skirt_height, print_zs.size());
-    print_zs.erase(print_zs.begin() + skirt_height, print_zs.end());
+    size_t raft_support_layers = 0;
+    for (const Layer &layer : highest_object.auxiliary_layers()) {
+        if (layer.get_property<LayerSupportProperty>() == nullptr)
+            continue;
+        if (raft_support_layers++ >= std::min(skirt_height, highest_object.slicing_parameters().raft_layers()))
+            break;
+        print_zs_mm.push_back(float(layer.unscaled_print_z()));
+    }
+    sort_remove_duplicates(print_zs_mm);
+    skirt_height = std::min(skirt_height, print_zs_mm.size());
+    print_zs_mm.erase(print_zs_mm.begin() + skirt_height, print_zs_mm.end());
 
     // Ensure that no volume grows over the limits. If the volume is too large, allocate a new one. (on-demand)
     auto ensure_volume_is_ready = [&build_volume, this](GLVolume* vol, GLModel::Geometry& init_vol_data) -> GLVolume*{
@@ -7113,42 +7527,47 @@ void GLCanvas3D::_load_skirt_brim_preview_toolpaths(const BuildVolume &build_vol
     GLVolume *volume = m_volumes.new_toolpath_volume(color);
     GLModel::Geometry init_data;
     init_data.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3N3 };
+    const bool object_skirts = print_complete_objects(config);
     for (size_t i = 0; i < skirt_height; ++ i) {
-        volume->print_zs.emplace_back(print_zs[i]);
-        volume->offsets.emplace_back(init_data.indices_count());
+        volume->_print_zs.push_back(scale_to_layer_coord(print_zs_mm[i]));
+        volume->offsets.push_back(init_data.indices_count());
         if (i == 0) {
             //skirt & brim from print
             if (!print->brim().empty()) volume = ensure_volume_is_ready(volume, init_data);
-            _3DScene::extrusionentity_to_verts(print->brim(), print_zs[i], Point(0, 0), init_data);
+            _3DScene::extrusionentity_to_verts(print->brim(), print_zs_mm[i], Point(0, 0), init_data);
             if (print->skirt_first_layer()) {
                 if (!print->skirt_first_layer()->empty()) volume = ensure_volume_is_ready(volume, init_data);
-                _3DScene::extrusionentity_to_verts(*print->skirt_first_layer(), print_zs[i], Point(0, 0), init_data);
+                _3DScene::extrusionentity_to_verts(*print->skirt_first_layer(), print_zs_mm[i], Point(0, 0), init_data);
             }
             //skirt & brim from objects
-            for (const PrintObject* print_object : print->objects()) {
-                if (!print_object->brim().empty())
-                    for (const PrintInstance& inst : print_object->instances()) {
-                        if (!print_object->brim().empty()) volume = ensure_volume_is_ready(volume, init_data);
-                        _3DScene::extrusionentity_to_verts(print_object->brim(), print_zs[i], (print->config().complete_objects || print->config().parallel_objects_step > 0)? inst.shift : Point(0, 0), init_data);
-                    }
-                if (print_object->skirt_first_layer())
-                    for (const PrintInstance& inst : print_object->instances()) {
-                        if (!print_object->skirt_first_layer()->empty()) volume = ensure_volume_is_ready(volume, init_data);
-                        _3DScene::extrusionentity_to_verts(*print_object->skirt_first_layer(), print_zs[i], inst.shift, init_data);
+            for (const PrintObject& print_object : print->objects()) {
+                const ExtrusionEntityCollection brim = print_object.brim_in_plateau_coordinates();
+                if (!brim.empty()) {
+                    volume = ensure_volume_is_ready(volume, init_data);
+                    _3DScene::extrusionentity_to_verts(brim, print_zs_mm[i], Point(0, 0), init_data);
+                }
+                if (print_object.skirt_first_layer())
+                    for (const PrintInstance& inst : print_object.instances()) {
+                        if (!print_object.skirt_first_layer()->empty()) volume = ensure_volume_is_ready(volume, init_data);
+                        _3DScene::extrusionentity_to_verts(*print_object.skirt_first_layer(), print_zs_mm[i], inst.shift, init_data);
                     }
             }
         }
         //skirts from print
         if (i != 0 || !print->skirt_first_layer()) {
             if (!print->skirt().empty()) volume = ensure_volume_is_ready(volume, init_data);
-            _3DScene::extrusionentity_to_verts(print->skirt(), print_zs[i], Point(0, 0), init_data);
+            _3DScene::extrusionentity_to_verts(print->skirt(), print_zs_mm[i], Point(0, 0), init_data);
         }
         //skirts from objects
-        for (const PrintObject* print_object : print->objects()) {
-            if ( !print_object->skirt().empty() && (i != 0 || !print_object->skirt_first_layer()))
-                for (const PrintInstance& inst : print_object->instances()) {
-                    if (!print_object->skirt().empty()) volume = ensure_volume_is_ready(volume, init_data);
-                    _3DScene::extrusionentity_to_verts(print_object->skirt(), print_zs[i], (print->config().complete_objects || print->config().parallel_objects_step > 0)? inst.shift : Point(0, 0), init_data);
+        for (const PrintObject& print_object : print->objects()) {
+            if ( !print_object.skirt().empty() && (i != 0 || !print_object.skirt_first_layer()))
+                for (const PrintInstance& inst : print_object.instances()) {
+                    if (!print_object.skirt().empty()) volume = ensure_volume_is_ready(volume, init_data);
+                    _3DScene::extrusionentity_to_verts(print_object.skirt(), print_zs_mm[i],
+                                                       object_skirts ?
+                                                           inst.shift :
+                                                           Point(0, 0),
+                                                       init_data);
                 }
         }
     }
@@ -7191,18 +7610,18 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
         // For coloring by a color_print(M600), return a parsed color.
         bool                         color_by_color_print() const { return color_print_values!=nullptr; }
         const size_t                 color_print_color_idx_by_layer_idx(const size_t layer_idx) const {
-            const CustomGCode::Item value{layers[layer_idx]->print_z + EPSILON, CustomGCode::Custom, 0, ""};
+            const CustomGCode::Item value{layers[layer_idx]->scaled_print_z(), CustomGCode::Custom, 0, ""};
             auto it = std::lower_bound(color_print_values->begin(), color_print_values->end(), value);
             return (it - color_print_values->begin()) % number_tools();
         }
 
         const size_t                 color_print_color_idx_by_layer_idx_and_extruder(const size_t layer_idx, const int extruder) const
         {
-            const coordf_t print_z = layers[layer_idx]->print_z;
+            const coord_t print_z = layers[layer_idx]->scaled_print_z();
 
             auto it = std::find_if(color_print_values->begin(), color_print_values->end(),
                 [print_z](const CustomGCode::Item& code)
-                { return fabs(code.print_z - print_z) < EPSILON; });
+                { return code.print_z_ == print_z; });
             if (it != color_print_values->end()) {
                 CustomGCode::Type type = it->type;
                 // pause print or custom Gcode
@@ -7221,7 +7640,7 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
                 }
             }
 
-            const CustomGCode::Item value{print_z + EPSILON, CustomGCode::Custom, 0, ""};
+            const CustomGCode::Item value{print_z, CustomGCode::Custom, 0, ""};
             it = std::lower_bound(color_print_values->begin(), color_print_values->end(), value);
             while (it != color_print_values->begin()) {
                 --it;
@@ -7291,9 +7710,10 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
 
     } ctxt;
 
-    ctxt.has_perimeters = print_object.is_step_done(posPerimeters);
-    ctxt.has_infill = print_object.is_step_done(posInfill);
-    ctxt.has_support = print_object.is_step_done(posSupportMaterial);
+    const bool slices_ready = print_object.print()->slices_ready();
+    ctxt.has_perimeters = slices_ready;
+    ctxt.has_infill = slices_ready;
+    ctxt.has_support = slices_ready;
     ctxt.tool_colors = tool_colors.empty() ? nullptr : &tool_colors;
     ctxt.color_print_values = color_print_values.empty() ? nullptr : &color_print_values;
     ctxt.is_single_material_print = this->fff_print()->extruders().size()==1;
@@ -7309,16 +7729,17 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
         if (ctxt.has_perimeters || ctxt.has_infill)
             nlayers = print_object.layers().size();
         if (ctxt.has_support)
-            nlayers += print_object.support_layers().size();
+            nlayers += print_object.auxiliary_layers().size();
         ctxt.layers.reserve(nlayers);
     }
     if (ctxt.has_perimeters || ctxt.has_infill)
-        for (const Layer *layer : print_object.layers())
-            ctxt.layers.push_back(layer);
+        for (const Layer &layer : print_object.layers())
+            ctxt.layers.push_back(&layer);
     if (ctxt.has_support)
-        for (const Layer *layer : print_object.support_layers())
-            ctxt.layers.push_back(layer);
-    std::sort(ctxt.layers.begin(), ctxt.layers.end(), [](const Layer *l1, const Layer *l2) { return l1->print_z < l2->print_z; });
+        for (const Layer &layer : print_object.auxiliary_layers())
+            if (layer.get_property<LayerSupportProperty>() != nullptr)
+                ctxt.layers.push_back(&layer);
+    std::sort(ctxt.layers.begin(), ctxt.layers.end(), [](const Layer *l1, const Layer *l2) { return l1->scaled_print_z() < l2->scaled_print_z(); });
 
     // Maximum size of an allocation block: 32MB / sizeof(float)
     BOOST_LOG_TRIVIAL(debug) << "Loading print object toolpaths in parallel - start" << m_volumes.log_memory_info() << log_memory_info();
@@ -7420,10 +7841,10 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
 
             if (is_selected_separate_extruder) {
                 bool at_least_one_has_correct_extruder = false;
-                for (const LayerRegion* layerm : layer->regions()) {
-                    if (layerm->slices().empty())
+                for (const LayerRegion& layerm : layer->regions()) {
+                    if (layerm.slices().empty())
                         continue;
-                    const PrintRegionConfig& cfg = layerm->region().config();
+                    const PrintRegionConfig& cfg = layerm.region().config();
                     if (cfg.perimeter_extruder.value    == m_selected_extruder ||
                         cfg.infill_extruder.value       == m_selected_extruder ||
                         cfg.solid_infill_extruder.value == m_selected_extruder ) {
@@ -7436,60 +7857,111 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
             }
 
             for (GeoStorage &geo_storage : geo_vols) {
-                if (geo_storage.volume_ptr->print_zs.empty() || geo_storage.volume_ptr->print_zs.back() != layer->print_z) {
-                    geo_storage.volume_ptr->print_zs.push_back(layer->print_z);
+                if (geo_storage.volume_ptr->_print_zs.empty() || geo_storage.volume_ptr->_print_zs.back() != layer->scaled_print_z()) {
+                    geo_storage.volume_ptr->_print_zs.push_back(layer->scaled_print_z());
                     geo_storage.volume_ptr->offsets.push_back(geo_storage.geometry_storage->indices_count());
                 }
             }
 
             for (const PrintInstance &instance : *ctxt.shifted_copies) {
                 const Point &copy = instance.shift;
-                for (const LayerRegion *layerm : layer->regions()) {
-                    if (is_selected_separate_extruder) {
-                        const PrintRegionConfig& cfg = layerm->region().config();
-                        if (cfg.perimeter_extruder.value    != m_selected_extruder ||
-                            cfg.infill_extruder.value       != m_selected_extruder ||
-                            cfg.solid_infill_extruder.value != m_selected_extruder)
-                            continue;
-                    }
-                    if (ctxt.has_perimeters)
-                        _3DScene::extrusionentity_to_verts(layerm->perimeters(), float(layer->print_z), copy,
-                                                           select_geometry(idx_layer, layerm->region().config().perimeter_extruder.value,
-                                                                           GCodeExtrusionRole::Perimeter),
-                                                           feature_to_geometry_map);
-                    if (ctxt.has_infill) {
-                        for (const ExtrusionEntity *ee : layerm->fills()) {
+                for (const LayerSliceIsland &layer_island : layer->islands()) {
+                    for (const LayerRegionIsland &region_island : layer_island.regions_islands()) {
+                        if (ctxt.has_perimeters && region_island.has_extrusion(LayerRegionIsland::PERIMETERS)) {
+                            const LayerRegion *one_lregion = *region_island.regions().begin();
+                            if (is_selected_separate_extruder) {
+                                const PrintRegionConfig &cfg = one_lregion->region().config();
+                                if (cfg.perimeter_extruder.value != m_selected_extruder)
+                                    continue;
+                            }
+                                _3DScene::extrusionentity_to_verts(
+                                    region_island.extrusion(LayerRegionIsland::PERIMETERS), float(layer->unscaled_print_z()), copy,
+                                    select_geometry(idx_layer, one_lregion->region().config().perimeter_extruder.value,
+                                                    GCodeExtrusionRole::Perimeter),
+                                    feature_to_geometry_map);
+                        }
+                        if (ctxt.has_perimeters && region_island.has_extrusion(LayerRegionIsland::GAP_FILLS)) {
+                            const LayerRegion *one_lregion = *region_island.regions().begin();
+                            if (is_selected_separate_extruder) {
+                                const PrintRegionConfig &cfg = one_lregion->region().config();
+                                if (cfg.perimeter_extruder.value != m_selected_extruder)
+                                    continue;
+                            }
+                                _3DScene::extrusionentity_to_verts(
+                                    region_island.extrusion(LayerRegionIsland::GAP_FILLS), float(layer->unscaled_print_z()), copy,
+                                    select_geometry(idx_layer, one_lregion->region().config().perimeter_extruder.value,
+                                                    GCodeExtrusionRole::Perimeter),
+                                    feature_to_geometry_map);
+                        }
+                        if (ctxt.has_infill && region_island.has_extrusion(LayerRegionIsland::INFILLS)) {
+                            const LayerRegion *one_lregion = *region_island.regions().begin();
+                            if (is_selected_separate_extruder) {
+                                const PrintRegionConfig &cfg = one_lregion->region().config();
+                                if (cfg.infill_extruder.value != m_selected_extruder ||
+                                    cfg.solid_infill_extruder.value != m_selected_extruder)
+                                    continue;
+                            }
                             // fill represents infill extrusions of a single island.
-                            const auto *fill = dynamic_cast<const ExtrusionEntityCollection*>(ee);
-                            if (fill != nullptr && !fill->entities().empty()) {
-                                bool has_solid_infill = HasRoleVisitor::search(fill->entities(), HasSolidInfillVisitor{});
-                                _3DScene::extrusionentity_to_verts(*fill, float(layer->print_z), copy,
-                                                                   select_geometry(idx_layer,
-                                                                                   has_solid_infill ?
-                                                                                       layerm->region().config().solid_infill_extruder :
-                                                                                       layerm->region().config().infill_extruder,
-                                                                                   has_solid_infill ?
-                                                                                       GCodeExtrusionRole::SolidInfill :
-                                                                                       GCodeExtrusionRole::InternalInfill),
-                                                                   feature_to_geometry_map);
+                            const ExtrusionEntity &fill = region_island.extrusion(
+                                LayerRegionIsland::INFILLS);
+                            if (fill.child_count() > 0) {
+                                bool has_solid_infill = HasRoleVisitor::search(fill,
+                                                                               HasSolidInfillVisitor{});
+                                _3DScene::extrusionentity_to_verts(
+                                    fill, float(layer->unscaled_print_z()), copy,
+                                    select_geometry(idx_layer,
+                                                    has_solid_infill ?
+                                                        one_lregion->region().config().solid_infill_extruder :
+                                                        one_lregion->region().config().infill_extruder,
+                                                    has_solid_infill ? GCodeExtrusionRole::SolidInfill :
+                                                                       GCodeExtrusionRole::InternalInfill),
+                                    feature_to_geometry_map);
                             }
                         }
-                    }
-                }
-                if (ctxt.has_support) {
-                    const SupportLayer *support_layer = dynamic_cast<const SupportLayer*>(layer);
-                    if (support_layer) {
-                        for (const ExtrusionEntity *extrusion_entity : support_layer->support_fills.entities())
-                            _3DScene::extrusionentity_to_verts(
-                                *extrusion_entity, float(layer->print_z), copy,
-                                select_geometry(idx_layer,
-                                                (extrusion_entity->role() == ExtrusionRole::SupportMaterial) ?
-                                                    support_layer->object()->config().support_material_extruder :
-                                                    support_layer->object()->config().support_material_interface_extruder,
-                                                ((extrusion_entity->role() == ExtrusionRole::SupportMaterial) ?
-                                                     GCodeExtrusionRole::SupportMaterial :
-                                                     GCodeExtrusionRole::SupportMaterialInterface)),
-                                feature_to_geometry_map);
+                        if (ctxt.has_support && region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                            const LayerRegion *one_lregion = *region_island.regions().begin();
+                            if (is_selected_separate_extruder) {
+                                const PrintRegionConfig &cfg = one_lregion->region().config();
+                                if (cfg.infill_extruder.value != m_selected_extruder ||
+                                    cfg.solid_infill_extruder.value != m_selected_extruder)
+                                    continue;
+                            }
+                            // fill represents infill extrusions of a single island.
+                            const ExtrusionEntity &fill = region_island.extrusion(
+                                LayerRegionIsland::SUPPORT);
+                            if (fill.child_count() > 0) {
+                                bool has_solid_infill = HasRoleVisitor::search(fill,
+                                                                               HasSolidInfillVisitor{});
+                                _3DScene::extrusionentity_to_verts(
+                                    fill, float(layer->unscaled_print_z()), copy,
+                                    select_geometry(idx_layer, layer->object()->config().support_material_extruder,
+                                                    GCodeExtrusionRole::SupportMaterial),
+                                    feature_to_geometry_map);
+                            }
+                        }
+                        if (ctxt.has_support &&
+                            region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                            const LayerRegion *one_lregion = *region_island.regions().begin();
+                            if (is_selected_separate_extruder) {
+                                const PrintRegionConfig &cfg = one_lregion->region().config();
+                                if (cfg.infill_extruder.value != m_selected_extruder ||
+                                    cfg.solid_infill_extruder.value != m_selected_extruder)
+                                    continue;
+                            }
+                            // fill represents infill extrusions of a single island.
+                            const ExtrusionEntity &fill = region_island.extrusion(
+                                LayerRegionIsland::SUPPORT_INTERFACE);
+                            if (fill.child_count() > 0) {
+                                bool has_solid_infill = HasRoleVisitor::search(fill,
+                                                                               HasSolidInfillVisitor{});
+                                _3DScene::extrusionentity_to_verts(
+                                    fill, float(layer->unscaled_print_z()), copy,
+                                    select_geometry(idx_layer,
+                                                    layer->object()->config().support_material_interface_extruder,
+                                                    GCodeExtrusionRole::SupportMaterialInterface),
+                                    feature_to_geometry_map);
+                            }
+                        }
                     }
                 }
             }
@@ -7540,187 +8012,6 @@ void GLCanvas3D::_load_print_object_toolpaths(const PrintObject &               
     BOOST_LOG_TRIVIAL(debug) << "Loading print object toolpaths in parallel - end" << m_volumes.log_memory_info() << log_memory_info();
 }
 
-void GLCanvas3D::_load_wipe_tower_toolpaths(const BuildVolume& build_volume, const std::vector<std::string>& str_tool_colors)
-{
-    const Print *print = this->fff_print();
-    if (print == nullptr || print->wipe_tower_data().tool_changes.empty())
-        return;
-
-    if (!print->is_step_done(psWipeTower))
-        return;
-
-    std::vector<ColorRGBA> tool_colors;
-    decode_colors(str_tool_colors, tool_colors);
-
-    struct Ctxt
-    {
-        const Print                  *print;
-        const std::vector<ColorRGBA> *tool_colors;
-        Vec2f                         wipe_tower_pos;
-        float                         wipe_tower_angle;
-        ColorRGBA                     color_support;
-
-        // For cloring by a tool, return a parsed color.
-        bool                         color_by_tool() const { return tool_colors != nullptr; }
-        size_t                       number_tools() const { return this->color_by_tool() ? tool_colors->size() : 0; }
-        const ColorRGBA&             color_tool(size_t tool) const { return (*tool_colors)[tool]; }
-        int                          volume_idx(int tool, int feature) const {
-            return this->color_by_tool() ? std::min<int>(this->number_tools() - 1, std::max<int>(tool, 0)) : feature;
-        }
-
-        const std::vector<WipeTower::ToolChangeResult>& tool_change(size_t idx) {
-            const auto &tool_changes = print->wipe_tower_data().tool_changes;
-            return priming.empty() ?
-                ((idx == tool_changes.size()) ? final : tool_changes[idx]) :
-                ((idx == 0) ? priming : (idx == tool_changes.size() + 1) ? final : tool_changes[idx - 1]);
-        }
-        std::vector<WipeTower::ToolChangeResult> priming;
-        std::vector<WipeTower::ToolChangeResult> final;
-    } ctxt;
-
-    ctxt.print = print;
-    ctxt.tool_colors = tool_colors.empty() ? nullptr : &tool_colors;
-    if (print->wipe_tower_data().priming && print->config().single_extruder_multi_material_priming)
-        for (int i=0; i<(int)print->wipe_tower_data().priming.get()->size(); ++i)
-            ctxt.priming.emplace_back(print->wipe_tower_data().priming.get()->at(i));
-    if (print->wipe_tower_data().final_purge)
-        ctxt.final.emplace_back(*print->wipe_tower_data().final_purge.get());
-
-    ctxt.wipe_tower_angle = ctxt.print->config().wipe_tower_rotation_angle.value/180.f * PI;
-    ctxt.wipe_tower_pos = Vec2f(ctxt.print->config().wipe_tower_x.value, ctxt.print->config().wipe_tower_y.value);
-
-    ctxt.color_support = m_gcode_viewer.get_extrusion_colors()[uint8_t(GCodeExtrusionRole::WipeTower)];
-
-    BOOST_LOG_TRIVIAL(debug) << "Loading wipe tower toolpaths in parallel - start" << m_volumes.log_memory_info() << log_memory_info();
-
-    //FIXME Improve the heuristics for a grain size.
-    size_t          n_items = print->wipe_tower_data().tool_changes.size() + (ctxt.priming.empty() ? 0 : 1);
-    size_t          grain_size = std::max(n_items / 128, size_t(1));
-    tbb::spin_mutex new_volume_mutex;
-    auto            new_volume = [this, &new_volume_mutex](const ColorRGBA& color) {
-        auto *volume = new GLVolume(color);
-		volume->is_extrusion_path = true;
-        // to prevent sending data to gpu (in the main thread) while
-        // editing the model geometry
-        volume->model.disable_render();
-        tbb::spin_mutex::scoped_lock lock;
-        lock.acquire(new_volume_mutex);
-        m_volumes.volumes.emplace_back(volume);
-        lock.release();
-        return volume;
-    };
-    const size_t   volumes_cnt_initial = m_volumes.volumes.size();
-    std::vector<GLVolumeCollection> volumes_per_thread(n_items);
-    tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, n_items, grain_size),
-        [&ctxt, &new_volume](const tbb::blocked_range<size_t>& range) {
-        // Bounding box of this slab of a wipe tower.
-        GLVolumePtrs vols;
-        std::vector<GLModel::Geometry> geometries;
-        if (ctxt.color_by_tool()) {
-            for (size_t i = 0; i < ctxt.number_tools(); ++i) {
-                vols.push_back(new_volume(ctxt.color_tool(i)));
-                geometries.emplace_back();
-            }
-        }
-        else {
-            vols = { new_volume(ctxt.color_support) };
-            geometries = { GLModel::Geometry() };
-        }
-
-        assert(vols.size() == geometries.size());
-        for (GLModel::Geometry& g : geometries) {
-            g.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3N3 };
-        }
-        for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++idx_layer) {
-            const std::vector<WipeTower::ToolChangeResult> &layer = ctxt.tool_change(idx_layer);
-            for (size_t i = 0; i < vols.size(); ++i) {
-                GLVolume &vol = *vols[i];
-                if (vol.print_zs.empty() || vol.print_zs.back() != layer.front().print_z) {
-                    vol.print_zs.push_back(layer.front().print_z);
-                    vol.offsets.push_back(geometries[i].indices_count());
-                }
-            }
-            for (const WipeTower::ToolChangeResult &extrusions : layer) {
-                for (size_t i = 1; i < extrusions.extrusions.size();) {
-                    const WipeTower::Extrusion &e = extrusions.extrusions[i];
-                    if (e.width == 0.) {
-                        ++i;
-                        continue;
-                    }
-                    size_t j = i + 1;
-                    if (ctxt.color_by_tool())
-                        for (; j < extrusions.extrusions.size() && extrusions.extrusions[j].tool == e.tool && extrusions.extrusions[j].width > 0.f; ++j);
-                    else
-                        for (; j < extrusions.extrusions.size() && extrusions.extrusions[j].width > 0.f; ++j);
-                    size_t              n_lines = j - i;
-                    Lines               lines;
-                    std::vector<double> widths;
-                    std::vector<double> heights;
-                    lines.reserve(n_lines);
-                    widths.reserve(n_lines);
-                    heights.assign(n_lines, extrusions.layer_height);
-                    WipeTower::Extrusion e_prev = extrusions.extrusions[i-1];
-
-                    if (!extrusions.priming) { // wipe tower extrusions describe the wipe tower at the origin with no rotation
-                        e_prev.pos = Eigen::Rotation2Df(ctxt.wipe_tower_angle) * e_prev.pos;
-                        e_prev.pos += ctxt.wipe_tower_pos;
-                    }
-
-                    for (; i < j; ++i) {
-                        WipeTower::Extrusion e = extrusions.extrusions[i];
-                        assert(e.width > 0.f);
-                        if (!extrusions.priming) {
-                            e.pos = Eigen::Rotation2Df(ctxt.wipe_tower_angle) * e.pos;
-                            e.pos += ctxt.wipe_tower_pos;
-                        }
-
-                        lines.emplace_back(Point::new_scale(e_prev.pos.x(), e_prev.pos.y()), Point::new_scale(e.pos.x(), e.pos.y()));
-                        widths.push_back(e.width);
-
-                        e_prev = e;
-                    }
-
-                    _3DScene::thick_lines_to_verts(lines, widths, heights, lines.front().a == lines.back().b, extrusions.print_z,
-                        geometries[ctxt.volume_idx(e.tool, 0)]);
-                }
-            }
-        }
-        for (size_t i = 0; i < vols.size(); ++i) {
-            GLVolume &vol = *vols[i];
-            if (geometries[i].vertices_size_bytes() > MAX_VERTEX_BUFFER_SIZE) {
-                vol.model.init_from(std::move(geometries[i]));
-                vols[i] = new_volume(vol.color);
-            }
-        }
-
-        for (size_t i = 0; i < vols.size(); ++i) {
-            if (!geometries[i].is_empty())
-                vols[i]->model.init_from(std::move(geometries[i]));
-        }
-        });
-
-    BOOST_LOG_TRIVIAL(debug) << "Loading wipe tower toolpaths in parallel - finalizing results" << m_volumes.log_memory_info() << log_memory_info();
-    // Remove empty volumes from the newly added volumes.
-    {
-        for (auto ptr_it = m_volumes.volumes.begin() + volumes_cnt_initial; ptr_it != m_volumes.volumes.end();)
-            if ((*ptr_it)->empty()) {
-                // ptr_it->reset();
-                ptr_it = m_volumes.volumes.erase(ptr_it);
-            } else {
-                ++ptr_it;
-            }
-    }
-    for (size_t i = volumes_cnt_initial; i < m_volumes.volumes.size(); ++i) {
-        const std::unique_ptr<GLVolume> &v = m_volumes.volumes[i];
-        v->is_outside = !contains(build_volume, v->model);
-        // We are done editinig the model, now it can be sent to gpu
-        v->model.enable_render();
-    }
-
-    BOOST_LOG_TRIVIAL(debug) << "Loading wipe tower toolpaths in parallel - end" << m_volumes.log_memory_info() << log_memory_info();
-}
-
 // While it looks like we can call 
 // this->reload_scene(true, true)
 // the two functions are quite different:
@@ -7745,7 +8036,7 @@ void GLCanvas3D::_load_sla_shells()
 #endif // ENABLE_SMOOTH_NORMALS
         v.shader_outside_printer_detection_enabled = outside_printer_detection_enabled;
         v.composite_id.volume_id = volume_id;
-        v.set_instance_offset(unscale(instance.shift.x(), instance.shift.y(), 0.0));
+        v.set_instance_offset(unscale_p(instance.shift.x(), instance.shift.y(), 0.0));
         v.set_instance_rotation({ 0.0, 0.0, (double)instance.rotation });
         v.set_instance_mirror(X, object.is_left_handed() ? -1. : 1.);
         v.set_convex_hull(TriangleMesh{its_convex_hull(mesh)});
@@ -7852,13 +8143,14 @@ void GLCanvas3D::_set_warning_notification(EWarning warning, bool state)
     const ConflictResultOpt& conflict_result = m_gcode_viewer.get_conflict_result();
     if (warning == EWarning::GCodeConflict) {
         if (conflict_result.has_value()) {
-            const PrintObject* obj2 = reinterpret_cast<const PrintObject*>(conflict_result->_obj2);
+            const void* obj2_void = conflict_result->_obj2;
+            const PrintObject* obj2 = reinterpret_cast<const PrintObject*>(obj2_void);
             auto     mo = obj2->model_object();
             ObjectID id = mo->id();
             int layer_id = conflict_result->layer;
             auto     action_fn = [id, layer_id](wxEvtHandler*) {
-                auto& objects = wxGetApp().model().objects;
-                auto  iter = id.id ? std::find_if(objects.begin(), objects.end(), [id](auto o) { return o->id() == id; }) : objects.end();
+                ModelObjectRefs objects = wxGetApp().model().objects();
+                ModelObjectRefs::iterator iter = id.id ? std::find_if(objects.begin(), objects.end(), [id](const ModelObject &o) { return o.id() == id; }) : objects.end();
                 if (iter != objects.end()) {
                     const unsigned int obj_idx = std::distance(objects.begin(), iter);
                     wxGetApp().CallAfter([obj_idx, layer_id]() {
@@ -8315,8 +8607,8 @@ const ModelVolume *get_model_volume(const GLVolume &v, const Model &model)
 {
     const ModelVolume * ret = nullptr;
 
-    if (v.object_idx() < (int)model.objects.size()) {
-        const ModelObject *obj = model.objects[v.object_idx()];
+    if (v.object_idx() < (int)model.objects().size()) {
+        const ModelObject *obj = &model.objects()[v.object_idx()];
         if (v.volume_idx() < (int)obj->volumes.size())
             ret = obj->volumes[v.volume_idx()];
     }
@@ -8382,7 +8674,8 @@ GLVolume *get_selected_gl_volume(const GLCanvas3D &canvas) {
 }
 
 ModelObject *get_model_object(const GLVolume &gl_volume, const Model &model) {
-    return get_model_object(gl_volume, model.objects);
+    ModelObjectPtrs objects = model.object_ptrs();
+    return get_model_object(gl_volume, objects);
 }
 
 ModelObject *get_model_object(const GLVolume &gl_volume, const ModelObjectPtrs &objects) {
@@ -8395,7 +8688,8 @@ ModelObject *get_model_object(const GLVolume &gl_volume, const ModelObjectPtrs &
 }
 
 ModelInstance *get_model_instance(const GLVolume &gl_volume, const Model& model) {
-    return get_model_instance(gl_volume, model.objects);
+    ModelObjectPtrs objects = model.object_ptrs();
+    return get_model_instance(gl_volume, objects);
 }
 
 ModelInstance *get_model_instance(const GLVolume &gl_volume, const ModelObjectPtrs &objects) {
@@ -8412,6 +8706,13 @@ ModelInstance *get_model_instance(const GLVolume &gl_volume, const ModelObject &
     if (instance_idx >= object.instances.size())
         return nullptr;
     return object.instances[instance_idx];
+}
+
+namespace {
+bool sequential_clearance_enabled(const PrintConfig &config)
+{
+    return print_by_object(config);
+}
 }
 
 } // namespace GUI

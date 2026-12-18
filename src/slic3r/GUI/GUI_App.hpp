@@ -1,30 +1,34 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Vojtěch Bubník @bubnikv, Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, David Kocík @kocikdav, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2021 Li Jiang
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_App_hpp_
 #define slic3r_GUI_App_hpp_
 
-#include <angelscript/include/angelscript.h>
-#include <angelscript/add_on/scriptbuilder/scriptbuilder.h>
+#include <map>
 #include <memory>
-#include <string>
-#include "ImGuiWrapper.hpp"
-#include "ConfigWizard.hpp"
-#include "OpenGLManager.hpp"
-#include "libslic3r/Preset.hpp"
-#include "wxExtensions.hpp"
-
-#include <wx/app.h>
-#include <wx/colour.h>
-#include <wx/font.h>
-#include <wx/string.h>
-#include <wx/snglinst.h>
-
 #include <mutex>
 #include <stack>
+#include <string>
+#include <vector>
 
+#include <wx/app.h>
+#include <wx/busyinfo.h>
+#include <wx/colour.h>
+#include <wx/font.h>
+#include <wx/snglinst.h>
+#include <wx/string.h>
+
+#include "libslic3r/Config/Preset.hpp"
+
+#include "ConfigWizard.hpp"
+#include "ImGuiWrapper.hpp"
+#include "OpenGLManager.hpp"
+#include "wxExtensions.hpp"
 class wxMenuItem;
 class wxMenuBar;
 class wxTopLevelWindow;
@@ -36,7 +40,7 @@ namespace Slic3r {
 
 class AppConfig;
 class PresetBundle;
-class PresetUpdater;
+class PluginUpdater;
 class ModelObject;
 class PrintHostJobQueue;
 class Model;
@@ -57,6 +61,7 @@ class NotificationManager;
 class Downloader;
 struct GUI_InitParams;
 class GalleryDialog;
+class PresetUpdater;
 
 
 
@@ -68,12 +73,14 @@ enum FileType
     FT_STEP,
     FT_AMF,
     FT_3MF,
+    FT_3MF_TRSF, //3mf without baked transformation in mesh
+    FT_3MF_UNKBAKE, //3mf with baked transformation in mesh, and will be unbake
     FT_GCODE,
     FT_MODEL,
     FT_PROJECT,
     FT_FONTS,
     FT_GALLERY,
-
+    FT_HFP,
     FT_INI,
     FT_SVG,
 
@@ -93,10 +100,11 @@ wxString sla_wildcards(OutputFormat formatid, const std::string& custom_extensio
 enum ConfigMenuIDs {
     ConfigMenuWizard,
     ConfigMenuSnapshots,
-    ConfigMenuTakeSnapshot,
     ConfigMenuUpdateConf,
     ConfigMenuUpdateApp,
     ConfigMenuDesktopIntegration,
+    ConfigMenuPlugins,
+    ConfigMenuPluginUpdates,
     ConfigMenuPreferences,
     ConfigMenuLanguage,
     ConfigMenuFlashFirmware,
@@ -171,8 +179,6 @@ private:
 
     OpenGLManager m_opengl_mgr;
 
-    //AngelScript::PtrRelease<AngelScript::asIScriptEngine> m_script_engine;
-
     std::unique_ptr<RemovableDriveManager> m_removable_drive_manager;
 
     std::unique_ptr<ImGuiWrapper> m_imgui;
@@ -180,12 +186,25 @@ private:
 	std::unique_ptr <OtherInstanceMessageHandler> m_other_instance_message_handler;
     std::unique_ptr <AppUpdater> m_app_updater;
     std::unique_ptr <wxSingleInstanceChecker> m_single_instance_checker;
+    std::vector<std::string> m_restart_command_line; // Empty unless a restart is pending.
     std::unique_ptr <Downloader> m_downloader;
     std::string m_instance_hash_string;
 	size_t m_instance_hash_int;
 
 public:
     bool            OnInit() override;
+    // If a restart is pending, release the single-instance checker first so the replacement
+    // process does not hand its arguments to this closing instance. Then launch it without
+    // showing a launch error dialog. Return the base application's exit status.
+    int             OnExit() override;
+    // Prepare a restart: reuse the saved file if it is still a regular file and the plate
+    // is unmodified, otherwise save a temporary copy (saving may ask whether to keep SVG
+    // sources). An empty plate needs no project file. Store the restart command and ask
+    // the main window to close; OnExit() launches the replacement process. If an export
+    // dialog defers the close request, the request is replayed when the dialog closes.
+    // Return false silently if there is no main window. If the executable check or the
+    // temporary save fails, show the error and return false. Otherwise return true.
+    bool            restart_application();
     bool            initialized() const { return m_initialized; }
 
     explicit GUI_App(EAppMode mode = EAppMode::Editor);
@@ -194,9 +213,9 @@ public:
     bool is_editor() const { return m_app_mode == EAppMode::Editor; }
     bool is_gcode_viewer() const { return m_app_mode == EAppMode::GCodeViewer; }
     bool is_recreating_gui() const { return m_is_recreating_gui; }
-    std::string logo_name() const { return is_editor() ? SLIC3R_APP_KEY : GCODEVIEWER_APP_KEY; }
-
-    //AngelScript::asIScriptEngine* get_script_engine() const { return m_script_engine.get(); }
+    std::string logo_name() const;
+    std::string dark_icon_name() const;
+    std::string light_icon_name() const;
 
     // To be called after the GUI is fully built up.
     // Process command line parameters cached in this->init_params,
@@ -286,13 +305,14 @@ public:
     void            bridge_tuning_dialog();
     void            over_bridge_dialog();
     void            calibration_cube_dialog();
-	void            calibration_retraction_dialog();
+    void            calibration_retraction_dialog();
     void            calibration_pressureadv_dialog();
     void            freecad_script_dialog();
     void            tiled_canvas_dialog();
     //void            support_tuning(); //have to do multiple, in a submenu
-    void            load_project(wxWindow *parent, wxString& input_file) const;
+    bool            load_project(wxWindow *parent, wxString& input_file) const;
     void            import_model(wxWindow *parent, wxArrayString& input_files) const;
+    void            import_model_hueforge(wxWindow* parent, wxString& input_file) const;
     void            import_zip(wxWindow* parent, wxString& input_file) const;
     void            load_gcode(wxWindow* parent, wxString& input_file) const;
 
@@ -303,6 +323,10 @@ public:
 
     bool            switch_language();
     bool            load_language(wxString language, bool initial);
+    // Refresh the translated label / full_label / tooltip and enum labels stored
+    // in the configuration definitions. Called after load_language() and after
+    // plugin reloads; safe to call repeatedly.
+    void            update_config_option_translations();
 
     Tab*            get_tab(Preset::Type type, bool only_completed = true);
     ConfigOptionMode get_mode();
@@ -360,14 +384,20 @@ public:
     std::unique_ptr<AppConfig> app_config;
 
     std::unique_ptr<PresetBundle> preset_bundle;
+    std::unique_ptr<wxBusyInfo>   wait_dialog;
 
     std::unique_ptr<PresetUpdater> preset_updater;
+    std::unique_ptr<PluginUpdater> plugin_updater;
     MainFrame*      mainframe{ nullptr };
     Plater*         plater_{ nullptr };
     std::mutex      not_modal_dialog_mutex;
     wxDialog*       not_modal_dialog = nullptr;
 
 	PresetUpdater*  get_preset_updater() { return preset_updater.get(); }
+    PluginUpdater *get_plugin_updater() { return plugin_updater.get(); }
+    // Apply the persisted archive timeout to both repository updaters. Invalid
+    // manually edited values fall back to five minutes.
+    void apply_repository_archive_download_timeout();
     PrinterTechnology get_current_printer_technology() const;
 
     wxBookCtrlBase* tab_panel() const ;
@@ -391,7 +421,15 @@ public:
 
     void            open_web_page_localized(const std::string &http_address);
     bool            may_switch_to_SLA_preset(const wxString& caption);
-    bool            run_wizard(ConfigWizard::RunReason reason, ConfigWizard::StartPage start_page = ConfigWizard::SP_WELCOME);
+
+    enum RunVendorBundleManage {
+        RVBM_NEVER,
+        RVBM_IF_EMPTY,
+        RVBM_ALWAYS,
+    };
+    bool run_wizard(ConfigWizard::RunReason reason,
+                    ConfigWizard::StartPage start_page = ConfigWizard::SP_WELCOME,
+                    RunVendorBundleManage bypass_bundle_install = RVBM_IF_EMPTY);
     void            show_desktop_integration_dialog();
     void            show_downloader_registration_dialog();
 
@@ -422,6 +460,7 @@ public:
     bool            get_wifi_config_dialog_shown() const { return m_wifi_config_dialog_shown; }
 private:
     bool            on_init_inner();
+    // Load application paths and preferences, then install a font callback borrowing this application.
 	void            init_app_config();
     // returns old config path to copy from if such exists,
     // returns an empty string if such config path does not exists or if it cannot be loaded.
@@ -430,16 +469,35 @@ private:
     void            window_pos_restore(wxTopLevelWindow* window, const std::string &name, bool default_maximized = false);
     void            window_pos_sanitize(wxTopLevelWindow* window);
     bool            select_language();
+    // Create a named user snapshot and return its ID. An empty result means
+    // that the operation was cancelled or snapshot creation failed.
+    std::string     create_configuration_snapshot(wxWindow *parent);
 
     bool            config_wizard_startup();
     // Returns true if the configuration is fine. 
     // Returns true if the configuration is not compatible and the user decided to rather close the slicer instead of reconfiguring.
-	bool            check_updates(const bool verbose);
+	bool            check_updates(const bool verbose, int nb_updates = 0);
     void            on_version_read(wxCommandEvent& evt);
     // if the data from version file are already downloaded, shows dialogs to start download of new version of app
     void            app_updater(bool from_user);
     // inititate read of version file online in separate thread
     void            app_version_check(bool from_user);
+    // Offer cached compatible versions for incompatible installed plugin packages.
+    // Remember declined versions so they are not offered again on their own.
+    // Schedule accepted replacements and request a restart, or reload the package model
+    // if no restart is requested after acceptance. Return true if a restart was requested.
+    bool            offer_incompatible_plugin_upgrades();
+    // Check cached or remote plugin packages after startup and publish the
+    // non-modal notification once compatibility is known.
+    void            prepare_plugin_updates_on_startup();
+    void            show_plugin_updates_notification(
+                        const std::map<std::string, std::string> &update_versions);
+    void            install_all_plugin_updates();
+    void            open_plugin_package_manager();
+    // Request a restart after saving or discarding pending project and preset changes.
+    // Return true if the main window was asked to close for a restart; false if a save
+    // prompt was cancelled, there is no main window, or the restart could not be prepared.
+    bool            restart_after_plugin_updates();
 
     bool                    m_datadir_redefined { false }; 
     bool                    m_wifi_config_dialog_shown { false };
@@ -447,6 +505,8 @@ private:
 
 DECLARE_APP(GUI_App)
 
+wxDECLARE_EVENT(EVT_CONFIG_UPDATER_SHOW_DIALOG, wxCommandEvent);
+wxDECLARE_EVENT(EVT_WIZARD_SHOW_DIALOG, wxCommandEvent);
 } // GUI
 } // Slic3r
 

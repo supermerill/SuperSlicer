@@ -1,25 +1,31 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Hejl @hejllukas, Enrico Turri @enricoturri1966, David Kocík @kocikdav, Filip Sykala @Jony01, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "GLGizmoSimplify.hpp"
-#include "slic3r/GUI/GLCanvas3D.hpp"
-#include "slic3r/GUI/GUI_App.hpp"
-#include "slic3r/GUI/GUI_ObjectManipulation.hpp"
-#include "slic3r/GUI/GUI_ObjectList.hpp"
-#include "slic3r/GUI/MsgDialog.hpp"
-#include "slic3r/GUI/NotificationManager.hpp"
-#include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/format.hpp"
-#include "slic3r/GUI/OpenGLManager.hpp"
-#include "libslic3r/AppConfig.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/QuadricEdgeCollapse.hpp"
 
-#include <GL/glew.h>
+#include "GLGizmoSimplify.hpp"
 
 #include <thread>
 
+#include <GL/glew.h>
+
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/QuadricEdgeCollapse.hpp"
+
+#include "slic3r/GUI/format.hpp"
+#include "slic3r/GUI/3DScene.hpp"
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI_ObjectList.hpp"
+#include "slic3r/GUI/GUI_ObjectManipulation.hpp"
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/MsgDialog.hpp"
+#include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/GUI/OpenGLManager.hpp"
+#include "slic3r/GUI/Plater.hpp"
 namespace Slic3r::GUI {
 
 // Extend call after only when Simplify gizmo is still alive
@@ -44,7 +50,7 @@ static void call_after_if_active(std::function<void()> fn, GUI_App* app = &wxGet
 static std::set<ObjectID> get_selected_volume_ids(const Selection &selection)
 {
     const Selection::IndicesList &volume_ids = selection.get_volume_idxs();
-    const ModelObjectPtrs &model_objects     = selection.get_model()->objects;
+    const ModelObjectPtrs &model_objects     = selection.get_model()->object_ptrs();
     std::set<ObjectID> result;
     for (auto volume_id : volume_ids) {
         const GLVolume *selected_volume = selection.get_volume(volume_id);
@@ -142,7 +148,7 @@ void GLGizmoSimplify::add_simplify_suggestion_notification(
         std::function<bool(wxEvtHandler *)> open_simplify =
             [object_id](wxEvtHandler *) {
                 auto plater = wxGetApp().plater();
-                if (object_id >= plater->model().objects.size()) return true;
+                if (object_id >= plater->model().objects().size()) return true;
 
                 Selection &selection = plater->canvas3D()->get_selection();
                 selection.clear();
@@ -150,7 +156,7 @@ void GLGizmoSimplify::add_simplify_suggestion_notification(
 
                 auto &manager = plater->canvas3D()->get_gizmos_manager();
                 bool  close_notification = true;
-                if(!manager.open_gizmo(GLGizmosManager::Simplify))
+                if(!manager.open_gizmo(GLGizmosManager::Simplify, true))
                     return close_notification;
                 GLGizmoSimplify* simplify = dynamic_cast<GLGizmoSimplify*>(manager.get_current());
                 if (simplify == nullptr) return close_notification;
@@ -375,7 +381,7 @@ void GLGizmoSimplify::on_render_input_window(float x, float y, float bottom_limi
 void GLGizmoSimplify::close() {
     // close gizmo == open it again
     GLGizmosManager &gizmos_mgr = m_parent.get_gizmos_manager();
-    gizmos_mgr.open_gizmo(GLGizmosManager::EType::Simplify);
+    gizmos_mgr.open_gizmo(GLGizmosManager::EType::Simplify, false);
 }
 
 bool GLGizmoSimplify::stop_worker_thread_request()
@@ -622,7 +628,7 @@ void GLGizmoSimplify::init_model()
     const Selection &selection = m_parent.get_selection();
     Model &          model     = *selection.get_model();
     const Selection::IndicesList &volume_ids = selection.get_volume_idxs();
-    const ModelObjectPtrs &model_objects = model.objects;
+    const ModelObjectPtrs model_objects = model.object_ptrs();
 
     m_glmodels.clear();
     //m_glmodels.reserve(volume_ids.size());
@@ -716,7 +722,7 @@ void GLGizmoSimplify::on_render()
     // Check that the GLVolume still belongs to the ModelObject we work on.
     if (m_volume_ids != get_selected_volume_ids(selection)) return;
 
-    const ModelObjectPtrs &model_objects = selection.get_model()->objects;
+    const ModelObjectPtrs &model_objects = selection.get_model()->object_ptrs();
     const Selection::IndicesList &volume_idxs = selection.get_volume_idxs();
 
     // no need to render nothing
@@ -766,10 +772,9 @@ void GLGizmoSimplify::on_render()
             contour_shader->set_uniform("projection_matrix", camera.get_projection_matrix());
             const ColorRGBA color = glmodel.get_color();
             glmodel.set_color(ColorRGBA::WHITE());
-#if ENABLE_GL_CORE_PROFILE
-            if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
+            if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
                 glsafe(::glLineWidth(1.0f));
+            }
 #if !ENABLE_OPENGL_ES
             glsafe(::glPolygonMode(GL_FRONT_AND_BACK, GL_LINE));
 #endif // !ENABLE_OPENGL_ES

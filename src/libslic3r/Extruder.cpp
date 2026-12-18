@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/ Copyright (c) 2017 Joseph Lenox @lordofhyphens
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
@@ -6,10 +7,12 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Extruder.hpp"
+
 #include "GCode/GCodeWriter.hpp"
-#include "PrintConfig.hpp"
+#include "Config/PrintConfig.hpp"
 
 namespace Slic3r {
 
@@ -21,8 +24,8 @@ Tool::Tool(uint16_t id, GCodeConfig &config) :
     //reset();
 }
 
-Extruder::Extruder(uint16_t id, GCodeConfig &config) :
-    Tool(id, config)
+Extruder::Extruder(extruder_index_t id, GCodeConfig &config) :
+    Tool(checked_tool_id(id), config)
 {
     // set extra_toolchange to be init for when it will be new current extruder
     m_restart_extra_toolchange = retract_restart_extra_toolchange();
@@ -255,7 +258,7 @@ double Extruder::extrusion_multiplier() const
 // Return a "retract_before_wipe" percentage as a factor clamped to <0, 1>
 double Extruder::retract_before_wipe() const
 {
-    return std::min(1., std::max(0., m_config->retract_before_wipe.get_abs_value(m_id,1)));
+    return std::min(1., std::max(0., m_config->retract_before_wipe.get_effective_value(1, m_id)));
 }
 
 double Extruder::retract_length() const

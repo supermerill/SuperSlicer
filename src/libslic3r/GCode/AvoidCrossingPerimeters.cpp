@@ -1,27 +1,135 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2022 Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../Layer.hpp"
-#include "../GCode.hpp"
-#include "../EdgeGrid.hpp"
-#include "../Print.hpp"
-#include "../Polygon.hpp"
-#include "../ExPolygon.hpp"
-#include "../Geometry.hpp"
-#include "../ClipperUtils.hpp"
-#include "../SVG.hpp"
-#include "AvoidCrossingPerimeters.hpp"
 
-#include <boost/log/trivial.hpp>
+#include "AvoidCrossingPerimeters.hpp"
 
 #include <numeric>
 #include <unordered_set>
+
+#include <boost/log/trivial.hpp>
 #include <boost/range/adaptor/reversed.hpp>
+
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/EdgeGrid.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Polygon.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/PrintRegion.hpp"
+#include "libslic3r/SVG.hpp"
 
 //#define AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
 
+// AvoidCrossingPerimeters supplies the legacy G-code generator with crossing tests
+// and two-dimensional travel detours. Crossing detection and routing are separate:
+// a caller can test a path without building the rings needed to guide a detour.
+// A safe interior is a filled area whose edges are tested for crossings; the test
+// does not prove that a path stays inside it. Object base areas are slices clipped
+// to the active tool when any region assigns perimeters, infill or solid infill
+// to another tool; offset areas inset them by 1.5 nozzle radii.
+// Tops are removed from both. Support base areas combine slices from
+// already_printed_object_layers; offset areas expand those slices by 1.5 nozzle
+// radii. The offset argument of can_cross_perimeter selects which set is tested.
+// Tool clipping keeps one tool from oozing its material over another tool's area.
+//
+// init_layer resets the routing caches and prepares inset perimeter slices.
+// prepare_crossing_test caches base and offset interiors for a layer and tool.
+// Object crossing tests remove all tops, regardless of avoid_crossing_top.
+// Tops come from layer islands; a top shared by regions is clipped to each
+// region's raw slices before applying that region's settings. Support has no tops.
+//
+// travel_to builds routing boundaries only when needed. Internal rings follow
+// inset filled areas in object coordinates. Tops are removed only where the
+// region enables avoid_crossing_top. A band remains around such a top only with
+// perimeters and without ironing: it lets a detour follow the top's perimeter;
+// ironing passes over the edge and makes that band useless. For support targets,
+// perimeter slices from the same object's last layer strictly below
+// Z + SCALED_EPSILON add internal rings. This does not route support travel around
+// objects; its purpose is undocumented.
+// External rings come from holes of all objects at this height. For support
+// targets, they also include holes of each object's last layer strictly below
+// Z + SCALED_EPSILON. A layer at the target Z qualifies, so its holes can appear
+// twice. The holes are expanded and placed at each instance's shift
+// in platter coordinates; they are not outer object outlines.
+//
+// Boundary distances use averages of flow dimensions over regions with raw
+// slices, in scaled coordinate units. Internal spacing and external perimeter
+// width use this layer; external spacing uses all print objects at its print Z.
+// With no contributing region, the fallback is the mean nozzle diameter of this
+// object's extruders, which requires at least one extruder.
+// Internal insets keep resampled islands directly: intersection would discard
+// the collinear samples needed to measure local widths.
+//
+// Each Boundary owns its rings and excluded tops (to_avoid). init_boundary keeps
+// those tops across its reset, then builds grid over the routing rings and
+// to_avoid_grid over the stored top areas. Both grids borrow these owned points;
+// changing the geometry requires rebuilding the indexes.
+//
+// Routing places endpoints near rings, finds crossings and connects islands,
+// follows a chosen ring direction, then removes unnecessary points. It is a
+// heuristic, not a shortest-path or no-crossing guarantee. A detour exceeding
+// the configured extra-length limit can be replaced by the direct travel.
+// Layers are borrowed during geometry preparation and routing calls. Cached
+// polygons are owned by the router; stored layer pointers identify the prepared
+// context.
+// fill_expolygons() is the fill area published by perimeter processing.
+// Tool clipping unions each tool's perimeter area (raw slices minus fill_expolygons()),
+// sparse fill (region-restricted fill_expolygons() minus solid surfaces) and solid fill independently.
+// The raw-slice restriction applies only when the infill tools differ; when they
+// agree, their tool receives the whole, unrestricted fill_expolygons() area.
+//
+// Entry points and the helpers that prepare their results:
+// |-- init_layer: reset routing caches and prepare inset perimeter slices
+// |-- prepare_crossing_test: prepare interiors for can_cross_perimeter
+// |   |-- regional_top_surfaces: separate each region's tops
+// |   `-- tool_mask: union the selected tool's regional role areas
+// |       `-- regional_solid_surfaces: separate solid fill within raw slices
+// |-- can_cross_perimeter: test a path against prepared interiors
+// `-- travel_to: select boundaries and enforce the detour limit
+//     |-- get_boundary: build internal areas and collect excluded tops
+//     |   |-- regional_top_surfaces: apply regional top settings
+//     |   |-- tool_mask: union the selected tool's regional role areas
+//     |   |   `-- regional_solid_surfaces: separate solid fill within raw slices
+//     |   `-- inner_offset: reduce the inset in narrow areas
+//     |-- get_boundary_external: place expanded object holes
+//     |-- init_boundary: store rings and index their edges
+//     `-- avoid_perimeters: form a route from the selected boundaries
+//         `-- avoid_perimeters_inner: join crossings along rings
+//             |-- jump_between_island: connect separate islands
+//             `-- simplify_travel: remove unnecessary waypoints
+
 namespace Slic3r {
+
+// Copy top surfaces from the layer's islands, clipping shared islands to the region's raw slices.
+static ExPolygons regional_top_surfaces(const Layer &layer, const LayerRegion &region);
+// Collect solid surfaces from this region's island groups and clip them to raw slices and fill_expolygons().
+static ExPolygons regional_solid_surfaces(const Layer &layer, const LayerRegion &region, const ExPolygons &fill);
+// Own the clipping area and indicate whether any role belongs to a different tool.
+struct RegionalToolMask {
+    bool multiple_extruders = false;
+    ExPolygons area;
+};
+// Union regional role areas for a zero-based tool, restricting split fill to raw slices only when infill tools differ.
+// Area can also be empty for a tool owning no region; callers decide clipping from multiple_extruders, not area emptiness.
+static RegionalToolMask tool_mask(const Layer &layer, extruder_index_t extruder);
+// Return mean nozzle diameter in scaled units as fallback spacing; the object must have at least one extruder.
+static inline coord_t get_default_perimeter_spacing(const PrintObject &print_object);
+// Return mean perimeter spacing in scaled units over regions with raw slices, or the object's mean nozzle diameter.
+static coord_t get_perimeter_spacing(const Layer &layer);
+// Return mean perimeter spacing in scaled units over raw-sliced regions of all print objects at this print Z, or this object's mean nozzle diameter.
+static coord_t get_perimeter_spacing_external(const Layer &layer);
+// Return a float in scaled units: mean external perimeter width over this layer's regions with raw slices, or the object's mean nozzle diameter.
+static float get_external_perimeter_width(const Layer &layer);
+// Keep the excluded tops, replace the routing rings, then rebuild both edge grids over the stored points.
+static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&boundary_polygons, coord_t extra_available_space);
+// Keep the excluded tops, replace the routing rings, then rebuild both edge grids over the stored points.
+static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, ExPolygons &&boundary_islands, coord_t extra_available_space);
 
 struct TravelPoint
 {
@@ -74,7 +182,7 @@ struct AllIntersectionsVisitor
         intersection_set.clear();
     }
 
-    bool operator()(coord_t iy, coord_t ix)
+    bool operator()(int64_t iy, int64_t ix)
     {
         // Called with a row and column of the grid cell, which is intersected by a line.
         auto cell_data_range = grid.cell_data_range(iy, ix);
@@ -111,8 +219,13 @@ struct FirstIntersectionVisitor
         for (auto it_contour_and_segment = cell_data_range.first; it_contour_and_segment != cell_data_range.second; ++it_contour_and_segment) {
             // End points of the line segment and their vector.
             auto segment = grid.segment(*it_contour_and_segment);
-            if (Geometry::segments_intersect(segment.first, segment.second, *pt_current, *pt_next)) {
+            if (segment.first == *pt_current | segment.first == *pt_next | Geometry::segments_intersect(segment.first, segment.second, *pt_current, *pt_next)) {
                 this->intersect = true;
+                intersection_contour_idx = it_contour_and_segment->first;
+                intersection_line_idx = it_contour_and_segment->second;
+#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
+                Line(*pt_current, *pt_next).intersection(grid.line(*it_contour_and_segment), &intersection_pt);
+#endif
                 return false;
             }
         }
@@ -124,6 +237,81 @@ struct FirstIntersectionVisitor
     const Slic3r::Point  *pt_current = nullptr;
     const Slic3r::Point  *pt_next    = nullptr;
     bool                  intersect  = false;
+#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
+    Point intersection_pt;
+#endif
+    size_t intersection_contour_idx = size_t(-1);
+    size_t intersection_line_idx = size_t(-1);
+};
+
+/* Fast optional grid visitor used by the perimeter-crossing hot path. */
+struct GridIntersectTest
+{
+    explicit GridIntersectTest(const EdgeGrid::Grid &grid, const Line &&line) : grid(grid), test_line(line) {}
+
+    bool operator()(coord_t iy, coord_t ix)
+    {
+        // Stop as soon as one contour segment intersects the tested travel.
+        const auto cell_data_range = grid.cell_data_range(iy, ix);
+        this->intersect = false;
+        for (auto it = cell_data_range.first; it != cell_data_range.second; ++it) {
+            const auto segment = grid.segment(*it);
+            if (Geometry::segments_intersect(segment.first, segment.second, test_line.a, test_line.b)) {
+                this->intersect = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const EdgeGrid::Grid &grid;
+    Line test_line;
+    bool intersect = false;
+};
+
+struct FirstEpsilonIntersectionVisitor
+{
+    const EdgeGrid::Grid &grid;
+    Slic3r::Point  &pt_current;
+    Slic3r::Point  &pt_next;
+    bool                  intersect  = false;
+    size_t intersection_contour_idx = size_t(-1);
+    size_t intersection_line_idx = size_t(-1);
+
+    explicit FirstEpsilonIntersectionVisitor(const EdgeGrid::Grid &grid, Slic3r::Point &pt_a, Slic3r::Point &pt_b) : grid(grid), pt_current(pt_a), pt_next(pt_b) {}
+
+    bool operator()(coord_t iy, coord_t ix)
+    {
+        static int aiuhaiod = 0;
+        // Called with a row and column of the grid cell, which is intersected by a line.
+        auto cell_data_range = grid.cell_data_range(iy, ix);
+        this->intersect      = false;
+        Lines lines;
+        Point intersection_pt;
+        for (auto it_contour_and_segment = cell_data_range.first; it_contour_and_segment != cell_data_range.second; ++it_contour_and_segment) {
+            // End points of the line segment and their vector.
+            std::pair<const Slic3r::Point&, const Slic3r::Point&> segment = grid.segment(*it_contour_and_segment);
+            if (Line::distance_to_squared_abp(segment.first, segment.second, pt_current, &intersection_pt) <
+                SCALED_EPSILON * SCALED_EPSILON) {
+                this->intersect = true;
+                intersection_contour_idx = it_contour_and_segment->first;
+                intersection_line_idx = it_contour_and_segment->second;
+                Line l(intersection_pt, pt_next);
+                for (int i = 2;
+                     i < SCALED_EPSILON && !Geometry::segments_intersect(segment.first, segment.second, l.a, pt_next);
+                     i += 2) {
+                    l.a = intersection_pt;
+                    l.extend(i);
+                }
+                assert(pt_current != l.a);
+                pt_current = l.a;
+                assert(Geometry::segments_intersect(segment.first, segment.second, pt_current, pt_next));
+                return false;
+            }
+        }
+        // Continue traversing the grid along the edge.
+        return true;
+    }
 };
 
 // Visitor to create a list of closet lines to a defined point.
@@ -504,6 +692,23 @@ static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::B
             }
             // search for useless points after this one to skip them.
             for (size_t point_idx_2 = point_idx + 1; point_idx_2 < travel.size(); ++point_idx_2) {
+                if (travel[point_idx_2].point.coincides_with_epsilon(current_point)) {
+                    next = travel[point_idx_2];
+                    point_idx = point_idx_2;
+                    continue;
+                }
+#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
+                visitor.intersection_pt = Point();
+#endif
+                visitor.pt_next = &travel[point_idx_2].point;
+                boundary.grid.visit_cells_intersecting_line(*visitor.pt_current, *visitor.pt_next, visitor);
+                // Check if deleting point causes crossing a boundary
+                if (!visitor.intersect) {
+                    next = travel[point_idx_2];
+                    point_idx = point_idx_2;
+                }
+
+                //if the current dest point (point_idx_2) is do_not_remove, don't continue forward.
                 // Workaround for some issue in MSVC 19.29.30037 32-bit compiler.
 #if defined(_WIN32) && !defined(_WIN64)
                 if (bool volatile do_not_remove = travel[point_idx_2].do_not_remove; do_not_remove)
@@ -512,19 +717,6 @@ static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::B
                 if (travel[point_idx_2].do_not_remove)
                     break;
 #endif
-                if (travel[point_idx_2].point.coincides_with_epsilon(current_point)) {
-                    next = travel[point_idx_2];
-                    point_idx = point_idx_2;
-                    continue;
-                }
-
-                visitor.pt_next = &travel[point_idx_2].point;
-                boundary.grid.visit_cells_intersecting_line(*visitor.pt_current, *visitor.pt_next, visitor);
-                // Check if deleting point causes crossing a boundary
-                if (!visitor.intersect) {
-                    next = travel[point_idx_2];
-                    point_idx = point_idx_2;
-                }
             }
         }
 
@@ -540,33 +732,34 @@ static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::B
         simplified_path.pop_back();
     }
 
-    for (size_t idx = 1; idx < simplified_path.size(); ++idx)
-        assert(!simplified_path[idx - 1].point.coincides_with_epsilon(simplified_path[idx].point));
+    if (simplified_path.size() > 2) {
+        for (size_t idx = 1; idx < simplified_path.size(); ++idx) {
+            assert(!simplified_path[idx - 1].point.coincides_with_epsilon(simplified_path[idx].point));
+        }
+    }
     assert(simplified_path.front().point == travel.front().point);
     assert(simplified_path.back().point == travel.back().point);
     return simplified_path;
 }
 
-// called by get_perimeter_spacing() / get_perimeter_spacing_external()
 static inline coord_t get_default_perimeter_spacing(const PrintObject &print_object)
 {
-    std::set<uint16_t> printing_extruders = print_object.object_extruders();
+    std::set<extruder_index_t> printing_extruders = print_object.object_extruders();
     assert(!printing_extruders.empty());
     coord_t avg_extruder = 0;
-    for(uint16_t extruder_id : printing_extruders)
-        avg_extruder += scale_t(print_object.print()->config().nozzle_diameter.get_at(extruder_id));
+    for(extruder_index_t extruder_id : printing_extruders)
+        avg_extruder += scale_i(print_object.print()->config().nozzle_diameter.get_at(extruder_id));
     avg_extruder /= printing_extruders.size();
     return avg_extruder;
 }
 
-// called by get_boundary() / avoid_perimeters_inner()
 static coord_t get_perimeter_spacing(const Layer &layer)
 {
     size_t regions_count     = 0;
     coord_t  perimeter_spacing = 0;
-    for (const LayerRegion *layer_region : layer.regions())
-        if (layer_region != nullptr && ! layer_region->slices().empty()) {
-            perimeter_spacing += layer_region->flow(frPerimeter).scaled_spacing();
+    for (const LayerRegion &layer_region : layer.regions())
+        if (! layer_region.get_raw_slices().empty()) {
+            perimeter_spacing += layer_region.flow(frPerimeter).scaled_spacing();
             ++regions_count;
         }
 
@@ -578,24 +771,29 @@ static coord_t get_perimeter_spacing(const Layer &layer)
     return perimeter_spacing;
 }
 
-// called by get_boundary_external()
 static coord_t get_perimeter_spacing_external(const Layer &layer)
 {
     size_t  regions_count     = 0;
     coord_t perimeter_spacing = 0.f;
-    for (const PrintObject *object : layer.object()->print()->objects())
-        if (const Layer *l = object->get_layer_at_printz(layer.print_z, EPSILON); l)
-            for (const LayerRegion *layer_region : l->regions())
-                if (layer_region != nullptr && ! layer_region->slices().empty()) {
-                    perimeter_spacing += layer_region->flow(frPerimeter).scaled_spacing();
-                    ++ regions_count;
+    for (const PrintObject &object : layer.object()->print()->objects()) {
+        assert(object.get_layer_at_printz(layer.unscaled_print_z(), EPSILON * 4) ==
+               object.get_layer_at_printz(layer.scaled_print_z()));
+        if (const Layer *l = object.get_layer_at_printz(layer.scaled_print_z()); l) {
+            for (const LayerRegion &layer_region : l->regions()) {
+                if (!layer_region.get_raw_slices().empty()) {
+                    perimeter_spacing += layer_region.flow(frPerimeter).scaled_spacing();
+                    ++regions_count;
                 }
+            }
+        }
+    }
 
     assert(perimeter_spacing >= 0.f);
-    if (regions_count != 0)
+    if (regions_count != 0) {
         perimeter_spacing /= regions_count;
-    else
+    } else {
         perimeter_spacing = get_default_perimeter_spacing(*layer.object());
+    }
     return perimeter_spacing;
 }
 
@@ -665,14 +863,13 @@ bool find_point_on_boundary(Point& pt_to_move, const AvoidCrossingPerimeters::Bo
     return true;
 }
 
-// Returns average perimeter width calculated from all LayerRegion within the layer.
 static float get_external_perimeter_width(const Layer &layer)
 {
     size_t regions_count     = 0;
     float  perimeter_width   = 0.f;
-    for (const LayerRegion *layer_region : layer.regions())
-        if (layer_region != nullptr && ! layer_region->slices().empty()) {
-            perimeter_width += float(layer_region->flow(frExternalPerimeter).scaled_width());
+    for (const LayerRegion &layer_region : layer.regions())
+        if (! layer_region.get_raw_slices().empty()) {
+            perimeter_width += float(layer_region.flow(frExternalPerimeter).scaled_width());
             ++regions_count;
         }
 
@@ -684,8 +881,863 @@ static float get_external_perimeter_width(const Layer &layer)
     return perimeter_width;
 }
 
-// Called by avoid_perimeters() and by simplify_travel_heuristics().
-static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &boundary,
+static float get_external_perimeter_overlap(const Layer &layer)
+{
+    size_t regions_count     = 0;
+    float  ext_perimeter_overlap   = 0.f;
+    for (const LayerRegion &layer_region : layer.regions())
+        if (! layer_region.slices().empty()) {
+            ext_perimeter_overlap += layer_region.region().config().external_perimeter_overlap.value;
+            ++regions_count;
+        }
+
+    assert(ext_perimeter_overlap >= 0.f);
+    if (regions_count != 0) {
+        ext_perimeter_overlap /= float(regions_count);
+    } else {
+        ext_perimeter_overlap = layer.object()->print()->default_region_config().external_perimeter_overlap.value;
+    }
+    return ext_perimeter_overlap;
+}
+
+std::vector<std::pair<int,int>> datapoints;
+void print_debug_cross( int id,
+                        const AvoidCrossingPerimeters::Boundary &boundary,
+                       const Intersection &best_intersection_start,
+                       const Intersection &best_intersection_end,
+                       const Point &start,
+                       const Point &end,
+                       const std::string &suffix)
+{
+#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
+    coordf_t      stroke_width = scale_d(0.05);
+    BoundingBox   bbox         = get_extents(boundary.boundaries);
+    static int iRun = 0;
+    ::Slic3r::SVG svg(debug_out_path("AvoidCrossingPerimetersInner-simplify_%d_%d_dist_%s.svg", id, iRun++, suffix.c_str()), bbox);
+    svg.draw(to_polylines(boundary.boundaries), "blue", stroke_width + scale_d(0.02));
+    svg.draw(Polyline({start, end}), "cyan", stroke_width + scale_d(0.02));
+    {
+        const Points &points = boundary.boundaries[best_intersection_start.border_idx].points;
+        svg.draw(Polyline({points[best_intersection_start.line_idx],
+                           points[best_intersection_start.line_idx + 1 < points.size() ?
+                                      best_intersection_start.line_idx + 1 :
+                                      0]}),
+                    "green", stroke_width );
+    }
+    {
+        const Points &points = boundary.boundaries[best_intersection_end.border_idx].points;
+        svg.draw(Polyline(
+                     {points[best_intersection_end.line_idx],
+                      points[best_intersection_end.line_idx + 1 < points.size() ? best_intersection_end.line_idx + 1 :
+                                                                                  0]}),
+                    "green", stroke_width);
+    }
+    svg.draw(Polyline({start, best_intersection_start.point}), "orange", stroke_width - scale_d(0.01));
+    svg.draw(Polyline({best_intersection_end.point, end}), "orange", stroke_width - scale_d(0.01));
+    svg.draw(Polyline({best_intersection_start.point, best_intersection_end.point}), "red", stroke_width - scale_d(0.02));
+    svg.Close();
+#endif
+}
+
+char brute_force_jump(Intersection &intersection_start,
+                      Intersection &intersection_end,
+                      Line start_end_line,
+                      const Polygon &contour_start,
+                      const Polygon &contour_end,
+                      const double weight_island_travel = 0.4) {
+    // brute-force version,
+    distf_t shortest_dist = start_end_line.length() * (1 + weight_island_travel);
+    distsqrf_t shortest_dist_sqr = sqr(shortest_dist);
+    char type_dbg = 'N';
+
+    // line-line
+    Point res_end_saved;
+    Point start = start_end_line.a;
+    Point end = start_end_line.b;
+    {
+        for (size_t i = 0; i < contour_start.points.size(); ++i) {
+            Line l(contour_start.points[i], contour_start.points[(i + 1) % contour_start.points.size()]);
+            if (l.intersection(start_end_line, &intersection_start.point)) {
+                if (intersection_start.point == l.b) {
+                    intersection_start.line_idx = (i + 1) % contour_start.points.size();
+                    intersection_start.distance = 0;
+                } else {
+                    intersection_start.line_idx = i;
+                    intersection_start.distance = l.a.distance_to(intersection_start.point);
+                }
+                break;
+            }
+        }
+        // intersection fail, mayeb the point is just out of it. search for nearest instead.
+        if (intersection_start.line_idx == size_t(-1)) {
+            distsqrf_t dist_best = shortest_dist_sqr;
+            Point test_pt;
+            for (size_t i = 0; i < contour_start.points.size(); ++i) {
+                Line l(contour_start.points[i], contour_start.points[(i + 1) % contour_start.points.size()]);
+                distsqrf_t dist_test = l.distance_to_squared(start, &test_pt);
+                if (dist_test < dist_best) {
+                    dist_best = dist_test;
+                    intersection_start.point = test_pt;
+                    if (intersection_start.point == l.b) {
+                        intersection_start.line_idx = (i + 1) % contour_start.points.size();
+                        intersection_start.distance = 0;
+                    } else {
+                        intersection_start.line_idx = i;
+                        intersection_start.distance = l.a.distance_to(intersection_start.point);
+                    }
+                }
+            }
+        }
+    }
+    {
+        for (size_t i = 0; i < contour_end.points.size(); ++i) {
+            Line l(contour_end.points[i], contour_end.points[(i + 1) % contour_end.points.size()]);
+            if (l.intersection(start_end_line, &intersection_end.point)) {
+                if (intersection_end.point == l.b) {
+                    intersection_end.line_idx = (i + 1) % contour_end.points.size();
+                    intersection_end.distance = 0;
+                } else {
+                    intersection_end.line_idx = i;
+                    intersection_end.distance = l.a.distance_to(intersection_end.point);
+                }
+                break;
+            }
+        }
+        // intersection fail, mayeb the point is just out of it. search for nearest instead.
+        if (intersection_end.line_idx == size_t(-1)) {
+            distsqrf_t dist_best = shortest_dist_sqr;
+            Point test_pt;
+            for (size_t i = 0; i < contour_end.points.size(); ++i) {
+                Line l(contour_end.points[i], contour_end.points[(i + 1) % contour_end.points.size()]);
+                distsqrf_t dist_test = l.distance_to_squared(start, &test_pt);
+                if (dist_test < dist_best) {
+                    dist_best = dist_test;
+                    intersection_end.point = test_pt;
+                    if (intersection_end.point == l.b) {
+                        intersection_end.line_idx = (i + 1) % contour_end.points.size();
+                        intersection_end.distance = 0;
+                    } else {
+                        intersection_end.line_idx = i;
+                        intersection_end.distance = l.a.distance_to(intersection_end.point);
+                    }
+                }
+            }
+        }
+    }
+    assert(intersection_start.line_idx != size_t(-1));
+    assert(intersection_end.line_idx != size_t(-1));
+    Intersection best_intersection_end_saved = intersection_end;
+    // for (size_t i_end = 0; i_end < contour_end.size(); i_end++)
+    {
+        // point-line
+        Point res;
+        distsqrf_t new_dist_sqr =
+            Line(contour_end.points[intersection_end.line_idx],
+                    contour_end.points[(intersection_end.line_idx + 1) % contour_end.points.size()])
+                .distance_to_squared(intersection_start.point, &res);
+        if (new_dist_sqr < shortest_dist_sqr) {
+            distf_t new_dist = std::sqrt(new_dist_sqr);
+            // TODO: here it's fly-distance, it's better to store & use the contour distance from
+            // start/end to the contour point.
+            new_dist += start.distance_to(intersection_start.point) * weight_island_travel +
+                res.distance_to(end) * weight_island_travel;
+            if (new_dist < shortest_dist) {
+                type_dbg = 'A';
+                assert(new_dist > 0);
+                shortest_dist = new_dist;
+                shortest_dist_sqr = sqr(shortest_dist);
+                if (res == contour_end.points[intersection_end.line_idx]) {
+                    type_dbg = 'a';
+                    intersection_end.point = contour_end.points[intersection_end.line_idx];
+                    intersection_end.distance = 0;
+                } else if (res ==
+                            contour_end
+                                .points[(intersection_end.line_idx + 1) % contour_end.points.size()]) {
+                    type_dbg = 'o';
+                    intersection_end.line_idx = (intersection_end.line_idx + 1) %
+                        contour_end.points.size();
+                    intersection_end.point = contour_end.points[intersection_end.line_idx];
+                    intersection_end.distance = 0;
+                } else {
+                    type_dbg = 'i';
+                    intersection_end.point = res;
+                    intersection_end.distance = contour_end.points[intersection_end.line_idx]
+                                                                .distance_to(res);
+                }
+                //print_debug_cross(i_id_run, boundary, intersection_start, intersection_end,
+                //                    start, end, std::string("dbg_startpt_") + std::to_string(new_dist));
+            }
+        }
+    }
+    // std::cout<<" -"<<type_dbg<<" : "<<shortest_dist<<"\n";
+    // for (size_t i_start = 0; i_start < contour_start.size(); i_start++)
+    {
+        // line-point
+        Point res;
+        distsqrf_t new_dist_sqr =
+            Line(contour_start.points[intersection_start.line_idx],
+                    contour_start.points[(intersection_start.line_idx + 1) % contour_start.points.size()])
+                .distance_to_squared(best_intersection_end_saved.point, &res);
+        res_end_saved = res;
+        if (new_dist_sqr < shortest_dist_sqr) {
+            distf_t new_dist = std::sqrt(new_dist_sqr);
+            new_dist += start.distance_to(res) * weight_island_travel +
+                best_intersection_end_saved.point.distance_to(end) * weight_island_travel;
+            if (new_dist < shortest_dist) {
+                intersection_end = best_intersection_end_saved;
+                type_dbg = 'B';
+                assert(new_dist > 0);
+                shortest_dist = new_dist;
+                shortest_dist_sqr = sqr(shortest_dist);
+                if (res == contour_start.points[intersection_start.line_idx]) {
+                    type_dbg = 'b';
+                    intersection_start.point = contour_start.points[intersection_start.line_idx];
+                    intersection_start.distance = 0;
+                } else if (res ==
+                            contour_start
+                                .points[(intersection_start.line_idx + 1) % contour_start.points.size()]) {
+                    type_dbg = 'c';
+                    intersection_start.line_idx = (intersection_start.line_idx + 1) %
+                        contour_start.points.size();
+                    intersection_start.point = contour_start.points[intersection_start.line_idx];
+                    intersection_start.distance = 0;
+                } else {
+                    type_dbg = 'g';
+                    intersection_start.point = res;
+                    intersection_start.distance =
+                        contour_start.points[intersection_start.line_idx].distance_to(res);
+                }
+                //print_debug_cross(i_id_run, boundary, intersection_start, intersection_end,
+                //                    start, end, std::string("dbg_endpt_") + std::to_string(new_dist));
+            }
+        }
+    }
+    
+    for (size_t i_start = 0; i_start < contour_start.size(); i_start++) {
+        // TODO: count boundary dist, not fly dist
+        for (size_t i_end = 0; i_end < contour_end.size(); i_end++) {
+            // point-line
+            Point res;
+            distf_t new_dist = Line(contour_end.points[i_end],
+                                    contour_end.points[(i_end + 1) % contour_end.points.size()])
+                                   .distance_to_squared(contour_start.points[i_start], &res);
+            if (new_dist < shortest_dist_sqr) {
+                new_dist = std::sqrt(new_dist);
+                // TODO: here it's fly-distance, it's better to store & use the contour distance from
+                // start/end to the contour point.
+                new_dist += start.distance_to(contour_start.points[i_start]) * weight_island_travel +
+                    res.distance_to(end) * weight_island_travel;
+                if (new_dist < shortest_dist) {
+                    type_dbg = 'P';
+                    assert(new_dist > 0);
+                    shortest_dist = new_dist;
+                    shortest_dist_sqr = sqr(shortest_dist);
+                    intersection_start.line_idx = i_start;
+                    intersection_start.point = contour_start.points[i_start];
+                    intersection_start.distance = 0;
+                    if (res == contour_end.points[i_end]) {
+                        type_dbg = 'Q';
+                        intersection_end.line_idx = i_end;
+                        intersection_end.point = contour_end.points[i_end];
+                        intersection_end.distance = 0;
+                    } else if (res == contour_end.points[(i_end + 1) % contour_end.points.size()]) {
+                        type_dbg = 'R';
+                        intersection_end.line_idx = (i_end + 1) % contour_end.points.size();
+                        intersection_end.point = contour_end.points[(i_end + 1) % contour_end.points.size()];
+                        intersection_end.distance = 0;
+                    } else {
+                        intersection_end.line_idx = i_end;
+                        intersection_end.point = res;
+                        intersection_end.distance = contour_end.points[i_end].distance_to(res);
+                    }
+                    //print_debug_cross(i_id_run, boundary, intersection_start, intersection_end,
+                    //                  start, end, std::string("dbg_startpt_") + std::to_string(new_dist));
+                }
+            }
+            // line-point
+            new_dist = Line(contour_start.points[i_start],
+                            contour_start.points[(i_start + 1) % contour_start.points.size()])
+                           .distance_to_squared(contour_end.points[i_end], &res);
+            if (new_dist < shortest_dist_sqr) {
+                new_dist = std::sqrt(new_dist);
+                new_dist += start.distance_to(res) * weight_island_travel +
+                    contour_end.points[i_end].distance_to(end) * weight_island_travel;
+                if (new_dist < shortest_dist) {
+                    type_dbg = 'L';
+                    assert(new_dist > 0);
+                    shortest_dist = new_dist;
+                    shortest_dist_sqr = sqr(shortest_dist);
+                    if (res == contour_start.points[i_start]) {
+                        intersection_start.line_idx = i_start;
+                        intersection_start.point = contour_start.points[i_start];
+                        intersection_start.distance = 0;
+                    } else if (res == contour_start.points[(i_start + 1) % contour_start.points.size()]) {
+                        intersection_start.line_idx = (i_start + 1) % contour_start.points.size();
+                        intersection_start.point = contour_start
+                                                                .points[(i_start + 1) % contour_start.points.size()];
+                        intersection_start.distance = 0;
+                    } else {
+                        intersection_start.line_idx = i_start;
+                        intersection_start.point = res;
+                        intersection_start.distance = contour_start.points[i_start].distance_to(res);
+                    }
+                    intersection_end.line_idx = i_end;
+                    intersection_end.point = contour_end.points[i_end];
+                    intersection_end.distance = 0;
+                    //print_debug_cross(i_id_run, boundary, intersection_start, intersection_end,
+                    //                  start, end, std::string("dbg_endpt_") + std::to_string(new_dist));
+                }
+            }
+        }
+    }
+
+    return type_dbg;
+}
+
+// TODO: avoid other islands in-between
+static void jump_between_island(AvoidCrossingPerimeters::Boundary &boundary, // not const because of possible late init of island_to_grid
+                                      Point start,
+                                      Point end,
+                                      std::vector<Intersection> &intersections,
+                                const coord_t search_radius,
+                                const double weight_island_travel = 0.4) {
+    constexpr int GRID_RESOLUTION_MULT = 4; // TODO: find a way to have a good value, or create treegrid
+    static int i_id_run = 0;
+    i_id_run++;
+    assert(intersections.size() > 1);
+    // simplify the intersections:
+    // if start & end are not on same border_id => not withtin same island
+    if (intersections.size() > 1 &&
+        boundary.islands[intersections.front().border_idx] != boundary.islands[intersections.back().border_idx]) {
+
+        // recreate a new intersection chain
+        // get intersections point that are on island_start or island_end, to uses them to check for inter-island
+        // travel. also try to find nearest bridges between the islands.
+        const distf_t strait_dist = start.distance_to(end);
+        // is one island inside a hole or not?
+        size_t start_island = boundary.islands[intersections.front().border_idx];
+        size_t end_island = boundary.islands[intersections.back().border_idx];
+        if (boundary.bboxes[start_island].contains(boundary.bboxes[end_island])) {
+            // find hole
+            size_t hole_contour = size_t(-1);
+            for (size_t hole_idx = start_island + 1;
+                 hole_idx < boundary.islands.size() && boundary.islands[hole_idx] == start_island; ++hole_idx) {
+                if (boundary.bboxes[hole_idx].contains(boundary.bboxes[end_island])) {
+                    hole_contour = hole_idx;
+                    break;
+                }
+            }
+            // if in a hole (and not next to the contour in the bbox)
+            // bboxes overlap, but maybe the polygon not
+            if (hole_contour != size_t(-1)) {
+                start_island = hole_contour;
+            }
+        }
+        if (boundary.bboxes[end_island].contains(boundary.bboxes[start_island])) {
+            // find hole
+            size_t hole_contour = size_t(-1);
+            for (size_t hole_idx = end_island + 1;
+                 hole_idx < boundary.islands.size() && boundary.islands[hole_idx] == end_island; ++hole_idx) {
+                if (boundary.bboxes[hole_idx].contains(boundary.bboxes[start_island])) {
+                    hole_contour = hole_idx;
+                    break;
+                }
+            }
+            // if in a hole (and not next to the contour in the bbox)
+            // bboxes overlap, but maybe the polygon not
+            if (hole_contour != size_t(-1)) {
+                end_island = hole_contour;
+            }
+        }
+        const Polygon &contour_start = boundary.boundaries[start_island];
+        const Polygon &contour_end = boundary.boundaries[end_island];
+
+        auto time_start = std::chrono::high_resolution_clock::now();
+
+        Intersection best_intersection_start;
+        best_intersection_start.border_idx = start_island;
+        best_intersection_start.line_idx = -1;
+        best_intersection_start.point = contour_start.points.front();
+        best_intersection_start.distance = 0;
+        best_intersection_start.do_not_remove = true;
+        Intersection best_intersection_end;
+        best_intersection_end.border_idx = end_island;
+        best_intersection_end.line_idx = -1;
+        best_intersection_end.point = contour_end.points.front();
+        best_intersection_end.distance = 0;
+        best_intersection_end.do_not_remove = true;
+        distf_t shortest_dist = strait_dist * (1 + weight_island_travel);
+        distsqrf_t shortest_dist_sqr = sqr(shortest_dist);
+
+        // create edgegrid if not present already
+        // note: create & use the grid allow to increase the speed if the number of point is high enough
+        // if notenough point, a brute-force algo is more time efficient.
+        if (boundary.island_to_grid.find(int(start_island)) == boundary.island_to_grid.end()) {
+            EdgeGrid::Grid &grid = boundary.island_to_grid[int(start_island)];
+            grid.set_bbox(boundary.grid.bbox());
+            // reduce the resolution, to have less cells. there is a need to have a cell tree, with a higher level of cell to evict quicker.
+            grid.create(boundary.boundaries[start_island], boundary.grid.resolution() * GRID_RESOLUTION_MULT);
+            // calculate sdf to use signed_distance_bilinear to evict candidate quicker.
+            //grid.calculate_sdf();
+        }
+        EdgeGrid::Grid &start_grid = boundary.island_to_grid[int(start_island)];
+
+        if (boundary.island_to_grid.find(int(end_island)) == boundary.island_to_grid.end()) {
+            EdgeGrid::Grid &grid = boundary.island_to_grid[int(end_island)];
+            grid.set_bbox(boundary.grid.bbox());
+            grid.create(boundary.boundaries[end_island], boundary.grid.resolution() * GRID_RESOLUTION_MULT);
+            // calculate sdf to use signed_distance_bilinear to evict candidate quicker.
+            //grid.calculate_sdf();
+        }
+        EdgeGrid::Grid &end_grid = boundary.island_to_grid[int(end_island)];
+        size_t shortest_cell_dist = 1 + size_t(shortest_dist / start_grid.resolution());
+
+        // compute the distance from start for each contour point
+        // far too pessimistic without any simplification.
+        //std::vector<distf_t> dist_from_start(contour_start.size());
+        //{
+        //    static int iRun = 0;
+        //    // find the nearest point
+        //    EdgeGrid::Grid::ClosestPointResult pt_closest = start_grid.closest_point_signed_distance(start, strait_dist);
+        //    assert(pt_closest.contour_idx == 0);
+        //    assert(contour_start.points[pt_closest.start_point_idx] == start_grid.contours().front().segment_start(pt_closest.start_point_idx));
+        //    Point contour_pt = contour_start.points[pt_closest.start_point_idx].interpolate(pt_closest.t, contour_start.points[(pt_closest.start_point_idx + 1) % contour_start.size()]);
+        //    // from the nearest point, dijkstra in both direction to the last point.
+        //    size_t idx_decr = pt_closest.start_point_idx;
+        //    size_t idx_incr = (pt_closest.start_point_idx + 1) % contour_start.size();
+        //    distf_t distance_decr = std::abs(pt_closest.distance) + contour_pt.distance_to(contour_start.points[idx_decr]);
+        //    assert(distance_decr > start.distance_to(contour_start.points[idx_decr]));
+        //    distf_t distance_incr = std::abs(pt_closest.distance) + contour_pt.distance_to(contour_start.points[idx_incr]);
+        //    assert(distance_incr > start.distance_to(contour_start.points[idx_incr]));
+        //    dist_from_start[idx_decr] = distance_decr;
+        //    dist_from_start[idx_incr] = distance_incr;
+        //    // already two points filled, so start at 2 instead of 0
+        //    for (size_t need_to_fill = 2; need_to_fill < dist_from_start.size(); ++need_to_fill) {
+        //        if (distance_incr <= distance_decr) {
+        //            size_t next_idx_incr = (idx_incr + 1) % contour_start.size();
+        //            distance_incr += contour_start.points[idx_incr].distance_to(contour_start.points[next_idx_incr]);
+        //            idx_incr = next_idx_incr;
+        //            assert(dist_from_start[idx_incr] == 0);
+        //            dist_from_start[idx_incr] = distance_incr;
+        //            assert(dist_from_start[idx_incr] > start.distance_to(contour_start.points[idx_incr]));
+        //        } else {
+        //            size_t prev_idx_decr = (idx_decr == 0) ? (contour_start.size() - 1) : (idx_decr - 1);
+        //            distance_decr += contour_start.points[idx_decr].distance_to(contour_start.points[prev_idx_decr]);
+        //            idx_decr = prev_idx_decr;
+        //            assert(dist_from_start[idx_decr] == 0);
+        //            dist_from_start[idx_decr] = distance_decr;
+        //            assert(dist_from_start[idx_decr] > start.distance_to(contour_start.points[idx_decr]));
+        //        }
+        //    }
+        //    for (distf_t d: dist_from_start) assert(d > 0);
+        //}
+        
+#ifdef _DEBUG
+        auto time_cell = std::chrono::high_resolution_clock::now();
+#endif
+        Line start_end_line(start, end);
+        // initialize best_intersection_start with intersection against contour_start
+        {
+            FirstIntersectionVisitor visitor(start_grid);
+            visitor.pt_current = &start;
+            visitor.pt_next = &end;
+            start_grid.visit_cells_intersecting_line(start, end, visitor);
+            if (!visitor.intersect) {
+                // probably a epsilon-difference for the intersection to happen.
+                // try with a visitor that look at epsilon distance, and modify the start point to the intersection
+                FirstEpsilonIntersectionVisitor visitor_epsilon(start_grid, start_end_line.a, start_end_line.b);
+                start_grid.visit_cells_intersecting_line(start, end, visitor_epsilon);
+                visitor.intersect = visitor_epsilon.intersect;
+                visitor.intersection_contour_idx = visitor_epsilon.intersection_contour_idx;
+                visitor.intersection_line_idx = visitor_epsilon.intersection_line_idx;
+                if (visitor_epsilon.intersect) {
+                    assert(start != start_end_line.a);
+                    start = start_end_line.a;
+                }
+            }
+            if (visitor.intersect) {
+                assert(visitor.intersection_contour_idx == 0);
+                assert(visitor.intersection_line_idx >= 0);
+                best_intersection_start.line_idx = visitor.intersection_line_idx;
+                assert(best_intersection_start.line_idx < contour_start.points.size());
+                bool found = start_end_line.intersection(
+                    Line(contour_start.points[best_intersection_start.line_idx],
+                            contour_start.points[(best_intersection_start.line_idx + 1) % contour_start.points.size()]),
+                    &best_intersection_start.point);
+                if (found) {
+                    best_intersection_start.distance = contour_start.points[best_intersection_start.line_idx]
+                                                        .distance_to(best_intersection_start.point);
+                }
+            }
+        }
+        // initialize best_intersection_end with intersection against contour_end
+        {
+            FirstIntersectionVisitor visitor(end_grid);
+            visitor.pt_current = &start;
+            visitor.pt_next = &end;
+            end_grid.visit_cells_intersecting_line(start, end, visitor);
+            if (!visitor.intersect) {
+                // probably a epsilon-difference for the intersection to happen.
+                // On a nearby segment match, project the end onto it and possibly move it away from start to obtain a crossing; otherwise leave it for brute force.
+                FirstEpsilonIntersectionVisitor visitor_epsilon(end_grid, start_end_line.b, start_end_line.a);
+                end_grid.visit_cells_intersecting_line(end, start, visitor_epsilon);
+                visitor.intersect = visitor_epsilon.intersect;
+                visitor.intersection_contour_idx = visitor_epsilon.intersection_contour_idx;
+                visitor.intersection_line_idx = visitor_epsilon.intersection_line_idx;
+                if (visitor_epsilon.intersect) {
+                    assert(end != start_end_line.b);
+                    end = start_end_line.b;
+                }
+            }
+            if (visitor.intersect) {
+                assert(visitor.intersection_contour_idx == 0);
+                assert(visitor.intersection_line_idx >= 0);
+                best_intersection_end.line_idx = visitor.intersection_line_idx;
+                assert(best_intersection_end.line_idx < contour_end.points.size());
+                bool found = start_end_line.intersection(
+                    Line(contour_end.points[best_intersection_end.line_idx],
+                            contour_end.points[(best_intersection_end.line_idx + 1) % contour_end.points.size()]),
+                    &best_intersection_end.point);
+                if (found) {
+                    best_intersection_end.distance = contour_end.points[best_intersection_end.line_idx]
+                                                        .distance_to(best_intersection_end.point);
+                }
+            }
+        }
+        if (best_intersection_start.line_idx >= contour_start.size() ||
+            best_intersection_end.line_idx >= contour_end.size()) {
+            // a grid search has failed.
+            // brute-force
+            brute_force_jump(best_intersection_start, best_intersection_end, Line(start,end), contour_start, contour_end, weight_island_travel);
+        } else {
+            // continue with grids
+
+            assert(best_intersection_start.line_idx < contour_start.size());
+            assert(best_intersection_end.line_idx < contour_end.size());
+            // line-line
+            distf_t s1, s2, s3;
+            distf_t e1, e2, e3;
+            Point res_end;
+            {
+                Point res_start;
+                distf_t new_dist_from_start =
+                    Line(contour_end.points[best_intersection_end.line_idx],
+                         contour_end.points[(best_intersection_end.line_idx + 1) % contour_end.points.size()])
+                        .distance_to_squared(best_intersection_start.point, &res_start);
+                s1 = start.distance_to(best_intersection_start.point) * weight_island_travel;
+                s2 = std::sqrt(new_dist_from_start);
+                new_dist_from_start = start.distance_to(best_intersection_start.point) * weight_island_travel +
+                    std::sqrt(new_dist_from_start) + res_start.distance_to(end) * weight_island_travel;
+                s3 = res_start.distance_to(end) * weight_island_travel;
+                assert(is_approx(s2, best_intersection_start.point.distance_to(res_start), 2.));
+                assert(is_approx(s1 + s2 + s3, new_dist_from_start, 2.));
+                // Point res_end;
+                distf_t new_dist_from_end =
+                    Line(contour_start.points[best_intersection_start.line_idx],
+                         contour_start.points[(best_intersection_start.line_idx + 1) % contour_start.points.size()])
+                        .distance_to_squared(best_intersection_end.point, &res_end);
+                e1 = start.distance_to(res_end) * weight_island_travel;
+                e2 = std::sqrt(new_dist_from_end);
+            new_dist_from_end = start.distance_to(res_end) * weight_island_travel + std::sqrt(new_dist_from_end) +
+                best_intersection_end.point.distance_to(end) * weight_island_travel;
+            e3 = best_intersection_end.point.distance_to(end) * weight_island_travel;
+            if (new_dist_from_start <= new_dist_from_end) {
+                assert(new_dist_from_start > 0);
+                shortest_dist = new_dist_from_start;
+                shortest_dist_sqr = sqr(shortest_dist);
+                best_intersection_end = best_intersection_end;
+                if (res_start == contour_end.points[best_intersection_end.line_idx]) {
+                    best_intersection_end.point = contour_end.points[best_intersection_end.line_idx];
+                    best_intersection_end.distance = 0;
+                } else if (res_start ==
+                           contour_end.points[(best_intersection_end.line_idx + 1) % contour_end.points.size()]) {
+                    best_intersection_end.line_idx = (best_intersection_end.line_idx + 1) %
+                        contour_end.points.size();
+                    best_intersection_end.point = contour_end.points[best_intersection_end.line_idx];
+                    best_intersection_end.distance = 0;
+                } else {
+                    best_intersection_end.point = res_start;
+                    best_intersection_end.distance = contour_end.points[best_intersection_end.line_idx]
+                                                             .distance_to(res_start);
+                }
+                print_debug_cross(i_id_run, boundary, best_intersection_start, best_intersection_end, start, end,
+                                  std::string("dbg_startpt_") + std::to_string(new_dist_from_start));
+            } else {
+                assert(new_dist_from_end > 0);
+                shortest_dist = new_dist_from_end;
+                shortest_dist_sqr = sqr(shortest_dist);
+                if (res_end == contour_start.points[best_intersection_start.line_idx]) {
+                    best_intersection_start.point = contour_start.points[best_intersection_start.line_idx];
+                        best_intersection_start.distance = 0;
+                    } else if (res_end == contour_start.points[
+                            (best_intersection_start.line_idx + 1) % contour_start.points.size()]) {
+                        best_intersection_start.line_idx = (best_intersection_start.line_idx + 1) %
+                            contour_start.points.size();
+                        best_intersection_start.point = contour_start.points[best_intersection_start.line_idx];
+                        best_intersection_start.distance = 0;
+                    } else {
+                        best_intersection_start.point = res_end;
+                        best_intersection_start.distance = contour_start.points[best_intersection_start.line_idx]
+                                                               .distance_to(res_end);
+                    }
+                    print_debug_cross(i_id_run, boundary, best_intersection_start, best_intersection_end, start, end,
+                                      std::string("dbg_endpt_") + std::to_string(new_dist_from_end));
+                }
+            }
+
+            // for each grid cell, if they are near enough
+            // BoundingBox start_cells = start_grid.get_cells_intersecting_box(bb_start);
+            // BoundingBox end_cells = end_grid.get_cells_intersecting_box(bb_end);
+            for (size_t start_iy = 0; start_iy < start_grid.rows(); ++start_iy) {
+                const size_t min_end_y = start_iy > shortest_cell_dist ? start_iy - shortest_cell_dist : size_t(0);
+                const size_t max_end_y = std::min(1 + start_iy + shortest_cell_dist, end_grid.rows());
+                for (size_t start_ix = 0; start_ix < start_grid.cols(); ++start_ix) {
+                    const size_t min_end_x = start_ix > shortest_cell_dist ? start_ix - shortest_cell_dist :
+                                                                             size_t(0);
+                    const size_t max_end_x = std::min(1 + start_ix + shortest_cell_dist, end_grid.cols());
+                    // check if the cell has any data
+                    if (!start_grid.cell_has_data(start_iy, start_ix)) {
+                        continue;
+                    }
+                    // TODO: use signed_distance_bilinear with the center of this cell to check if there is something near.
+                    auto start_cell_data_range = start_grid.cell_data_range(start_iy, start_ix);
+                    for (size_t end_iy = min_end_y; end_iy < max_end_y; ++end_iy) {
+                        assert(end_iy >= 0 && end_iy < end_grid.rows());
+                        for (size_t end_ix = min_end_x; end_ix < max_end_x; ++end_ix) {
+                            assert(end_ix >= 0 && end_ix < end_grid.cols());
+                            // check if the cell has any data
+                            if (!end_grid.cell_has_data(end_iy, end_ix)) {
+                                continue;
+                            }
+                            auto end_cell_data_range = end_grid.cell_data_range(end_iy, end_ix);
+                            // both cell are near enough and have data inside, compare them.
+                            for (auto it_start_contour_and_segment = start_cell_data_range.first;
+                                 it_start_contour_and_segment != start_cell_data_range.second;
+                                 ++it_start_contour_and_segment) {
+                                Line start_line = start_grid.line(*it_start_contour_and_segment);
+                                assert(it_start_contour_and_segment->first == 0); // only one contour
+                                for (auto it_end_contour_and_segment = end_cell_data_range.first;
+                                     it_end_contour_and_segment != end_cell_data_range.second;
+                                     ++it_end_contour_and_segment) {
+                                    Line end_line = end_grid.line(*it_end_contour_and_segment);
+                                    assert(it_end_contour_and_segment->first == 0); // only one contour
+                                    // point-line
+                                    Point res;
+                                    distf_t new_dist = end_line.distance_to_squared(start_line.a, &res);
+                                    if (new_dist < shortest_dist_sqr) {
+                                        new_dist = std::sqrt(new_dist);
+                                        new_dist += start.distance_to(start_line.a) * weight_island_travel +
+                                            res.distance_to(end) * weight_island_travel;
+                                        // this dist can be far too pessimistic, doing the whole loop instead of just
+                                        // travelling in strait line.
+                                        // assert(dist_from_start[it_start_contour_and_segment->second] >
+                                        // start.distance_to(start_line.a)); new_dist +=
+                                        // dist_from_start[it_start_contour_and_segment->second] * weight_island_travel +
+                                        //    res.distance_to(end) * weight_island_travel;
+                                        if (new_dist < shortest_dist) {
+                                            assert(new_dist > 0);
+                                            shortest_dist = new_dist;
+                                            shortest_dist_sqr = sqr(shortest_dist);
+                                            shortest_cell_dist = 1 + shortest_dist / start_grid.resolution();
+                                            best_intersection_start.line_idx = it_start_contour_and_segment->second;
+                                            best_intersection_start.point = start_line.a;
+                                            best_intersection_start.distance = 0;
+                                            if (res == end_line.a) {
+                                                best_intersection_end.line_idx = it_end_contour_and_segment->second;
+                                                best_intersection_end.point = end_line.a;
+                                                best_intersection_end.distance = 0;
+                                            } else if (res == end_line.b) {
+                                                best_intersection_end.line_idx =
+                                                    (it_end_contour_and_segment->second + 1) % contour_end.size();
+                                                best_intersection_end.point = end_line.b;
+                                                best_intersection_end.distance = 0;
+                                            } else {
+                                                best_intersection_end.line_idx = it_end_contour_and_segment->second;
+                                                best_intersection_end.point = res;
+                                                best_intersection_end.distance = end_line.a.distance_to(res);
+                                            }
+                                            assert(best_intersection_start.line_idx < contour_start.points.size() &&
+                                                   contour_start.points[best_intersection_start.line_idx] ==
+                                                       best_intersection_start.point);
+                                            print_debug_cross(i_id_run, boundary, best_intersection_start,
+                                                              best_intersection_end, start, end,
+                                                              std::string("startpt_") + std::to_string(new_dist));
+                                        }
+                                    }
+                                    // line-point
+                                    new_dist = start_line.distance_to_squared(end_line.a, &res);
+                                    if (new_dist < shortest_dist_sqr) {
+                                        new_dist = std::sqrt(new_dist);
+                                        assert(start_line.a ==
+                                               contour_start.points[it_start_contour_and_segment->second]);
+                                        new_dist += start.distance_to(res) * weight_island_travel +
+                                            end_line.a.distance_to(end) * weight_island_travel;
+                                        // this dist can be far too pessimistic, doing the whole loop instead of just
+                                        // travelling in strait line.
+                                        // new_dist += (std::min(dist_from_start[it_start_contour_and_segment->second] +
+                                        //                          start_line.a.distance_to(res),
+                                        //                      dist_from_start[(it_start_contour_and_segment->second
+                                        //                      + 1) % dist_from_start.size()] +
+                                        //                      start_line.b.distance_to(res))) *
+                                        //        weight_island_travel + end_line.a.distance_to(end) * weight_island_travel;
+                                        if (new_dist < shortest_dist) {
+                                            assert(new_dist > 0);
+                                            shortest_dist = new_dist;
+                                            shortest_dist_sqr = sqr(shortest_dist);
+                                            shortest_cell_dist = 1 + shortest_dist / start_grid.resolution();
+                                            if (res == start_line.a) {
+                                                best_intersection_start.line_idx = it_start_contour_and_segment->second;
+                                                best_intersection_start.point = start_line.a;
+                                                best_intersection_start.distance = 0;
+                                            } else if (res == start_line.b) {
+                                                best_intersection_start.line_idx =
+                                                    (it_start_contour_and_segment->second + 1) % contour_start.size();
+                                                best_intersection_start.point = start_line.b;
+                                                best_intersection_start.distance = 0;
+                                            } else {
+                                                best_intersection_start.line_idx = it_start_contour_and_segment->second;
+                                                best_intersection_start.point = res;
+                                                best_intersection_start.distance = start_line.a.distance_to(res);
+                                            }
+                                            best_intersection_end.line_idx = it_end_contour_and_segment->second;
+                                            best_intersection_end.point = end_line.a;
+                                            best_intersection_end.distance = 0;
+                                            assert(best_intersection_end.line_idx < contour_end.points.size() &&
+                                                   contour_end.points[best_intersection_end.line_idx] ==
+                                                       best_intersection_end.point);
+                                            print_debug_cross(i_id_run, boundary, best_intersection_start,
+                                                              best_intersection_end, start, end,
+                                                              std::string("endpt_") + std::to_string(new_dist));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+//#ifdef _DEBUG
+#ifdef false
+        std::chrono::time_point<std::chrono::high_resolution_clock> time_mid = std::chrono::high_resolution_clock::now();
+
+        std::chrono::time_point<std::chrono::high_resolution_clock> time_end;
+        {
+            //brute-force version, 
+            Intersection best_intersection_start_dbg;
+            best_intersection_start_dbg.border_idx = start_island;
+            best_intersection_start_dbg.line_idx = -1;
+            best_intersection_start_dbg.point = contour_start.points.front();
+            best_intersection_start_dbg.distance = 0;
+            best_intersection_start_dbg.do_not_remove = true;
+            Intersection best_intersection_end_dbg;
+            best_intersection_end_dbg.border_idx = end_island;
+            best_intersection_end_dbg.line_idx = -1;
+            best_intersection_end_dbg.point = contour_end.points.front();
+            best_intersection_end_dbg.distance = 0;
+            best_intersection_end_dbg.do_not_remove = true;
+            char type_dbg = brute_force_jump(best_intersection_start_dbg, best_intersection_end_dbg, Line(start,end), contour_start, contour_end, weight_island_travel);
+
+
+            time_end = std::chrono::high_resolution_clock::now();
+            assert(best_intersection_start.border_idx == best_intersection_start_dbg.border_idx);
+            assert(best_intersection_start.line_idx == best_intersection_start_dbg.line_idx);
+            assert(best_intersection_start.point.distance_to(best_intersection_start_dbg.point) < 10);
+            assert(is_approx(best_intersection_start.distance, best_intersection_start_dbg.distance, 10.f));
+
+            assert(best_intersection_end.border_idx == best_intersection_end_dbg.border_idx);
+            assert(best_intersection_end.line_idx == best_intersection_end_dbg.line_idx);
+            assert(best_intersection_end.point.distance_to(best_intersection_end_dbg.point) < 10);
+            assert(is_approx(best_intersection_end.distance, best_intersection_end_dbg.distance, 10.f));
+            long long step1 = std::chrono::duration_cast<std::chrono::microseconds>(time_mid - time_start).count();
+            long long stepcreate = std::chrono::duration_cast<std::chrono::microseconds>(time_cell - time_start).count();
+            long long step2 = std::chrono::duration_cast<std::chrono::microseconds>(time_end - time_mid).count();
+            datapoints.emplace_back(int(step1), int(step2));
+            double speedup = 0;
+            size_t nb = 0;
+            for (auto [st1, st2] : datapoints) {
+                speedup += double(st2) / st1;
+                nb++;
+            }
+            if (best_intersection_start.line_idx == size_t(-1)) {
+                // can't find any, it's not possible as the strait path exists.
+                assert(false);
+                return;
+            }
+        }
+#endif
+        assert(best_intersection_start.line_idx != size_t(-1) && best_intersection_end.line_idx != size_t(-1));
+
+        // create intersections between start & best_intersection_start
+        std::vector<Intersection> intersections_start;
+        {
+            intersections_start.reserve(boundary.boundaries.size());
+            AllIntersectionsVisitor visitor(boundary.grid, intersections_start, Line(start, best_intersection_start.point));
+            boundary.grid.visit_cells_intersecting_line(start, best_intersection_start.point, visitor);
+            Vec2d dir = (best_intersection_start.point - start).cast<double>();
+            for (Intersection &intersection : intersections_start) {
+                float dist_from_line_begin = (intersection.point -
+                                              boundary.boundaries[intersection.border_idx][intersection.line_idx])
+                                                 .cast<float>()
+                                                 .norm();
+                intersection.distance = boundary.boundaries_params[intersection.border_idx][intersection.line_idx] +
+                    dist_from_line_begin;
+            }
+            std::sort(intersections_start.begin(), intersections_start.end(), [dir](const auto &l, const auto &r) {
+                return (r.point - l.point).template cast<double>().dot(dir) > 0.;
+            });
+
+            // When the offset is too big, then original travel doesn't have to cross created boundaries.
+            // These cases are fixed by calling extend_for_closest_lines.
+            intersections_start = extend_for_closest_lines(intersections_start, boundary, start, best_intersection_start.point, search_radius);
+#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
+    {
+        static int iRun = 0;
+        export_travel_to_svg(boundary.boundaries, Line(start, best_intersection_start.point), std::vector<TravelPoint>{}, intersections_start,
+                             debug_out_path("AvoidCrossingPerimetersInner-initial-start-%d-%d.svg", 0/*layer.id()*/,
+                                            iRun++));
+    }
+#endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
+        }
+        // create intersections between  best_intersection_end & end
+        std::vector<Intersection> intersections_end;
+        {
+            intersections_end.reserve(boundary.boundaries.size());
+            AllIntersectionsVisitor visitor(boundary.grid, intersections_end, Line(best_intersection_end.point, end));
+            boundary.grid.visit_cells_intersecting_line(best_intersection_end.point, end, visitor);
+            Vec2d dir = (end - best_intersection_end.point).cast<double>();
+            for (Intersection &intersection : intersections_end) {
+                float dist_from_line_begin = (intersection.point -
+                                              boundary.boundaries[intersection.border_idx][intersection.line_idx])
+                                                 .cast<float>()
+                                                 .norm();
+                intersection.distance = boundary.boundaries_params[intersection.border_idx][intersection.line_idx] +
+                    dist_from_line_begin;
+            }
+            std::sort(intersections_end.begin(), intersections_end.end(), [dir](const auto &l, const auto &r) {
+                return (r.point - l.point).template cast<double>().dot(dir) > 0.;
+            });
+
+            // When the offset is too big, then original travel doesn't have to cross created boundaries.
+            // These cases are fixed by calling extend_for_closest_lines.
+            intersections_end = extend_for_closest_lines(intersections_end, boundary, best_intersection_end.point, end, search_radius);
+#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
+    {
+        static int iRun = 0;
+        export_travel_to_svg(boundary.boundaries, Line(best_intersection_end.point, end), std::vector<TravelPoint>{}, intersections_end,
+                             debug_out_path("AvoidCrossingPerimetersInner-initial-end-%d-%d.svg", 0/*layer.id()*/, iRun++));
+    }
+#endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
+        }
+        // continue as normal
+        intersections = intersections_start;
+        append(intersections, intersections_end);
+
+    }
+}
+
+// Adjust endpoints and append the routed path to the expected-empty result_out; return the intersection count.
+static size_t avoid_perimeters_inner(      AvoidCrossingPerimeters::Boundary &boundary, // not const because of possible late init of island_to_grid
                                      const Point                             &real_start,
                                      const Point                             &real_end,
                                            coord_t                            extrusion_spacing,
@@ -748,7 +1800,7 @@ static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &bo
                 }
             }
 
-            // travel strait to the nearest point to the same boudary as the other one, if it reduce the strait travel
+            // Scan consecutive ring edges so the unmatched endpoint projects onto the other endpoint's boundary.
             auto saerch_best_pt = [&](const EdgeGrid::Grid::ClosestPointResult &good_one,
                                       Point &bad_one)->bool {
                 coordf_t min_dist_sqr = dist*dist;
@@ -764,6 +1816,7 @@ static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &bo
                         min_dist_sqr = dist_sqr;
                         best_pt = nearest;
                     }
+                    last_pt = current;
                 }
                 bad_one = best_pt;
                 return  min_dist_sqr < dist*dist;
@@ -813,6 +1866,26 @@ static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &bo
     };
 #endif
 
+    // modify intersections if jumping between island to choose the best points to jump
+    // note: boundary.islands.empty() => use_external_mp
+    if (intersections.size() > 1 && !boundary.islands.empty()) {
+        bool has_avoid_travel_island = false;
+        double avoid_travel_island_weight = 0;
+        // avoid_travel_island only works for full layers, so find at least one.
+        for (const LayerRegion &layer_region : layer.regions()) {
+            if (layer_region.region().config().avoid_travel_island.value) {
+                has_avoid_travel_island = true;
+                avoid_travel_island_weight = layer_region.region().config().avoid_travel_island_weight.value;
+                break;
+            }
+        }
+        if (has_avoid_travel_island) {
+            jump_between_island(boundary, start, end, intersections, 2 * get_perimeter_spacing(layer),
+                                avoid_travel_island_weight);
+        }
+    }
+
+    size_t iprocess=0;
     for (auto it_first = intersections.begin(); it_first != intersections.end(); ++it_first) {
         // The entry point to the boundary polygon
         const Intersection &intersection_first = *it_first;
@@ -869,7 +1942,7 @@ static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &bo
         export_travel_to_svg(boundaries, Line(start, end), result, intersections, debug_out_path("AvoidCrossingPerimetersInner-initial-%d-%d.svg", layer.id(), iRun++));
     }
 #endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
-
+    
     if (! intersections.empty())
         result = simplify_travel(boundary, result);
 
@@ -880,16 +1953,38 @@ static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &bo
                              debug_out_path("AvoidCrossingPerimetersInner-final-%d-%d.svg", layer.id(), iRun++));
     }
 #endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
+
+    //if travel distance lower than epsilon, make it one centre point between .
+    if (start != real_start && end != real_end && result.size() == 2 &&
+        result.front().point.coincides_with_epsilon(result.back().point)) {
+        result.front().point = Line(result.front().point, result.back().point).midpoint();
+        result.pop_back();
+    }
+
     if(start != real_start)
         result_out.push_back({ real_start, -1 });
     append(result_out, std::move(result));
+    while (result_out.size() > 1 && result_out.front().point.coincides_with_epsilon(result_out[1].point)) {
+        //ensure real_start is more than epsilon than start
+        result_out.erase(result_out.begin() + 1);
+    }
     if (end != real_end)
         result_out.push_back({ real_end, -1 });
+    while (result_out.size() > 1 &&
+           result_out.back().point.coincides_with_epsilon(result_out[result_out.size() - 2].point)) {
+        //ensure real_end is more than epsilon than end
+        result_out.erase(result_out.begin() + result_out.size() - 2);
+    }
+
+    assert(result_out.size() > 1);
+    for (size_t i = 1; i < result_out.size(); i++)
+        assert(!result_out[i - 1].point.coincides_with_epsilon(result_out[i].point));
+
     return intersections.size();
 }
 
 // Called by AvoidCrossingPerimeters::travel_to()
-static size_t avoid_perimeters(const AvoidCrossingPerimeters::Boundary &boundary,
+static size_t avoid_perimeters(      AvoidCrossingPerimeters::Boundary &boundary,  // not const because of possible late init of island_to_grid
                                const Point                             &start,
                                const Point                             &end,
                                    coord_t                              spacing,
@@ -909,94 +2004,6 @@ static size_t avoid_perimeters(const AvoidCrossingPerimeters::Boundary &boundary
 #endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
 
     return num_intersections;
-}
-
-// Check if anyone of ExPolygons contains whole travel.
-// called by need_wipe() and AvoidCrossingPerimeters::travel_to()
-// FIXME Lukas H.: Maybe similar approach could also be used for ExPolygon::contains()
-static bool any_expolygon_contains(const ExPolygons               &lslices_offset,
-                                   const std::vector<BoundingBox> &lslices_offset_bboxes,
-                                   const EdgeGrid::Grid            &grid_lslices_offset,
-                                   const Line                      &travel)
-{
-    assert(lslices_offset.size() == lslices_offset_bboxes.size());
-    if(!grid_lslices_offset.bbox().contains(travel.a) || !grid_lslices_offset.bbox().contains(travel.b))
-        return false;
-
-    FirstIntersectionVisitor visitor(grid_lslices_offset);
-    visitor.pt_current = &travel.a;
-    visitor.pt_next    = &travel.b;
-    grid_lslices_offset.visit_cells_intersecting_line(*visitor.pt_current, *visitor.pt_next, visitor);
-    if (!visitor.intersect) {
-        for (const ExPolygon &ex_polygon : lslices_offset) {
-            const BoundingBox &bbox = lslices_offset_bboxes[&ex_polygon - &lslices_offset.front()];
-            if (bbox.contains(travel.a) && bbox.contains(travel.b) && ex_polygon.contains(travel.a))
-                return true;
-        }
-    }
-    return false;
-}
-
-// Check if anyone of ExPolygons contains whole travel.
-// called by need_wipe()
-static bool any_expolygon_contains(const ExPolygons &ex_polygons, const std::vector<BoundingBox> &ex_polygons_bboxes, const EdgeGrid::Grid &grid_lslice_offset, const Polyline &travel)
-{
-    assert(ex_polygons.size() == ex_polygons_bboxes.size());
-    if(std::any_of(travel.points.begin(), travel.points.end(), [&grid_lslice_offset](const Point &point) { return !grid_lslice_offset.bbox().contains(point); }))
-        return false;
-
-    FirstIntersectionVisitor visitor(grid_lslice_offset);
-    bool any_intersection = false;
-    for (size_t line_idx = 1; line_idx < travel.size(); ++line_idx) {
-        visitor.pt_current = &travel.points[line_idx - 1];
-        visitor.pt_next    = &travel.points[line_idx];
-        grid_lslice_offset.visit_cells_intersecting_line(*visitor.pt_current, *visitor.pt_next, visitor);
-        any_intersection = visitor.intersect;
-        if (any_intersection) break;
-    }
-
-    if (!any_intersection) {
-        for (const ExPolygon &ex_polygon : ex_polygons) {
-            const BoundingBox &bbox = ex_polygons_bboxes[&ex_polygon - &ex_polygons.front()];
-            if (std::all_of(travel.points.begin(), travel.points.end(), [&bbox](const Point &point) { return bbox.contains(point); }) &&
-                ex_polygon.contains(travel.points.front()))
-                return true;
-        }
-    }
-    return false;
-}
-
-static bool need_wipe(const GCodeGenerator           &gcodegen,
-                      const ExPolygons               &lslices_offset,
-                      const std::vector<BoundingBox> &lslices_offset_bboxes,
-                      const EdgeGrid::Grid           &grid_lslices_offset,
-                      const Line                     &original_travel,
-                      const Polyline                 &result_travel,
-                      const size_t                    intersection_count)
-{
-    bool z_lift_enabled = gcodegen.config().retract_lift.get_at(gcodegen.writer().tool()->id()) > 0.;
-    bool wipe_needed    = false;
-
-    // If the original unmodified path doesn't have any intersection with boundary, then it is entirely inside the object otherwise is entirely
-    // outside the object.
-    if (intersection_count > 0) {
-        // The original layer is intersected with defined boundaries. Then it is necessary to make a detailed test.
-        // If the z-lift is enabled, then a wipe is needed when the original travel leads above the holes.
-        if (z_lift_enabled) {
-            if (any_expolygon_contains(lslices_offset, lslices_offset_bboxes, grid_lslices_offset, original_travel)) {
-                // Check if original_travel and result_travel are not same.
-                // If both are the same, then it is possible to skip testing of result_travel
-                wipe_needed = !(result_travel.size() > 2 && result_travel.first_point() == original_travel.a && result_travel.last_point() == original_travel.b) &&
-                              !any_expolygon_contains(lslices_offset, lslices_offset_bboxes, grid_lslices_offset, result_travel);
-            } else {
-                wipe_needed = true;
-            }
-        } else {
-            wipe_needed = !any_expolygon_contains(lslices_offset, lslices_offset_bboxes, grid_lslices_offset, result_travel);
-        }
-    }
-
-    return wipe_needed;
 }
 
 // Adds points around all vertices so that the offset affects only small sections around these vertices.
@@ -1210,22 +2217,16 @@ static std::vector<float> contour_distance(const EdgeGrid::Grid     &grid,
     return out;
 }
 
-// Polygon offset which ensures that if a polygon breaks up into several separate parts, the original polygon will be used in these places.
-// ExPolygons are handled one by one so returned ExPolygons could intersect.
+// Inset less in narrow areas, retrying with higher width thresholds; return original/inset pairs, processing islands separately so results may overlap.
+// Finally keep one piece even with changed holes, the largest of several pieces, or the pre-inset candidate if the inset is empty.
 static std::vector<std::pair<ExPolygon, ExPolygon>> inner_offset(const ExPolygons &ex_polygons, double offset)
 {
     const std::vector<double> min_contour_width_values = {offset / 2., offset, 2. * offset + SCALED_EPSILON};
     std::vector<std::pair<ExPolygon, ExPolygon>> ex_poly_result;
     for (const ExPolygon &expo : ex_polygons) {
         ex_poly_result.emplace_back(expo, expo);
-        resample_expolygon(ex_poly_result.back().second, offset / 2, scaled<double>(0.5));
-        ExPolygons ensure_resample_dont_grow = diff_ex(ex_poly_result.back().second, ex_poly_result.back().first);
-        if (ensure_resample_dont_grow.size() != 1) {
-            // fail, use the unsimplified one.
-            ex_poly_result.back().second = ex_poly_result.back().first;
-        } else {
-            ex_poly_result.back().second = ensure_resample_dont_grow.front();
-        }
+        resample_expolygon(ex_poly_result.back().second, offset / 2, scale_d(0.5));
+        // Keep the resampled island directly: intersection would remove the collinear samples needed for local widths.
     }
 
     for (std::pair<ExPolygon,ExPolygon> &old_2_new : ex_poly_result) {
@@ -1234,7 +2235,7 @@ static std::vector<std::pair<ExPolygon, ExPolygon>> inner_offset(const ExPolygon
         bbox.offset(SCALED_EPSILON);
 
         // Filter out expolygons smaller than 0.1mm^2
-        if (Vec2d bbox_size = bbox.size().cast<double>(); bbox_size.x() * bbox_size.y() < Slic3r::sqr(scale_(0.1f)))
+        if (Vec2d bbox_size = bbox.size().cast<double>(); bbox_size.x() * bbox_size.y() < Slic3r::sqr(scale_d(0.1f)))
             continue;
 
         for (const double &min_contour_width : min_contour_width_values) {
@@ -1266,7 +2267,7 @@ static std::vector<std::pair<ExPolygon, ExPolygon>> inner_offset(const ExPolygon
             }
 
             ExPolygons offset_ex_poly = variable_offset_inner_ex(ex_poly, offsets);
-            // If variable_offset_inner_ex produces empty result, then original ex_polygon is used
+            // If the inset is empty, retry with a higher width threshold; after the last attempt, keep the pre-inset candidate.
             if (offset_ex_poly.size() == 1 && offset_ex_poly.front().holes.size() == ex_poly.holes.size()) {
                 ex_poly = std::move(offset_ex_poly.front());
                 break;
@@ -1297,16 +2298,26 @@ static std::vector<std::pair<ExPolygon, ExPolygon>> inner_offset(const ExPolygon
 
 //#define INCLUDE_SUPPORTS_IN_BOUNDARY
 
-// called by AvoidCrossingPerimeters::travel_to()
-static ExPolygons get_boundary(const Layer &layer, uint16_t extruder_id, std::vector<std::pair<ExPolygon, ExPolygon>> &slice_2_boundary, ExPolygons &to_avoid)
+// Return inset travel areas for the zero-based extruder_id; append original/inset pairs to slice_2_boundary and excluded tops to to_avoid, keeping prior entries.
+static ExPolygons get_boundary(const Layer &layer, extruder_index_t extruder_id, std::vector<std::pair<ExPolygon, ExPolygon>> &slice_2_boundary, ExPolygons &to_avoid)
 {
     const coord_t perimeter_spacing = get_perimeter_spacing(layer);
-    const coord_t perimeter_offset  = perimeter_spacing / 2;
-    auto const *support_layer     = dynamic_cast<const SupportLayer *>(&layer);
+    const bool support_layer = layer.get_property<LayerSupportProperty>() != nullptr;
+    ExPolygons  perimeter_boundary;
     ExPolygons  boundary;
-    auto old_2_new_expolygons     = inner_offset(layer.lslices(), coordf_t(1.5 * perimeter_spacing));
+
+    //get perimeter_boundary from islands
+    for (const LayerSliceIsland &layer_island : layer.islands()) {
+        append(perimeter_boundary, layer_island.get_perimeter_slices());
+    }
+    perimeter_boundary = union_ex(perimeter_boundary);
+
+    auto old_2_new_expolygons = inner_offset(perimeter_boundary, coordf_t(1.5 * perimeter_spacing));
     for (const std::pair<ExPolygon, ExPolygon> &old_2_new_expoly : old_2_new_expolygons) {
-        assert(old_2_new_expoly.first.contains(old_2_new_expoly.second.contour.split_at_index(0)) || old_2_new_expoly.first == old_2_new_expoly.second);
+        // note: sometimes, old_2_new_expoly.first.contains(old_2_new_expoly.second.contour.split_at_index(0)) can fail when a new point is created on a circle, but diff_ex doesn't.
+        assert(old_2_new_expoly.first.contains(old_2_new_expoly.second.contour.split_at_index(0)) ||
+               old_2_new_expoly.first == old_2_new_expoly.second ||
+               diff_ex(old_2_new_expoly.second, old_2_new_expoly.first).empty());
         boundary.push_back(old_2_new_expoly.second);
         slice_2_boundary.push_back(std::move(old_2_new_expoly));
     }
@@ -1315,9 +2326,16 @@ static ExPolygons get_boundary(const Layer &layer, uint16_t extruder_id, std::ve
 #ifdef INCLUDE_SUPPORTS_IN_BOUNDARY
         append(boundary, inner_offset(support_layer->support_islands.expolygons, 1.5 * perimeter_spacing));
 #endif
-        auto *layer_below = layer.object()->get_first_layer_bellow_printz(layer.print_z, EPSILON);
+       assert(layer.object()->get_first_layer_below_printz(layer.unscaled_print_z(), EPSILON*4) == layer.object()->get_first_layer_below_printz(layer.scaled_print_z() + SCALED_EPSILON));
+        auto *layer_below = layer.object()->get_first_layer_below_printz(layer.scaled_print_z() + SCALED_EPSILON);
         if (layer_below) { // why?
-            auto old_2_new_expolygons_supp = inner_offset(layer_below->lslices(), coordf_t(1.5 * perimeter_spacing));
+            perimeter_boundary.clear();
+            //get perimeter_boundary from islands
+            for (const LayerSliceIsland &layer_island : layer_below->islands()) {
+                append(perimeter_boundary, layer_island.get_perimeter_slices());
+            }
+            perimeter_boundary = union_ex(perimeter_boundary);
+            auto old_2_new_expolygons_supp = inner_offset(perimeter_boundary, coordf_t(1.5 * perimeter_spacing));
             for (std::pair<ExPolygon, ExPolygon> &old_2_new_supp : old_2_new_expolygons_supp) {
                 boundary.push_back(old_2_new_supp.second);
                 slice_2_boundary.push_back(std::move(old_2_new_supp));
@@ -1327,89 +2345,110 @@ static ExPolygons get_boundary(const Layer &layer, uint16_t extruder_id, std::ve
         boundary = union_ex(boundary);
     }
     // Collect all top layers that will not be crossed.
-    size_t      polygons_count    = 0;
-    for (const LayerRegion *layer_region : layer.regions())
-        if(layer_region->region().config().avoid_crossing_top)
-            for (const Surface &surface : layer_region->fill_surfaces())
-                if (surface.has_pos_top()) ++polygons_count;
-
-    if (polygons_count > 0) {
-        ExPolygons top_layer_polygons;
-        top_layer_polygons.reserve(polygons_count);
-        for (const LayerRegion *layer_region : layer.regions()) {
-            if (layer_region->region().config().avoid_crossing_top) {
-                for (const Surface &surface : layer_region->fill_surfaces()) {
-                    if (surface.has_pos_top()) {
-                        ExPolygons offseted_top = offset_ex(surface.expolygon, coordf_t(-perimeter_offset));
-                        // still get a perimeter width to travel (unless no perimeters or post-process ironing)
-                        if (layer_region->region().config().perimeters > 0 && !layer_region->region().config().ironing) {
-                            append(boundary,
-                                   diff_ex(offset_ex(surface.expolygon, coordf_t(perimeter_offset / 2)), offseted_top));
-                        }
-                        append(top_layer_polygons, offseted_top);
+    ExPolygons top_layer_polygons;
+    if (!support_layer) {
+        for (const LayerRegion &layer_region : layer.regions()) {
+            if (layer_region.region().config().avoid_crossing_top) {
+                for (const ExPolygon &surface : regional_top_surfaces(layer, layer_region)) {
+                    ExPolygons offseted_top = offset_ex(surface, coordf_t(-perimeter_spacing / 2));
+                    // Keep a band for following the top perimeter; ironing crosses its edge, so needs no band.
+                    if (layer_region.region().config().perimeters > 0 && !layer_region.region().config().ironing) {
+                        append(boundary,
+                               diff_ex(offset_ex(surface, coordf_t(perimeter_spacing / 4)), offseted_top));
                     }
+                    append(top_layer_polygons, offseted_top);
                 }
             }
         }
-        
+    }
+    if (!top_layer_polygons.empty()) {
         top_layer_polygons = union_ex(top_layer_polygons);
         boundary = union_ex(boundary);
         append(to_avoid, top_layer_polygons);
         boundary = diff_ex(boundary, top_layer_polygons);
     }
 
-    // multiple extruders?
-    // clip by region
-    const LayerRegionPtrs &all_regions = layer.regions();
-    bool multiple_extruders = false;
-    for (const LayerRegion *lregion : all_regions) {
-            multiple_extruders = multiple_extruders ||
-                lregion->region().config().perimeter_extruder.value !=
-                    extruder_id + 1;
-            multiple_extruders = multiple_extruders ||
-                lregion->region().config().infill_extruder.value !=
-                    extruder_id + 1;
-            multiple_extruders = multiple_extruders ||
-                lregion->region().config().solid_infill_extruder.value !=
-                    extruder_id + 1;
-            if (multiple_extruders) {
-                break;
-            }
-    }
-    if (multiple_extruders) {
-        ExPolygons clip;
-        for (const LayerRegion *lregion : all_regions) {
-            bool same_extruders = lregion->region().config().perimeter_extruder.value ==
-                    lregion->region().config().infill_extruder.value &&
-                lregion->region().config().infill_extruder.value ==
-                    lregion->region().config().solid_infill_extruder.value;
-
-            if (same_extruders) {
-                if (lregion->region().config().perimeter_extruder.value ==
-                    extruder_id + 1) {
-                    clip = union_ex(clip, lregion->get_cached_slices());
-                }
-            } else {
-                if (lregion->region().config().infill_extruder.value !=
-                    lregion->region().config().solid_infill_extruder.value) {
-                    BOOST_LOG_TRIVIAL(warning) << "";
-                }
-                if (lregion->region().config().perimeter_extruder.value ==
-                    extruder_id + 1) {
-                    assert(lregion->region().config().infill_extruder.value !=
-                            extruder_id + 1);
-                    clip = union_ex(clip, diff_ex(lregion->get_cached_slices(), lregion->fill_expolygons()));
-                } else {
-                    assert(lregion->region().config().infill_extruder.value ==
-                            extruder_id + 1);
-                    clip = union_ex(clip, lregion->fill_expolygons());
-                }
-            }
-        }
-        boundary = intersection_ex(boundary, offset_ex(clip, SCALED_EPSILON * 10 /*safety offset*/));
-    }
+    // Keep detours over the current tool's material area.
+    const RegionalToolMask mask = tool_mask(layer, extruder_id);
+    if (mask.multiple_extruders)
+        boundary = intersection_ex(boundary, offset_ex(mask.area, SCALED_EPSILON * 10));
 
     return boundary;
+}
+
+static RegionalToolMask tool_mask(const Layer &layer, extruder_index_t extruder)
+{
+    RegionalToolMask result;
+    const LayerRegionCRefs regions = layer.regions();
+    for (const LayerRegion &region : regions) {
+        result.multiple_extruders = region.region().config().perimeter_extruder.value != extruder + 1 ||
+            region.region().config().infill_extruder.value != extruder + 1 ||
+            region.region().config().solid_infill_extruder.value != extruder + 1;
+        if (result.multiple_extruders) break;
+    }
+    if (!result.multiple_extruders) return result;
+    for (const LayerRegion &region : regions) {
+        const int perimeter = region.region().config().perimeter_extruder.value;
+        const int infill = region.region().config().infill_extruder.value;
+        const int solid_infill = region.region().config().solid_infill_extruder.value;
+        if (perimeter == infill && infill == solid_infill) {
+            if (perimeter == extruder + 1)
+                result.area = union_ex(result.area, region.get_raw_slices());
+        } else {
+            const ExPolygons &fill = region.fill_expolygons();
+            if (perimeter == extruder + 1)
+                result.area = union_ex(result.area, diff_ex(region.get_raw_slices(), fill));
+            // Preserve the direct fill union when its two roles share a tool.
+            if (infill == solid_infill) {
+                if (infill == extruder + 1)
+                    result.area = union_ex(result.area, fill);
+            } else {
+                const ExPolygons local_fill = intersection_ex(fill, region.get_raw_slices());
+                const ExPolygons solid = regional_solid_surfaces(layer, region, fill);
+                if (infill == extruder + 1)
+                    result.area = union_ex(result.area, diff_ex(local_fill, solid));
+                if (solid_infill == extruder + 1)
+                    result.area = union_ex(result.area, solid);
+            }
+        }
+    }
+    return result;
+}
+
+static ExPolygons regional_solid_surfaces(const Layer &layer, const LayerRegion &region, const ExPolygons &fill)
+{
+    ExPolygons solid;
+    for (const LayerSliceIsland &island : layer.islands()) {
+        for (const LayerRegionIsland &group : island.regions_islands()) {
+            if (group.regions().count(&region) == 0)
+                continue;
+            for (const Surface &surface : group.fill_surfaces())
+                if (surface.has_fill_solid())
+                    solid.push_back(surface.expolygon);
+        }
+    }
+    return intersection_ex(solid, intersection_ex(region.get_raw_slices(), fill));
+}
+
+static ExPolygons regional_top_surfaces(const Layer &layer, const LayerRegion &region)
+{
+    ExPolygons tops;
+    for (const LayerSliceIsland &island : layer.islands()) {
+        for (const LayerRegionIsland &region_island : island.regions_islands()) {
+            if (region_island.regions().count(&region) == 0)
+                continue;
+            for (const Surface &surface : region_island.fill_surfaces()) {
+                if (!surface.has_pos_top())
+                    continue;
+                // A shared island must not apply one region's settings to its neighbours.
+                if (region_island.regions().size() > 1)
+                    append(tops, intersection_ex(ExPolygons{surface.expolygon}, region.get_raw_slices()));
+                else
+                    tops.push_back(surface.expolygon);
+            }
+        }
+    }
+    return tops;
 }
 
 // called by AvoidCrossingPerimeters::travel_to()
@@ -1417,22 +2456,24 @@ static Polygons get_boundary_external(const Layer &layer)
 {
     const coord_t perimeter_spacing = get_perimeter_spacing_external(layer);
     const coord_t perimeter_offset  = perimeter_spacing / 2;
-    auto const *support_layer     = dynamic_cast<const SupportLayer *>(&layer);
+    const bool support_layer = layer.get_property<LayerSupportProperty>() != nullptr;
     Polygons    boundary;
 #ifdef INCLUDE_SUPPORTS_IN_BOUNDARY
     ExPolygons  supports_boundary;
 #endif
     // Collect all holes for all printed objects and their instances, which will be printed at the same time as passed "layer".
-    for (const PrintObject *object : layer.object()->print()->objects()) {
+    for (const PrintObject &object : layer.object()->print()->objects()) {
         Polygons   holes_per_obj;
 #ifdef INCLUDE_SUPPORTS_IN_BOUNDARY
         ExPolygons supports_per_obj;
 #endif
-        if (const Layer *l = object->get_layer_at_printz(layer.print_z, EPSILON); l)
+        assert(object.get_layer_at_printz(layer.unscaled_print_z(), EPSILON * 4) == object.get_layer_at_printz(layer.scaled_print_z()));
+        if (const Layer *l = object.get_layer_at_printz(layer.scaled_print_z()); l)
             for (const ExPolygon &island : l->lslices())
                 append(holes_per_obj, island.holes);
         if (support_layer) {
-            auto *layer_below = object->get_first_layer_bellow_printz(layer.print_z, EPSILON);
+            assert(layer.object()->get_first_layer_below_printz(layer.unscaled_print_z(), EPSILON*4) == layer.object()->get_first_layer_below_printz(layer.scaled_print_z() + SCALED_EPSILON));
+            auto *layer_below = object.get_first_layer_below_printz(layer.scaled_print_z() + SCALED_EPSILON);
             if (layer_below)
                 for (const ExPolygon &island : layer_below->lslices())
                     append(holes_per_obj, island.holes);
@@ -1445,7 +2486,7 @@ static Polygons get_boundary_external(const Layer &layer)
         // instead of expanded because union that makes CCW from CW isn't called anymore. So let's make it CCW.
         polygons_reverse(holes_per_obj);
 
-        for (const PrintInstance &instance : object->instances()) {
+        for (const PrintInstance &instance : object.instances()) {
             size_t boundary_idx = boundary.size();
             append(boundary, holes_per_obj);
             for (; boundary_idx < boundary.size(); ++boundary_idx)
@@ -1479,6 +2520,8 @@ static void init_boundary_distances(AvoidCrossingPerimeters::Boundary *boundary)
 
 static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&boundary_polygons, coord_t extra_available_space)
 {
+    // clear() drops the excluded tops, so keep them across the reset.
+    ExPolygons to_avoid = std::move(boundary->to_avoid);
     boundary->clear();
     boundary->boundaries = std::move(boundary_polygons);
     BoundingBox bbox(get_extents(boundary->boundaries));
@@ -1486,43 +2529,267 @@ static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons 
     boundary->bbox = BoundingBoxf(bbox.min.cast<double>(), bbox.max.cast<double>());
     boundary->grid.set_bbox(bbox);
     // FIXME 1mm grid? -> use nozzle size or extrusion width
-    boundary->grid.create(boundary->boundaries, coord_t(scale_(1.)));
+    boundary->grid.create(boundary->boundaries, (scale_i(1.)));
     init_boundary_distances(boundary);
     
-    boundary->to_avoid = union_ex(boundary->to_avoid);
+    boundary->to_avoid = union_ex(to_avoid);
     bbox = BoundingBox(get_extents(boundary->to_avoid));
     bbox.offset(SCALED_EPSILON + extra_available_space);
     boundary->to_avoid_grid.set_bbox(bbox);
     // FIXME 1mm grid? -> use nozzle size or extrusion width
-    boundary->to_avoid_grid.create(to_polygons(boundary->to_avoid), coord_t(scale_(1.)));
+    boundary->to_avoid_grid.create(boundary->to_avoid, (scale_i(1.)));
+}
+
+static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, ExPolygons &&boundary_islands, coord_t extra_available_space)
+{
+    // clear() drops the excluded tops, so keep them across the reset.
+    ExPolygons to_avoid = std::move(boundary->to_avoid);
+    boundary->clear();
+    // fill boundaries & boundary_to_island
+    size_t island_id = 0;
+    for (ExPolygon &island : boundary_islands) {
+        island_id = boundary->boundaries.size();
+        boundary->bboxes.emplace_back(island.contour.points);
+        boundary->boundaries.push_back(std::move(island.contour));
+        boundary->islands.push_back(island_id);
+        for (Polygon &hole : island.holes) {
+            boundary->bboxes.emplace_back(hole.points);
+            boundary->boundaries.push_back(std::move(hole));
+            boundary->islands.push_back(island_id);
+        }
+    }
+    BoundingBox bbox(get_extents(boundary->boundaries));
+    bbox.offset(SCALED_EPSILON + extra_available_space);
+    boundary->bbox = BoundingBoxf(bbox.min.cast<double>(), bbox.max.cast<double>());
+    boundary->grid.set_bbox(bbox);
+    // FIXME 1mm grid? -> use nozzle size or extrusion width
+    boundary->grid.create(boundary->boundaries, scale_i(1.));
+    init_boundary_distances(boundary);
+    
+    boundary->to_avoid = union_ex(to_avoid);
+    bbox = BoundingBox(get_extents(boundary->to_avoid));
+    bbox.offset(SCALED_EPSILON + extra_available_space);
+    boundary->to_avoid_grid.set_bbox(bbox);
+    // FIXME 1mm grid? -> use nozzle size or extrusion width
+    boundary->to_avoid_grid.create(boundary->to_avoid, scale_i(1.));
+
+    assert(boundary->islands.size() == boundary->boundaries.size());
+}
+
+void AvoidCrossingPerimeters::SliceIsland::create_hole_bounding_boxes()
+{
+    if (hole_boundingboxes.size() == expolygon.holes.size())
+        return;
+    hole_boundingboxes.clear();
+    for (const Polygon &hole : expolygon.holes)
+        hole_boundingboxes.emplace_back(hole.points);
+}
+
+bool AvoidCrossingPerimeters::prepare_crossing_test(const PerimeterCrossingContext &context)
+{
+    const PrintObject *object = context.layer.object();
+    const bool object_changed = m_crossing_cache.object == nullptr || m_crossing_cache.object != object;
+    const bool instance_changed = m_crossing_cache.instance_id != context.instance_id;
+    const bool cache_changed = m_crossing_cache.layer != &context.layer || object_changed || instance_changed ||
+        m_crossing_cache.extruder_id != context.extruder_id ||
+        m_crossing_cache.nozzle_radius != context.nozzle_radius;
+
+    m_crossing_throw_if_canceled = context.throw_if_canceled ? context.throw_if_canceled : []() {};
+    if (!cache_changed)
+        return object_changed || instance_changed;
+
+    m_crossing_cache.layer = &context.layer;
+    m_crossing_cache.object = object;
+    m_crossing_cache.instance_id = context.instance_id;
+    m_crossing_cache.extruder_id = context.extruder_id;
+    m_crossing_cache.nozzle_radius = context.nozzle_radius;
+
+    const bool is_support_layer = context.layer.get_property<LayerSupportProperty>() != nullptr;
+    ExPolygons slices;
+    ExPolygons offset_slices;
+
+    // Support travels may encounter any object layer already printed at this
+    // height. Object travels only need the slices of their own current layer.
+    if (is_support_layer) {
+        for (const Layer *layer : context.already_printed_object_layers) {
+            append(slices, layer->lslices());
+            append(offset_slices, offset_ex(layer->lslices(), context.nozzle_radius * 1.5f));
+        }
+        slices = union_ex(slices);
+        offset_slices = union_ex(offset_slices);
+    } else {
+        append(slices, context.layer.lslices());
+        slices = union_ex(slices);
+
+        // On multi-extruder layers, retain only regions printed by the active
+        // tool so another material is not treated as safe interior.
+        const RegionalToolMask mask = tool_mask(context.layer, context.extruder_id);
+        if (mask.multiple_extruders)
+            slices = intersection_ex(slices, offset_ex(mask.area, SCALED_EPSILON * 10));
+        append(offset_slices, offset_ex(slices, -context.nozzle_radius * 1.5f));
+    }
+
+    // Top surfaces are not safe interior because crossing them may leave
+    // visible marks even without crossing an outer contour.
+    if (!is_support_layer) {
+        for (const LayerRegion &region : context.layer.regions()) {
+            m_crossing_throw_if_canceled();
+            const ExPolygons top_surfaces = regional_top_surfaces(context.layer, region);
+            offset_slices = diff_ex(offset_slices, top_surfaces);
+            slices = diff_ex(slices, top_surfaces);
+        }
+    }
+
+    // Simplification and bounding boxes make repeated crossing tests cheap.
+    m_crossing_cache.slices.clear();
+    for (ExPolygon &expolygon : slices) {
+        BoundingBox bounding_box{expolygon.contour.points};
+        for (ExPolygon &simplified : expolygon.simplify(context.nozzle_radius)) {
+#ifdef CAN_CROSS_PERIMETER_USE_GRID
+            const int point_count = int(simplified.contour.size());
+            if (point_count > 100) {
+                EdgeGrid::Grid grid;
+                grid.set_bbox(bounding_box);
+                const coordf_t max_distance = std::max(
+                    bounding_box.max.x() - bounding_box.min.x(),
+                    bounding_box.max.y() - bounding_box.min.x());
+                grid.create(simplified, max_distance / 100);
+                m_crossing_cache.slices.emplace_back(
+                    std::move(simplified), std::move(bounding_box), std::move(grid));
+            } else
+#endif
+            {
+                m_crossing_cache.slices.emplace_back(std::move(simplified), std::move(bounding_box));
+            }
+        }
+    }
+
+    m_crossing_cache.offset_slices.clear();
+    for (ExPolygon &expolygon : offset_slices) {
+        BoundingBox bounding_box{expolygon.contour.points};
+        for (ExPolygon &simplified : expolygon.simplify(context.nozzle_radius)) {
+#ifdef CAN_CROSS_PERIMETER_USE_GRID
+            const int point_count = int(simplified.contour.size());
+            if (point_count > 100) {
+                EdgeGrid::Grid grid;
+                grid.set_bbox(bounding_box);
+                const coordf_t max_distance = std::max(
+                    bounding_box.max.x() - bounding_box.min.x(),
+                    bounding_box.max.y() - bounding_box.min.x());
+                grid.create(simplified, max_distance / 100);
+                m_crossing_cache.offset_slices.emplace_back(
+                    std::move(simplified), std::move(bounding_box), std::move(grid));
+            } else
+#endif
+            {
+                m_crossing_cache.offset_slices.emplace_back(
+                    std::move(simplified), std::move(bounding_box));
+            }
+        }
+    }
+
+    return object_changed || instance_changed;
+}
+
+bool AvoidCrossingPerimeters::can_cross_perimeter(const Polyline &travel, const bool offset)
+{
+    assert(m_crossing_cache.layer != nullptr);
+    std::vector<SliceIsland> &islands =
+        offset ? m_crossing_cache.offset_slices : m_crossing_cache.slices;
+
+    // Bounding boxes reject most islands before the contour hot path runs.
+    for (SliceIsland &island : islands) {
+        if (travel.size() <= 1 ||
+            !(island.boundingbox.contains(travel.front()) ||
+              island.boundingbox.contains(travel.back()) ||
+              island.boundingbox.contains(travel.points[travel.size() / 2]) ||
+              island.boundingbox.cross(travel)))
+            continue;
+
+        const bool has_front = contains(island.expolygon.contour, travel.front(), true);
+        const bool has_back = contains(island.expolygon.contour, travel.back(), true);
+        if (has_front != has_back)
+            return true;
+
+        assert(travel.size() >= 2);
+#ifdef CAN_CROSS_PERIMETER_USE_GRID
+        if (travel.size() == 2 && island.grid) {
+            GridIntersectTest tester(*island.grid, Line(travel.front(), travel.back()));
+            island.grid->visit_cells_intersecting_line(tester.test_line.a, tester.test_line.b, tester);
+            if (tester.intersect)
+                return true;
+            if (!has_front && !has_back)
+                continue;
+        } else
+#endif
+        {
+            Line travel_line;
+            Point intersection;
+            for (size_t travel_idx = travel.size() - 1; travel_idx > 0; --travel_idx) {
+                travel_line.a = travel.points[travel_idx];
+                travel_line.b = travel.points[travel_idx - 1];
+                if (island.expolygon.contour.first_intersection(travel_line, &intersection) ||
+                    Line(island.expolygon.contour.first_point(),
+                         island.expolygon.contour.last_point()).intersection(travel_line, &intersection))
+                    return true;
+            }
+            if (!has_front)
+                continue;
+        }
+
+        // A path inside the outer contour may still cross one of its holes.
+        if (has_front && has_back) {
+            Line travel_line;
+            Point intersection;
+            island.create_hole_bounding_boxes();
+            for (size_t hole_idx = 0; hole_idx < island.expolygon.holes.size(); ++hole_idx) {
+                const Polygon &hole = island.expolygon.holes[hole_idx];
+                const BoundingBox &hole_box = island.hole_boundingboxes[hole_idx];
+                m_crossing_throw_if_canceled();
+                for (size_t travel_idx = travel.size() - 1; travel_idx > 0; --travel_idx) {
+                    travel_line.a = travel.points[travel_idx];
+                    travel_line.b = travel.points[travel_idx - 1];
+                    if (hole.size() > 10 && !hole_box.cross(travel_line) &&
+                        !hole_box.contains(travel_line.a))
+                        continue;
+                    if (hole.first_intersection(travel_line, &intersection) ||
+                        Line(hole.first_point(), hole.last_point()).intersection(travel_line, &intersection))
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // Plan travel, which avoids perimeter crossings by following the boundaries of the layer.
-Polyline AvoidCrossingPerimeters::travel_to(const GCodeGenerator &gcodegen, const Point &point, bool *could_be_wipe_disabled)
+Polyline AvoidCrossingPerimeters::travel_to(const TravelContext &context,
+                                            const Point &point,
+                                            bool *could_be_wipe_disabled)
 {
-    // If use_external, then perform the path planning in the world coordinate system (correcting for the gcodegen offset).
+    // External routing uses print coordinates, while internal routing keeps the
+    // active object's local coordinates. The supplied origin converts between
+    // these spaces without consulting the caller that owns the machine state.
     // Otherwise perform the path planning in the coordinate system of the active object.
     bool        use_external  = m_use_external_mp || m_use_external_mp_once;
-    Point       scaled_origin = use_external ? Point::new_scale(gcodegen.origin()(0), gcodegen.origin()(1)) : Point(0, 0);
-    const Point start         = gcodegen.last_pos() + scaled_origin;
+    Point       scaled_origin = use_external ? context.origin : Point(0, 0);
+    const Point start         = context.start + scaled_origin;
     const Point end           = point + scaled_origin;
     const Line  travel(start, end);
 
     Polyline result_pl;
-    size_t   travel_intersection_count = 0;
     Vec2d startf = start.cast<double>();
     Vec2d endf   = end  .cast<double>();
 
-    //const ExPolygons &lslices           = gcodegen.layer()->lslices();
-    const coord_t     perimeter_spacing = get_perimeter_spacing(*gcodegen.layer());
-    bool              is_support_layer  = dynamic_cast<const SupportLayer *>(gcodegen.layer()) != nullptr;
+    //const ExPolygons &lslices           = context.layer.lslices();
+    const coord_t     perimeter_spacing = get_perimeter_spacing(context.layer);
+    bool              is_support_layer  = context.layer.get_property<LayerSupportProperty>() != nullptr;
 
-    if (!use_external && (is_support_layer || (!m_lslices_offset.empty() 
-         /* already done by the caller && !any_expolygon_contains(m_lslices_offset, m_lslices_offset_bboxes, m_grid_lslices_offset, travel)*/))) {
+    if (!use_external && (is_support_layer || !m_lslices_offset.empty())) {
         // Initialize m_internal only when it is necessary.
         if (m_internal.boundaries.empty()) {
             std::vector<std::pair<ExPolygon, ExPolygon>> boundary_growth;
-            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), gcodegen.last_extruder(), boundary_growth, m_internal.to_avoid)), perimeter_spacing * 2);
+            init_boundary(&m_internal, get_boundary(context.layer, context.extruder_id, boundary_growth, m_internal.to_avoid), perimeter_spacing * 2);
             m_internal.boundary_growth = std::move(boundary_growth);
         }
 
@@ -1540,14 +2807,17 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCodeGenerator &gcodegen, cons
                 BoundingBox bb_coord_t(m_internal.bbox.min.cast<coord_t>(), m_internal.bbox.max.cast<coord_t>());
                 nearest_end = bb_coord_t.nearest_point(nearest_end);
             }
-            travel_intersection_count = avoid_perimeters(m_internal, nearest_start/*startf.cast<coord_t>()*/, nearest_end/*endf.cast<coord_t>()*/, perimeter_spacing, *gcodegen.layer(), result_pl);
+            avoid_perimeters(m_internal, nearest_start/*startf.cast<coord_t>()*/, nearest_end/*endf.cast<coord_t>()*/, perimeter_spacing, context.layer, result_pl);
+            assert(result_pl.size() > 1);
+            for (size_t i = 1; i < result_pl.size(); i++)
+                assert(!result_pl.points[i - 1].coincides_with_epsilon(result_pl.points[i]));
             result_pl.points.front()  = start;
             result_pl.points.back()   = end;
         }
     } else if(use_external) {
         // Initialize m_external only when exist any external travel for the current layer.
         if (m_external.boundaries.empty())
-            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), perimeter_spacing * 2);
+            init_boundary(&m_external, get_boundary_external(context.layer), perimeter_spacing * 2);
 
         // Trim the travel line by the bounding box.
         if (!m_external.boundaries.empty() && Geometry::liang_barsky_line_clipping(startf, endf, m_external.bbox)) {
@@ -1562,26 +2832,29 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCodeGenerator &gcodegen, cons
                 BoundingBox bb_coord_t(m_external.bbox.min.cast<coord_t>(), m_external.bbox.max.cast<coord_t>());
                 nearest_end = bb_coord_t.nearest_point(nearest_end);
             }
-            travel_intersection_count = avoid_perimeters(m_external, nearest_start/*startf.cast<coord_t>()*/, nearest_end/*endf.cast<coord_t>()*/, 0, *gcodegen.layer(), result_pl);
+            avoid_perimeters(m_external, nearest_start/*startf.cast<coord_t>()*/, nearest_end/*endf.cast<coord_t>()*/, 0, context.layer, result_pl);
+            assert(result_pl.size() > 1);
+            for (size_t i = 1; i < result_pl.size(); i++)
+                assert(!result_pl.points[i - 1].coincides_with_epsilon(result_pl.points[i]));
             result_pl.points.front()  = start;
             result_pl.points.back()   = end;
         }
     }
-
     if(result_pl.empty()) {
         // Travel line is completely outside the bounding box.
-        result_pl                 = {start, end};
-        travel_intersection_count = 0;
+        result_pl = {start, end};
     }
+    assert(result_pl.size() > 1);
+    for (size_t i = 1; i < result_pl.size(); i++)
+        assert(!result_pl.points[i - 1].coincides_with_epsilon(result_pl.points[i]));
 
-    const ConfigOptionFloatOrPercent &opt_max_detour             = gcodegen.config().avoid_crossing_perimeters_max_detour;
     bool                              max_detour_length_exceeded = false;
-    if (opt_max_detour.value > 0) {
-        double direct_length     = travel.length();
-        double detour            = result_pl.length() - direct_length;
-        double max_detour_length = opt_max_detour.percent ?
-            direct_length * 0.01 * opt_max_detour.value :
-            scale_(opt_max_detour.value);
+    if (context.max_detour > 0) {
+        distf_t direct_length     = travel.length();
+        distf_t detour            = result_pl.length() - direct_length;
+        distf_t max_detour_length = context.max_detour_is_percent ?
+            direct_length * 0.01 * context.max_detour :
+            scale_d(context.max_detour);
         if (detour > max_detour_length) {
             result_pl = {start, end};
             max_detour_length_exceeded = true;
@@ -1594,10 +2867,9 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCodeGenerator &gcodegen, cons
     } else if (max_detour_length_exceeded) {
         *could_be_wipe_disabled = false;
     }
-    // Wasn't reliable enough, now using diff_pl(Polylines{ travel }, to_polygons(m_layer->lslices())); by the caller. supermerill/SuperSlicer#2154
-    // now that it changed from need_wipe(gcodegen, m_grid_lslice, travel, maybe it's good enough?
-//    else
-//        *could_be_wipe_disabled = !need_wipe(gcodegen, m_lslices_offset, m_lslices_offset_bboxes, m_grid_lslices_offset, travel, result_pl, travel_intersection_count);
+    assert(result_pl.size() > 1);
+    for (size_t i = 1; i < result_pl.size(); i++)
+        assert(!result_pl.points[i - 1].coincides_with_epsilon(result_pl.points[i]));
 
     return result_pl;
 }
@@ -1609,412 +2881,16 @@ void AvoidCrossingPerimeters::init_layer(const Layer &layer)
     m_internal.clear();
     m_external.clear();
     m_lslices_offset.clear();
-    m_lslices_offset_bboxes.clear();
+    m_init_to = &layer;
 
-    float perimeter_offset = -get_external_perimeter_width(layer) / float(2.);
-    m_lslices_offset        = offset_ex(layer.lslices(), perimeter_offset);
-
-    m_lslices_offset_bboxes.reserve(m_lslices_offset.size());
-    for (const ExPolygon &ex_poly : m_lslices_offset)
-        m_lslices_offset_bboxes.emplace_back(get_extents(ex_poly));
-
-    BoundingBox bbox_slice(get_extents(layer.lslices()));
-    bbox_slice.offset(SCALED_EPSILON);
-
-    m_grid_lslices_offset.set_bbox(bbox_slice);
-    m_grid_lslices_offset.create(m_lslices_offset, coord_t(scale_(1.)));
+    float ext_perimeter_width = get_external_perimeter_width(layer);
+    //get perimeter_boundary from island instead of layer.lslices()
+    for (const LayerSliceIsland &layer_island : layer.islands()) {
+        append(m_lslices_offset, layer_island.get_perimeter_slices());
+    }
+    m_lslices_offset = offset_ex(m_lslices_offset, -ext_perimeter_width / 2);
     m_init = true;
 }
 
-#if 0
-static double travel_length(const std::vector<TravelPoint> &travel) {
-    double total_length = 0;
-    for (size_t idx = 1; idx < travel.size(); ++idx)
-        total_length += (travel[idx].point - travel[idx - 1].point).cast<double>().norm();
-
-    return total_length;
-}
-
-// Called by avoid_perimeters() and by simplify_travel_heuristics().
-static size_t avoid_perimeters_inner(const AvoidCrossingPerimeters::Boundary &boundary,
-                                     const Point              &start,
-                                     const Point              &end,
-                                     std::vector<TravelPoint> &result_out)
-{
-    const Polygons           &boundaries = boundary.boundaries;
-    const EdgeGrid::Grid     &edge_grid = boundary.grid;
-    // Find all intersections between boundaries and the line segment, sort them along the line segment.
-    std::vector<Intersection> intersections;
-    {
-        intersections.reserve(boundaries.size());
-        AllIntersectionsVisitor visitor(edge_grid, intersections, Line(start, end));
-        edge_grid.visit_cells_intersecting_line(start, end, visitor);
-        Vec2d dir = (end - start).cast<double>();
-        for (Intersection &intersection : intersections)
-            intersection.distance = boundary.boundaries_params[intersection.border_idx][intersection.line_idx];
-        std::sort(intersections.begin(), intersections.end(), [dir](const auto &l, const auto &r) { return (r.point - l.point).template cast<double>().dot(dir) > 0.; });
-    }
-
-    std::vector<TravelPoint> result;
-    result.push_back({start, -1});
-    for (auto it_first = intersections.begin(); it_first != intersections.end(); ++it_first) {
-        // The entry point to the boundary polygon
-        const Intersection &intersection_first = *it_first;
-        // Skip the it_first from the search for the farthest exit point from the boundary polygon
-        auto it_last_item = std::make_reverse_iterator(it_first) - 1;
-        // Search for the farthest intersection different from it_first but with the same border_idx
-        auto it_second_r  = std::find_if(intersections.rbegin(), it_last_item, [&intersection_first](const Intersection &intersection) {
-            return intersection_first.border_idx == intersection.border_idx;
-        });
-
-        // Append the first intersection into the path
-        size_t left_idx  = intersection_first.line_idx;
-        size_t right_idx = intersection_first.line_idx + 1 == boundaries[intersection_first.border_idx].points.size() ? 0 : intersection_first.line_idx + 1;
-        // Offset of the polygon's point using get_middle_point_offset is used to simplify the calculation of intersection between the
-        // boundary and the travel. The appended point is translated in the direction of inward normal. This translation ensures that the
-        // appended point will be inside the polygon and not on the polygon border.
-        result.push_back({get_middle_point_offset(boundaries[intersection_first.border_idx], left_idx, right_idx, intersection_first.point, coord_t(SCALED_EPSILON)), int(intersection_first.border_idx)});
-
-        // Check if intersection line also exit the boundary polygon
-        if (it_second_r != it_last_item) {
-            // Transform reverse iterator to forward
-            auto it_second = it_second_r.base() - 1;
-            // The exit point from the boundary polygon
-            const Intersection &intersection_second = *it_second;
-            Direction           shortest_direction  = get_shortest_direction(boundary, intersection_first, intersection_second,
-                                                                  boundary.boundaries_params[intersection_first.border_idx].back());
-            // Append the path around the border into the path
-            if (shortest_direction == Direction::Forward)
-                for (int line_idx = int(intersection_first.line_idx); line_idx != int(intersection_second.line_idx);
-                    line_idx      = line_idx + 1 < int(boundaries[intersection_first.border_idx].size()) ? line_idx + 1 : 0)
-                    result.push_back({get_polygon_vertex_offset(boundaries[intersection_first.border_idx],
-                                                                (line_idx + 1 == int(boundaries[intersection_first.border_idx].points.size())) ? 0 : (line_idx + 1), coord_t(SCALED_EPSILON)), int(intersection_first.border_idx)});
-            else
-                for (int line_idx = int(intersection_first.line_idx); line_idx != int(intersection_second.line_idx);
-                    line_idx      = line_idx - 1 >= 0 ? line_idx - 1 : int(boundaries[intersection_first.border_idx].size()) - 1)
-                    result.push_back({get_polygon_vertex_offset(boundaries[intersection_second.border_idx], line_idx + 0, coord_t(SCALED_EPSILON)), int(intersection_first.border_idx)});
-
-            // Append the farthest intersection into the path
-            left_idx  = intersection_second.line_idx;
-            right_idx = (intersection_second.line_idx >= (boundaries[intersection_second.border_idx].points.size() - 1)) ? 0 : (intersection_second.line_idx + 1);
-            result.push_back({get_middle_point_offset(boundaries[intersection_second.border_idx], left_idx, right_idx, intersection_second.point, coord_t(SCALED_EPSILON)), int(intersection_second.border_idx)});
-            // Skip intersections in between
-            it_first = it_second;
-        }
-    }
-
-    result.push_back({end, -1});
-
-#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
-    {
-        static int iRun = 0;
-        export_travel_to_svg(boundaries, Line(start, end), result, intersections,
-                             debug_out_path("AvoidCrossingPerimetersInner-initial-%d.svg", iRun++));
-    }
-#endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
-
-    if (! intersections.empty())
-        result = simplify_travel(boundary, result);
-
-#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
-    {
-        static int iRun = 0;
-        export_travel_to_svg(boundaries, Line(start, end), result, intersections,
-                             debug_out_path("AvoidCrossingPerimetersInner-final-%d.svg", iRun++));
-    }
-#endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
-
-    append(result_out, std::move(result));
-    return intersections.size();
-}
-
-static std::vector<TravelPoint> simplify_travel_heuristics(const AvoidCrossingPerimeters::Boundary &boundary,
-                                                           const std::vector<TravelPoint> &travel)
-{
-    std::vector<TravelPoint>  simplified_path;
-    std::vector<Intersection> intersections;
-    AllIntersectionsVisitor   visitor(boundary.grid, intersections);
-    simplified_path.reserve(travel.size());
-    simplified_path.emplace_back(travel.front());
-    for (size_t point_idx = 1; point_idx < travel.size(); ++point_idx) {
-        // Skip all indexes on the same polygon
-        while (point_idx < travel.size() && travel[point_idx - 1].border_idx == travel[point_idx].border_idx) {
-            simplified_path.emplace_back(travel[point_idx]);
-            point_idx++;
-        }
-
-        if (point_idx < travel.size()) {
-            const TravelPoint       &current                 = travel[point_idx - 1];
-            const TravelPoint       &next                    = travel[point_idx];
-            TravelPoint              new_next                = next;
-            size_t                   new_point_idx           = point_idx;
-            double                   path_length             = (next.point - current.point).cast<double>().norm();
-            double                   new_path_shorter_by     = 0.;
-            size_t                   border_idx_change_count = 0;
-            std::vector<TravelPoint> shortcut;
-            for (size_t point_idx_2 = point_idx + 1; point_idx_2 < travel.size(); ++point_idx_2) {
-                const TravelPoint &possible_new_next = travel[point_idx_2];
-                if (travel[point_idx_2 - 1].border_idx != travel[point_idx_2].border_idx)
-                    border_idx_change_count++;
-
-                if (border_idx_change_count >= 2)
-                    break;
-
-                path_length += (possible_new_next.point - travel[point_idx_2 - 1].point).cast<double>().norm();
-                double shortcut_length = (possible_new_next.point - current.point).cast<double>().norm();
-                if ((path_length - shortcut_length) <= scale_(10.0))
-                    continue;
-
-                intersections.clear();
-                visitor.reset();
-                visitor.travel_line.a       = current.point;
-                visitor.travel_line.b       = possible_new_next.point;
-                boundary.grid.visit_cells_intersecting_line(visitor.travel_line.a, visitor.travel_line.b, visitor);
-                if (!intersections.empty()) {
-                    Vec2d dir = (visitor.travel_line.b - visitor.travel_line.a).cast<double>();
-                    std::sort(intersections.begin(), intersections.end(), [dir](const auto &l, const auto &r) { return (r.point - l.point).template cast<double>().dot(dir) > 0.; });
-                    size_t last_border_idx_count = 0;
-                    for (const Intersection &intersection : intersections)
-                        if (int(intersection.border_idx) == possible_new_next.border_idx)
-                            ++last_border_idx_count;
-
-                    if (last_border_idx_count > 0)
-                        continue;
-
-                    std::vector<TravelPoint> possible_shortcut;
-                    avoid_perimeters_inner(boundary, current.point, possible_new_next.point, possible_shortcut);
-                    double shortcut_travel = travel_length(possible_shortcut);
-                    if (path_length > shortcut_travel && path_length - shortcut_travel > new_path_shorter_by) {
-                        new_path_shorter_by = path_length - shortcut_travel;
-                        shortcut            = possible_shortcut;
-                        new_next            = possible_new_next;
-                        new_point_idx       = point_idx_2;
-                    }
-                }
-            }
-
-            if (!shortcut.empty()) {
-                assert(shortcut.size() >= 2);
-                simplified_path.insert(simplified_path.end(), shortcut.begin() + 1, shortcut.end() - 1);
-                point_idx = new_point_idx;
-            }
-
-            simplified_path.emplace_back(new_next);
-        }
-    }
-
-    return simplified_path;
-}
-
-// Called by AvoidCrossingPerimeters::travel_to()
-static size_t avoid_perimeters(const AvoidCrossingPerimeters::Boundary &boundary,
-                               const Point              &start,
-                               const Point              &end,
-                               Polyline                 &result_out)
-{
-    // Travel line is completely or partially inside the bounding box.
-    std::vector<TravelPoint> path;
-    size_t num_intersections = avoid_perimeters_inner(boundary, start, end, path);
-    if (num_intersections) {
-        path = simplify_travel_heuristics(boundary, path);
-        std::reverse(path.begin(), path.end());
-        path = simplify_travel_heuristics(boundary, path);
-        std::reverse(path.begin(), path.end());
-    }
-
-    result_out = to_polyline(path);
-
-#ifdef AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
-    {
-        static int iRun = 0;
-        export_travel_to_svg(boundaries, Line(start, end), path, {}, debug_out_path("AvoidCrossingPerimeters-final-%d.svg", iRun ++));
-    }
-#endif /* AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT */
-
-    return num_intersections;
-}
-
-// Plan travel, which avoids perimeter crossings by following the boundaries of the layer.
-Polyline AvoidCrossingPerimeters::travel_to(const GCodeGenerator &gcodegen, const Point &point, bool *could_be_wipe_disabled)
-{
-    // If use_external, then perform the path planning in the world coordinate system (correcting for the gcodegen offset).
-    // Otherwise perform the path planning in the coordinate system of the active object.
-    bool     use_external  = m_use_external_mp || m_use_external_mp_once;
-    Point    scaled_origin = use_external ? Point::new_scale(gcodegen.origin()(0), gcodegen.origin()(1)) : Point(0, 0);
-    Point    start         = gcodegen.last_pos() + scaled_origin;
-    Point    end           = point + scaled_origin;
-    Polyline result_pl;
-    size_t   travel_intersection_count = 0;
-    Vec2d startf = start.cast<double>();
-    Vec2d endf   = end  .cast<double>();
-    // Trim the travel line by the bounding box.
-    if (Geometry::liang_barsky_line_clipping(startf, endf, (use_external ? m_external : m_internal).bbox)) {
-        // Travel line is completely or partially inside the bounding box.
-        //FIXME initialize m_boundaries / m_boundaries_external on demand?
-        travel_intersection_count = avoid_perimeters((use_external ? m_external : m_internal), startf.cast<coord_t>(), endf.cast<coord_t>(),
-                                                     result_pl);
-        result_pl.points.front()  = start;
-        result_pl.points.back()   = end;
-    } else {
-        // Travel line is completely outside the bounding box.
-        result_pl                 = {start, end};
-        travel_intersection_count = 0;
-    }
-
-    Line travel(start, end);
-    double max_detour_length scale_(gcodegen.config().avoid_crossing_perimeters_max_detour);
-    if (max_detour_length > 0 && (result_pl.length() - travel.length()) > max_detour_length)
-        result_pl = {start, end};
-
-    if (use_external) {
-        result_pl.translate(-scaled_origin);
-        *could_be_wipe_disabled = false;
-    } else
-        *could_be_wipe_disabled = !need_wipe(gcodegen, m_grid_lslice, travel, result_pl, travel_intersection_count);
-
-    return result_pl;
-}
-
-// called by AvoidCrossingPerimeters::init_layer()->get_boundary()/get_boundary_external()
-static std::pair<Polygons, Polygons> split_expolygon(const ExPolygons &ex_polygons)
-{
-    Polygons contours, holes;
-    contours.reserve(ex_polygons.size());
-    holes.reserve(std::accumulate(ex_polygons.begin(), ex_polygons.end(), size_t(0),
-                                  [](size_t sum, const ExPolygon &ex_poly) { return sum + ex_poly.holes.size(); }));
-    for (const ExPolygon &ex_poly : ex_polygons) {
-        contours.emplace_back(ex_poly.contour);
-        append(holes, ex_poly.holes);
-    }
-    return std::make_pair(std::move(contours), std::move(holes));
-}
-
-// called by AvoidCrossingPerimeters::init_layer()
-static ExPolygons get_boundary(const Layer &layer)
-{
-    const coord_t perimeter_spacing = get_perimeter_spacing(layer);
-    const coord_t perimeter_offset  = perimeter_spacing / 2;
-    size_t      polygons_count    = 0;
-    for (const LayerRegion *layer_region : layer.regions())
-        polygons_count += layer_region->slices.surfaces.size();
-
-    ExPolygons boundary;
-    boundary.reserve(polygons_count);
-    for (const LayerRegion *layer_region : layer.regions())
-        for (const Surface &surface : layer_region->slices.surfaces)
-            boundary.emplace_back(surface.expolygon);
-
-    boundary                      = union_ex(boundary);
-    ExPolygons perimeter_boundary = offset_ex(boundary, -perimeter_offset);
-    ExPolygons result_boundary;
-    if (perimeter_boundary.size() != boundary.size()) {
-        //FIXME ???
-        // If any part of the polygon is missing after shrinking, then for misisng parts are is used the boundary of the slice.
-        ExPolygons missing_perimeter_boundary = offset_ex(diff_ex(boundary,
-                                                                  offset_ex(perimeter_boundary, perimeter_offset + float(SCALED_EPSILON) / 2.f)),
-                                                          perimeter_offset + float(SCALED_EPSILON));
-        perimeter_boundary                    = offset_ex(perimeter_boundary, perimeter_offset);
-        append(perimeter_boundary, std::move(missing_perimeter_boundary));
-        // By calling intersection_ex some artifacts arose by previous operations are removed.
-        result_boundary = intersection_ex(offset_ex(perimeter_boundary, -perimeter_offset), boundary);
-    } else {
-        result_boundary = std::move(perimeter_boundary);
-    }
-
-    auto [contours, holes] = split_expolygon(boundary);
-    // Add an outer boundary to avoid crossing perimeters from supports
-    ExPolygons outer_boundary = union_ex(
-        diff(offset(Geometry::convex_hull(contours), 2 * perimeter_spacing), offset(contours, perimeter_spacing + perimeter_offset)));
-    result_boundary.insert(result_boundary.end(), outer_boundary.begin(), outer_boundary.end());
-    ExPolygons holes_boundary = offset_ex(holes, -perimeter_spacing);
-    result_boundary.insert(result_boundary.end(), holes_boundary.begin(), holes_boundary.end());
-    result_boundary = union_ex(result_boundary);
-
-    // Collect all top layers that will not be crossed.
-    polygons_count = 0;
-    for (const LayerRegion *layer_region : layer.regions())
-        for (const Surface &surface : layer_region->fill_surfaces.surfaces)
-            if (surface.is_top()) ++polygons_count;
-
-    if (polygons_count > 0) {
-        ExPolygons top_layer_polygons;
-        top_layer_polygons.reserve(polygons_count);
-        for (const LayerRegion *layer_region : layer.regions())
-            for (const Surface &surface : layer_region->fill_surfaces.surfaces)
-                if (surface.is_top()) top_layer_polygons.emplace_back(surface.expolygon);
-
-        top_layer_polygons = union_ex(top_layer_polygons);
-        return diff_ex(result_boundary, offset_ex(top_layer_polygons, -perimeter_offset));
-    }
-
-    return result_boundary;
-}
-
-// called by AvoidCrossingPerimeters::init_layer()
-static ExPolygons get_boundary_external(const Layer &layer)
-{
-    const coord_t perimeter_spacing = get_perimeter_spacing_external(layer);
-    const coord_t perimeter_offset  = perimeter_spacing / 2;
-    ExPolygons  boundary;
-    // Collect all polygons for all printed objects and their instances, which will be printed at the same time as passed "layer".
-    for (const PrintObject *object : layer.object()->print()->objects()) {
-        ExPolygons polygons_per_obj;
-        //FIXME with different layering, layers on other objects will not be found at this object's print_z.
-        // Search an overlap of layers?
-        if (const Layer* l = object->get_layer_at_printz(layer.print_z, EPSILON); l)
-            for (const LayerRegion *layer_region : l->regions())
-                for (const Surface &surface : layer_region->slices.surfaces)
-                    polygons_per_obj.emplace_back(surface.expolygon);
-
-        for (const PrintInstance &instance : object->instances()) {
-            size_t boundary_idx = boundary.size();
-            boundary.insert(boundary.end(), polygons_per_obj.begin(), polygons_per_obj.end());
-            for (; boundary_idx < boundary.size(); ++boundary_idx)
-                boundary[boundary_idx].translate(instance.shift);
-        }
-    }
-    boundary               = union_ex(boundary);
-    auto [contours, holes] = split_expolygon(boundary);
-    // Polygons in which is possible traveling without crossing perimeters of another object.
-    // A convex hull allows removing unnecessary detour caused by following the boundary of the object.
-    ExPolygons result_boundary =
-        diff_ex(offset(Geometry::convex_hull(contours), 2 * perimeter_spacing),offset(contours,  perimeter_spacing + perimeter_offset));
-    // All holes are extended for forcing travel around the outer perimeter of a hole when a hole is crossed.
-    append(result_boundary, diff_ex(offset(holes, perimeter_spacing), offset(holes, perimeter_offset)));
-    return union_ex(result_boundary);
-}
-
-void AvoidCrossingPerimeters::init_layer(const Layer &layer)
-{
-    m_internal.boundaries.clear();
-    m_external.boundaries.clear();
-
-    m_internal.boundaries = to_polygons(get_boundary(layer));
-    m_external.boundaries = to_polygons(get_boundary_external(layer));
-
-    BoundingBox bbox(get_extents(m_internal.boundaries));
-    bbox.offset(SCALED_EPSILON);
-    BoundingBox bbox_external = get_extents(m_external.boundaries);
-    bbox_external.offset(SCALED_EPSILON);
-    BoundingBox bbox_slice(get_extents(layer.lslices()));
-    bbox_slice.offset(SCALED_EPSILON);
-
-    m_internal.bbox = BoundingBoxf(bbox.min.cast<double>(), bbox.max.cast<double>());
-    m_external.bbox = BoundingBoxf(bbox_external.min.cast<double>(), bbox_external.max.cast<double>());
-
-    m_internal.grid.set_bbox(bbox);
-    //FIX1ME 1mm grid?
-    m_internal.grid.create(m_internal.boundaries, coord_t(scale_(1.)));
-    m_external.grid.set_bbox(bbox_external);
-    //FIX1ME 1mm grid?
-    m_external.grid.create(m_external.boundaries, coord_t(scale_(1.)));
-    m_grid_lslice.set_bbox(bbox_slice);
-    //FIX1ME 1mm grid?
-    m_grid_lslice.create(layer.lslices(), coord_t(scale_(1.)));
-
-    init_boundary_distances(&m_internal);
-    init_boundary_distances(&m_external);
-}
-#endif
 
 } // namespace Slic3r

@@ -2,44 +2,78 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "SeamPlacer.hpp"
 
-#include "tbb/parallel_for.h"
-#include "tbb/blocked_range.h"
-#include "tbb/parallel_reduce.h"
-#include <boost/log/trivial.hpp>
 #include <algorithm>
 #include <atomic>
 #include <queue>
 #include <random>
 #include <tuple>
 
+#include <boost/log/trivial.hpp>
+
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
+
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Color.hpp"
+#include "libslic3r/ContainerUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityVisitors.hpp"
 #include "libslic3r/Geometry/Curves.hpp"
 #include "libslic3r/KDTreeIndirect.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/ShortEdgeCollapse.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
 #include "libslic3r/TriangleSetSampling.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/Plugins/SeamPlacer/SeamCostModel.hpp"
 
 //#define DEBUG_FILES
 
 #ifdef DEBUG_FILES
 #include <boost/nowide/cstdio.hpp>
-#include <SVG.hpp>
+#include "libslic3r/SVG.hpp"
 #endif
+
+/* Retained native seam placement prepares model occlusion, gathers perimeter
+   candidates and scores or aligns them for the legacy G-code path. Visibility
+   uses the same optional test observer as the plugin seam model; disabled
+   visibility does not require permission.
+
+       SeamPlacer::init()
+       |-- compute_global_occlusion(): check permission before preparing enabled visibility
+       |   `-- raycast_visibility(): check permission before casting rays
+       |-- gather_seam_candidates(): collect perimeter points
+       `-- calculate_candidates_visibility(): score those points from the model
+*/
 
 namespace Slic3r {
 
 namespace SeamPlacerImpl {
+
+// Cast the unchanged hemisphere grid, or return unit visibility when disabled.
+// The optional observer checks permission before enabled raycasting begins.
+std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
+        const indexed_triangle_set &triangles, const TriangleSetSamples &samples,
+        size_t negative_volumes_start_index, bool deactivate);
+// Transform and sample the model, then compute occlusion. Enabled visibility
+// is checked before mesh preparation as well as at the raycasting entry.
+void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
+        std::function<void(void)> throw_if_canceled);
 
 std::map<std::pair<const ModelVolume*, const ModelInstance*>, TriangleMeshForSeam> cache_volume_to_bb;
 
@@ -133,12 +167,13 @@ Vec3f sample_power_cosine_hemisphere(const Vec2f &samples, float power) {
     return Vec3f(cos(term1) * term3, sin(term1) * term3, term2);
 }
 
-// raycast evrything and store the weight, or set everything to 1 if 'deactivate'
 std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
         const indexed_triangle_set &triangles,
         const TriangleSetSamples &samples,
         size_t negative_volumes_start_index,
         bool deactivate) {
+    if (!deactivate)
+        SeamCostModel::check_visibility_calculation("native");
     BOOST_LOG_TRIVIAL(debug)
     << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
             << " triangles: end";
@@ -446,16 +481,17 @@ struct GlobalModelInfo {
 ;
 //Extract perimeter polylines of the given layer
 PolylineWithEnds extract_perimeter_polylines(const Layer *layer, const SeamPosition configured_seam_preference,
-        std::vector<const LayerRegion*> &corresponding_regions_out) {
-    
+        std::vector<const LayerRegion*> &corresponding_regions_for_flow_out) {
 
     PolylineWithEnds polylines;
-    class PerimeterCopy : public ExtrusionVisitorConst {
+    class PerimeterCopy : public ExtrusionTreeConstVisitor<false> {
         PolylineWithEnds* polylines;
         std::vector<const LayerRegion*>& m_corresponding_regions_out;
         const LayerRegion* current_layer_region;
         SeamPosition configured_seam_preference;
-        PerimeterGeneratorType perimeter_type = PerimeterGeneratorType::Classic;
+        std::vector<bool> stack_is_in_loop;
+        std::vector<bool> stack_is_loop_ccw;
+        Point last_point_current_polyline;
     public:
         // set to true to resolve some issues. when overhangs cut a loop in two, it can fail to go to the right spot.
         bool also_overhangs = true; // false;
@@ -463,174 +499,112 @@ PolylineWithEnds extract_perimeter_polylines(const Layer *layer, const SeamPosit
         PerimeterCopy(std::vector<const LayerRegion*>& regions_out, PolylineWithEnds* polys, SeamPosition configured_seam)
             : m_corresponding_regions_out(regions_out), configured_seam_preference(configured_seam), polylines(polys) {
         }
-        virtual void default_use(const ExtrusionEntity& entity) {};
-        virtual void use(const ExtrusionPath &path) override {
-            if(path.attributes().no_seam) return;
-            if (
-                // path: first case: Arachne, second case: ThinWall/gapfill, third case: extra overhangs
-                (perimeter_type == PerimeterGeneratorType::Arachne && path.role() != ExtrusionRole::ThinWall && !path.role().is_overhang()) ||
-                (also_thin_walls && path.role().has(ERM_Thin)) ||
-                (also_overhangs && path.role().is_overhang())) {
-                //path.polygons_covered_by_width(*polygons, SCALED_EPSILON);
-                assert(m_corresponding_regions_out.size() == polylines->size());
-                //if path, start at one end. so only two points allowed.
-                polylines->emplace_back(path.polyline.to_polyline().points, true, true, PolylineWithEnd::PolyDir::BOTH);
-                assert(path.polyline.front() != path.polyline.back());
-                assert(path.polyline.size() > 1);
-                //while (m_corresponding_regions_out->size() < polylines->size()) {
-                    m_corresponding_regions_out.push_back(current_layer_region);
-                //}
+        void enter_node(const ExtrusionEntity &entity) override {
+            if (entity.is_loop()) {
+                stack_is_in_loop.push_back(true);
+                Polygon loop = polygon(entity);
+                bool is_ccw = loop.is_counter_clockwise();
+                stack_is_loop_ccw.push_back(is_ccw);
+            } else if (entity.is_continuous()) {
+                stack_is_in_loop.push_back(false);
+            } else {
+                stack_is_in_loop.push_back(false);
             }
         }
-        virtual void use(const ExtrusionPath3D &path3D) override {
-            this->use(*static_cast<const ExtrusionPath*>(&path3D));
-        }
-        virtual void use(const ExtrusionLoop& loop) override {
-            bool is_ccw = loop.polygon().is_counter_clockwise();
-            if ((configured_seam_preference == spAllRandom && !loop.paths.empty() && loop.paths.front().role().is_perimeter())
-                    || (also_thin_walls && loop.role() == ExtrusionRole::ThinWall)) {
-                Points pts;
-                loop.collect_points(pts);
-                pts.push_back(pts.front()); //polygon
-                assert(m_corresponding_regions_out.size() == polylines->size());
-                assert(pts.size() > 1);
-                polylines->emplace_back(std::move(pts), true, false, is_ccw ? PolylineWithEnd::PolyDir::CCW : PolylineWithEnd::PolyDir::CW);
-                m_corresponding_regions_out.push_back(current_layer_region);
-                return;
-            }else {
-                PolylineWithEnds polys;
-                size_t count_paths_collected = 0;
-                bool previous_collected = false;
-                bool current_collected = false;
-                for (const ExtrusionPath &path : loop.paths) {
-                    current_collected = false;
-                    if (path.role().is_external_perimeter()) {
-                        if (!path.role().is_overhang() || also_overhangs) {
-                            if (!path.attributes().no_seam) {
-                                if (!previous_collected) {
-                                    polys.emplace_back(false, false,
-                                                       is_ccw ? PolylineWithEnd::PolyDir::CCW :
-                                                                PolylineWithEnd::PolyDir::CW);
-                                } else if (!polys.back().empty() &&
-                                           polys.back().points.back() == path.polyline.front()) {
-                                    polys.back().points.pop_back();
-                                }
-                                path.collect_points(polys.back().points);
-                                assert(polys.back().size() > 1);
-                                current_collected = true;
-                                count_paths_collected++;
-                            } else {
-                                current_collected = previous_collected; // don't break the polyline, just skip the points.
-                            }
-                        }
-                    }
-                    //if (path.role() == ExtrusionRole::erThinWall && also_thin_walls) {
-                    //    path.collect_points(p); // TODO: 2.7: reactivate when it's possible to distinguish between thinwalltravel & thinextrusions
-                    // // currently, only looking for thinwall-only loop
-                    //}
-                    previous_collected = current_collected;
-                }
 
-                if (!polys.empty()) { // for random seam alignment, extract all perimeters
-                    if (count_paths_collected == loop.paths.size()) {
-                        assert(polys.size() == 1);
-                        assert(polys.front().first_point() ==  polys.front().last_point());
+        void leave_node(const ExtrusionEntity &entity) override {
+            if (stack_is_in_loop.back()) {
+                stack_is_loop_ccw.pop_back();
+            }
+            stack_is_in_loop.pop_back();
+        }
+
+        void visit_leaf(const ExtrusionEntity &path) override {
+            if (path.role().is_external_perimeter() || (also_thin_walls && path.role().has(ERM_Thin))) {
+                if (!path.role().is_overhang() || also_overhangs) {
+                    // if seam autorised
+                    if (auto property = path.get_property<ExtrusionPropertyLoopRole>();
+                        !property || (property->perimeter_role() & elrNoSeam) == 0) {
+                        if (polylines->empty() || last_point_current_polyline != path.first_point()) {
+                            polylines->emplace_back(true, true,
+                                                    !stack_is_in_loop.back() ?
+                                                        PolylineWithEnd::PolyDir::BOTH :
+                                                        (stack_is_loop_ccw.back() ? PolylineWithEnd::PolyDir::CCW :
+                                                                                    PolylineWithEnd::PolyDir::CW));
+                            m_corresponding_regions_out.push_back(current_layer_region);
+                        } else {
+                            polylines->back().points.pop_back();
+                        }
+                        path.collect_points(polylines->back().points);
+                        last_point_current_polyline = polylines->back().points.back();
+                        assert(polylines->back().size() > 1);
+                    } else {
+                        last_point_current_polyline = path.last_point();
                     }
-                    assert(m_corresponding_regions_out.size() == polylines->size());
-                    append(*polylines, std::move(polys));
-                    while (m_corresponding_regions_out.size() < polylines->size()) {
-                        m_corresponding_regions_out.push_back(current_layer_region);
+                    if (!polylines->empty() && polylines->back().front() == last_point_current_polyline) {
+                        polylines->back().endpoints.first = false;
+                        polylines->back().endpoints.second = false;
                     }
                 }
             }
-        }
-        virtual void use(const ExtrusionMultiPath& collection) override {
-            
-            if (perimeter_type == PerimeterGeneratorType::Arachne) {
-                for (size_t idx = 0; idx < collection.size(); idx++) {
-                    const ExtrusionPath &path = collection.paths[idx];
-                    assert(m_corresponding_regions_out.size() == polylines->size());
-                    polylines->emplace_back(path.polyline.to_polyline().points,
-                                            idx == 0 ? true : false,
-                                            idx + 1 < collection.size() ? false : true,
-                                            PolylineWithEnd::PolyDir::BOTH); // TODO: more points for arcs
-                    assert(path.polyline.front() != path.polyline.back());
-                    assert(path.polyline.size() > 1);
-                    m_corresponding_regions_out.push_back(current_layer_region);
-                }
-            }
-        }
-        virtual void use(const ExtrusionMultiPath3D& collection) override {
-            
-            if (perimeter_type == PerimeterGeneratorType::Arachne) {
-                for (size_t idx = 0; idx < collection.size(); idx++) {
-                    const ExtrusionPath3D &path = collection.paths[idx];
-                    assert(m_corresponding_regions_out.size() == polylines->size());
-                    polylines->emplace_back(path.polyline.to_polyline().points,
-                                            idx == 0 ? true : false,
-                                            idx + 1 < collection.size() ? false : true,
-                                            PolylineWithEnd::PolyDir::BOTH); // TODO: more points for arcs
-                    assert(path.polyline.front() != path.polyline.back());
-                    assert(path.polyline.size() > 1);
-                    m_corresponding_regions_out.push_back(current_layer_region);
-                }
-            }
-        }
-        virtual void use(const ExtrusionEntityCollection& collection) override {
-            for (const ExtrusionEntity* entity : collection.entities()) {
-                entity->visit(*this);
-            }
+            // TODO: it's possible that a thinwall/gapfill or arachne path has an endpoint link to somethign else.
+            // currently, it's not recovered, but it should.
         }
         void set_current_layer_region(const LayerRegion *set) {
             current_layer_region = set;
             assert(current_layer_region);
-            if (current_layer_region != nullptr) {
-                this->perimeter_type = current_layer_region->region().config().perimeter_generator.value;
-            }
         }
-    } visitor(corresponding_regions_out, &polylines, configured_seam_preference);
+    } visitor(corresponding_regions_for_flow_out, &polylines, configured_seam_preference);
 
-    for (const LayerRegion *layer_region : layer->regions()) {
-        for (const ExtrusionEntity *ex_entity : layer_region->perimeters()) {
-            visitor.set_current_layer_region(layer_region);
-            assert(!ex_entity->empty());
-            if (ex_entity->empty()) continue;
-            assert(ex_entity->is_collection()); //collection of inner, outer, and overhang perimeters
-            ex_entity->visit(visitor);
-            if (polylines.empty()) {
-                // maybe only thin walls?
-                visitor.also_thin_walls = true;
-                ex_entity->visit(visitor);
+    for (const LayerSliceIsland &layer_island : layer->islands()) {
+        for (const LayerRegionIsland &region_island : layer_island.regions_islands()) {
+            if(!region_island.has_extrusion(LayerRegionIsland::PERIMETERS)) continue;
+            for (const ExtrusionEntityUPtr &child : region_island.extrusion(LayerRegionIsland::PERIMETERS).children()) {
+                const ExtrusionEntity *ex_entity = child.get();
+                const LayerRegion *lregion = *region_island.regions().begin();
+                visitor.set_current_layer_region(lregion);
+                assert(!ex_entity->empty());
+                if (ex_entity->empty())
+                    continue;
+                assert(ex_entity->child_count() > 0); // collection of inner, outer, and overhang perimeters
+                visitor.traverse(*ex_entity);
                 if (polylines.empty()) {
-                    // can happen if the external is fully an overhang
-                    bool old = visitor.also_overhangs;
-                    visitor.also_overhangs = true;
-                    ex_entity->visit(visitor);
-                    visitor.also_overhangs = old;
+                    // maybe only thin walls?
+                    visitor.also_thin_walls = true;
+                    visitor.traverse(*ex_entity);
                     if (polylines.empty()) {
-                        // shouldn't happen
-                        assert(ex_entity->role() == ExtrusionRole::ThinWall || layer_region->region().config().perimeter_generator == PerimeterGeneratorType::Arachne); // no loops
-                        //ex_entity->visit(visitor);
-                        // what to do in this case?
-                        Points pts;
-                        ex_entity->collect_points(pts);
-                        assert(!pts.empty());
-                        bool is_loop = pts.front() == pts.back();
-                        assert(!is_loop);
-                        polylines.emplace_back(std::move(pts), true, !is_loop, PolylineWithEnd::PolyDir::BOTH);
-                        corresponding_regions_out.push_back(layer_region);
+                        // can happen if the external is fully an overhang
+                        bool old = visitor.also_overhangs;
+                        visitor.also_overhangs = true;
+                        visitor.traverse(*ex_entity);
+                        visitor.also_overhangs = old;
+                        if (polylines.empty()) {
+                            // shouldn't happen
+                            assert(ex_entity->role() == ExtrusionRole::ThinWall ||
+                                   lregion->region().config().perimeter_generator ==
+                                       PerimeterGeneratorType::Arachne); // no loops
+                            // ex_entity->visit(visitor);
+                            // what to do in this case?
+                            Points pts;
+                            ex_entity->collect_points(pts);
+                            assert(!pts.empty());
+                            bool is_loop = pts.front() == pts.back();
+                            assert(!is_loop);
+                            polylines.emplace_back(std::move(pts), true, !is_loop, PolylineWithEnd::PolyDir::BOTH);
+                            corresponding_regions_for_flow_out.push_back(lregion);
+                        }
                     }
+                    visitor.also_thin_walls = false;
                 }
-                visitor.also_thin_walls = false;
             }
         }
     }
     if (polylines.empty()) { // If there are no perimeter polylines/polygons for whatever reason (disabled perimeters .. ) insert dummy point
         // it is easier than checking everywhere if the layer is not emtpy, no seam will be placed to this layer anyway
         polylines.emplace_back(Points{ /*Point { 0, 0 }*/ }, true, true, PolylineWithEnd::PolyDir::BOTH);
-        corresponding_regions_out.push_back(nullptr);
+        corresponding_regions_for_flow_out.push_back(nullptr);
     }
-    assert(corresponding_regions_out.size() == polylines.size());
+    assert(corresponding_regions_for_flow_out.size() == polylines.size());
     return polylines;
 }
 
@@ -638,7 +612,7 @@ PolylineWithEnds extract_perimeter_polylines(const Layer *layer, const SeamPosit
 // Compute its type (Enfrocer,Blocker), angle, and position
 //each SeamCandidate also contains pointer to shared Perimeter structure representing the polyline
 // if Custom Seam modifiers are present, oversamples the polyline if necessary to better fit user intentions
-void process_perimeter_polylines(const PolylineWithEnd &orig_polyline, float z_coord, const LayerRegion *region,
+void process_perimeter_polylines(const PolylineWithEnd &orig_polyline, float z_coord, const LayerRegion *region_for_flow,
         const GlobalModelInfo &global_model_info, PrintObjectSeamData::LayerSeams &result) {
     if (orig_polyline.size() <= 1) {
         return;
@@ -650,11 +624,11 @@ void process_perimeter_polylines(const PolylineWithEnd &orig_polyline, float z_c
         polyline.reverse();
         assert(polyline.direction == PolylineWithEnd::PolyDir::CCW);
     }
-    float angle_arm_len = region != nullptr ? region->flow(FlowRole::frExternalPerimeter).nozzle_diameter() : 0.5f;
+    float angle_arm_len = region_for_flow != nullptr ? region_for_flow->flow(FlowRole::frExternalPerimeter).nozzle_diameter() : 0.5f;
 
     std::vector<float> lengths { };
     for (size_t point_idx = 0; point_idx < polyline.size() - 1; ++point_idx) {
-        lengths.push_back((unscale(polyline.points[point_idx]) - unscale(polyline.points[point_idx + 1])).norm());
+        lengths.push_back((unscale_p(polyline.points[point_idx]) - unscale_p(polyline.points[point_idx + 1])).norm());
     }
     std::vector<float> polyline_angles = calculate_polyline_angles_at_vertices(polyline, lengths, angle_arm_len);
 
@@ -663,13 +637,13 @@ void process_perimeter_polylines(const PolylineWithEnd &orig_polyline, float z_c
 
     std::queue<Vec3f> orig_polyline_points { };
     for (size_t index = 0; index < polyline.size(); ++index) {
-        Vec2f unscaled_p = unscale(polyline.points[index]).cast<float>();
+        Vec2f unscaled_p = unscale_p(polyline.points[index]).cast<float>();
         orig_polyline_points.emplace(unscaled_p.x(), unscaled_p.y(), z_coord);
     }
     std::queue<Vec3f> oversampled_points { };
     size_t orig_angle_index = 0;
     perimeter.start_index = result.points.size();
-    perimeter.flow_width = region != nullptr ? region->flow(FlowRole::frExternalPerimeter).width() : 0.0f;
+    perimeter.flow_width = region_for_flow != nullptr ? region_for_flow->flow(FlowRole::frExternalPerimeter).width() : 0.0f;
     bool some_point_enforced = false;
     while (!orig_polyline_points.empty() || !oversampled_points.empty()) {
         EnforcedBlockedSeamPoint type = EnforcedBlockedSeamPoint::Neutral;
@@ -705,7 +679,7 @@ void process_perimeter_polylines(const PolylineWithEnd &orig_polyline, float z_c
 
         if (orig_point && !orig_polyline_points.empty()) {
             Vec3f pos_of_next = orig_polyline_points.front();
-            Line  line(scaled(Vec2f(position.head<2>())), scaled(Vec2f(pos_of_next.head<2>())));
+            Line  line(scale_p(Vec2f(position.head<2>())), scale_p(Vec2f(pos_of_next.head<2>())));
             float distance_to_next = (position - pos_of_next).norm();
             if (global_model_info.is_enforced( (position + pos_of_next) / 2, distance_to_next / 2)) {
                 Vec3f vec_to_next = (pos_of_next - position).normalized();
@@ -830,9 +804,14 @@ std::pair<size_t, size_t> find_previous_and_next_perimeter_point(const std::vect
     return {size_t(prev),size_t(next)};
 }
 
-// Computes all global model info - transforms object, performs raycasting
 void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
         std::function<void(void)> throw_if_canceled) {
+    const ConfigOption *visibility_option = po->config().option("seam_visibility");
+    const bool has_seam_visibility = visibility_option != nullptr && visibility_option->is_enabled() &&
+        visibility_option->type() == coBool && visibility_option->get_bool() &&
+        po->config().seam_position.value == SeamPosition::spCost;
+    if (has_seam_visibility)
+        SeamCostModel::check_visibility_calculation("native");
     BOOST_LOG_TRIVIAL(debug)
     << "SeamPlacer: gather occlusion meshes: start";
     auto obj_transform = po->trafo_centered();
@@ -906,7 +885,6 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
     throw_if_canceled();
     BOOST_LOG_TRIVIAL(debug)
     << "SeamPlacer: build AABB tree: end";
-    bool has_seam_visibility = po->config().seam_visibility.value && po->config().seam_position.value == SeamPosition::spCost;
     result.mesh_samples_visibility = raycast_visibility(raycasting_tree, triangle_set, result.mesh_samples,
             negative_volumes_start_index, !has_seam_visibility);
     throw_if_canceled();
@@ -924,12 +902,14 @@ void gather_enforcers_blockers(GlobalModelInfo &result, const PrintObject *po) {
     for (const ModelVolume *mv : po->model_object()->volumes) {
         if (mv->is_seam_painted()) {
             auto model_transformation = obj_transform * mv->get_matrix();
+            const FacetsAnnotation *seam_facets = mv->facets_annotation("builtin:seam");
+            assert(seam_facets != nullptr);
 
-            indexed_triangle_set enforcers = mv->seam_facets.get_facets(*mv, EnforcerBlockerType::ENFORCER);
+            indexed_triangle_set enforcers = seam_facets->get_facets(*mv, EnforcerBlockerType::ENFORCER);
             its_transform(enforcers, model_transformation);
             its_merge(result.enforcers, enforcers);
 
-            indexed_triangle_set blockers = mv->seam_facets.get_facets(*mv, EnforcerBlockerType::BLOCKER);
+            indexed_triangle_set blockers = seam_facets->get_facets(*mv, EnforcerBlockerType::BLOCKER);
             its_transform(blockers, model_transformation);
             its_merge(result.blockers, blockers);
         }
@@ -942,6 +922,17 @@ void gather_enforcers_blockers(GlobalModelInfo &result, const PrintObject *po) {
 
     BOOST_LOG_TRIVIAL(debug)
     << "SeamPlacer: build AABB trees for raycasting enforcers/blockers: end";
+}
+
+/* Read one plugin-owned percentage from the object configuration. The native
+   seam path can still be reached by legacy callers, so a missing or disabled
+   plugin option must retain the old built-in default. */
+double config_percent_or_default(const PrintObject &object, const char *key, double fallback)
+{
+    const ConfigOption *option = object.config().option(key);
+    if (option == nullptr || !option->is_enabled() || option->type() != coPercent)
+        return fallback;
+    return option->get_effective_value(1.0);
 }
 
 struct SeamComparator {
@@ -960,10 +951,12 @@ struct SeamComparator {
         } else if (setup == spAligned || setup == spExtremlyAligned) {
             angle_importance = SeamPlacer::angle_importance_aligned;
         } else {
-            travel_importance = (float)po.config().seam_travel_cost.get_abs_value(1.f);
-            angle_importance = (float)po.config().seam_angle_cost.get_abs_value(1.f);
+            travel_importance = (float)config_percent_or_default(po, "seam_travel_cost", 1.0);
+            angle_importance = (float)config_percent_or_default(po, "seam_angle_cost", 0.6);
         }
-        visibility_importance = (po.config().seam_visibility.value &&
+        const ConfigOption *visibility_option = po.config().option("seam_visibility");
+        visibility_importance = (visibility_option != nullptr && visibility_option->is_enabled() &&
+                                 visibility_option->type() == coBool && visibility_option->get_bool() &&
                                  po.config().seam_position.value == SeamPosition::spCost) ?
                                     1.f :
                                     0.f;
@@ -1099,7 +1092,7 @@ void debug_export_points(const std::vector<PrintObjectSeamData::LayerSeams> &lay
             Vec3i32 color = value_to_rgbi(-PI, PI, point.local_ccw_angle);
             std::string fill = "rgb(" + std::to_string(color.x()) + "," + std::to_string(color.y()) + ","
                     + std::to_string(color.z()) + ")";
-            angles_svg.draw(scaled(Vec2f(point.position.head<2>())), fill);
+            angles_svg.draw(scale_p(Vec2f(point.position.head<2>())), fill);
             min_vis = std::min(min_vis, point.visibility);
             max_vis = std::max(max_vis, point.visibility);
 
@@ -1122,21 +1115,21 @@ void debug_export_points(const std::vector<PrintObjectSeamData::LayerSeams> &lay
             Vec3i32 color = value_to_rgbi(min_vis, max_vis, point.visibility);
             std::string visibility_fill = "rgb(" + std::to_string(color.x()) + "," + std::to_string(color.y()) + ","
                     + std::to_string(color.z()) + ")";
-            visibility_svg.draw(scaled(Vec2f(point.position.head<2>())), visibility_fill);
+            visibility_svg.draw(scale_p(Vec2f(point.position.head<2>())), visibility_fill);
 
             Vec3i32 weight_color = value_to_rgbi(min_weight, max_weight,
                     -compute_angle_penalty(point.local_ccw_angle));
             std::string weight_fill = "rgb(" + std::to_string(weight_color.x()) + "," + std::to_string(weight_color.y())
                     + ","
                     + std::to_string(weight_color.z()) + ")";
-            weight_svg.draw(scaled(Vec2f(point.position.head<2>())), weight_fill);
+            weight_svg.draw(scale_p(Vec2f(point.position.head<2>())), weight_fill);
 
             Vec3i32 overhang_color = value_to_rgbi(-0.5, 0.5, std::clamp(point.overhang, -0.5f, 0.5f));
             std::string overhang_fill = "rgb(" + std::to_string(overhang_color.x()) + ","
                     + std::to_string(overhang_color.y())
                     + ","
                     + std::to_string(overhang_color.z()) + ")";
-            overhangs_svg.draw(scaled(Vec2f(point.position.head<2>())), overhang_fill);
+            overhangs_svg.draw(scale_p(Vec2f(point.position.head<2>())), overhang_fill);
         }
     }
 }
@@ -1253,14 +1246,14 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
                 //for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
                 for (size_t layer_idx = next_layer_idx++; layer_idx < po->layers().size(); layer_idx = next_layer_idx++) {
                     PrintObjectSeamData::LayerSeams &layer_seams = seam_data.layers[layer_idx];
-                    const Layer *layer = po->get_layer(layer_idx);
-                    auto unscaled_z = layer->slice_z;
-                    std::vector<const LayerRegion*> regions;
+                    const Layer &layer = po->layer(layer_idx);
+                    double unscaled_z = layer.slice_z;
+                    std::vector<const LayerRegion*> regions_for_flow;
                     //NOTE corresponding region ptr may be null, if the layer has zero perimeters
-                    PolylineWithEnds polygons_and_lines = extract_perimeter_polylines(layer, configured_seam_preference, regions);
+                    PolylineWithEnds polygons_and_lines = extract_perimeter_polylines(&layer, configured_seam_preference, regions_for_flow);
                     for (size_t poly_index = 0; poly_index < polygons_and_lines.size(); ++poly_index) {
                         process_perimeter_polylines(polygons_and_lines[poly_index], unscaled_z,
-                                regions[poly_index], global_model_info, layer_seams);
+                                regions_for_flow[poly_index], global_model_info, layer_seams);
                     }
                     auto functor = SeamCandidateCoordinateFunctor { layer_seams.points };
                     seam_data.layers[layer_idx].points_tree =
@@ -1296,19 +1289,22 @@ void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po) 
             [po, &layers](tbb::blocked_range<size_t> r) {
                 std::unique_ptr<PerimeterDistancer> prev_layer_distancer;
                 if (r.begin() > 0) { // previous layer exists
-                    prev_layer_distancer = std::make_unique<PerimeterDistancer>(to_unscaled_linesf(po->layers()[r.begin() - 1]->lslices()));
+                    prev_layer_distancer = std::make_unique<PerimeterDistancer>(to_unscaled_linesf(po->layer(r.begin() - 1).lslices()));
                 }
 
                 for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
-                    size_t regions_with_perimeter = 0;
-                    for (const LayerRegion *region : po->layers()[layer_idx]->regions()) {
-                        if (region->perimeters().size() > 0) {
-                            regions_with_perimeter++;
+                    size_t islands_with_perimeter = 0;
+                    for (const LayerSliceIsland &layer_island_ptr : po->layer(layer_idx).islands()) {
+                        for (const LayerRegionIsland &region_island_ptr : layer_island_ptr.regions_islands()) {
+                            if (region_island_ptr.has_extrusion(LayerRegionIsland::PERIMETERS) &&
+                                region_island_ptr.extrusion(LayerRegionIsland::PERIMETERS).child_count() > 0) {
+                                islands_with_perimeter++;
+                            }
                         }
-                    };
-                    bool should_compute_layer_embedding = regions_with_perimeter > 1;
+                    }
+                    bool should_compute_layer_embedding = islands_with_perimeter > 1;
                     std::unique_ptr<PerimeterDistancer> current_layer_distancer        = std::make_unique<PerimeterDistancer>(
-                        to_unscaled_linesf(po->layers()[layer_idx]->lslices()));
+                        to_unscaled_linesf(po->layer(layer_idx).lslices()));
 
                     for (SeamCandidate &perimeter_point : layers[layer_idx].points) {
                         Vec2f point = Vec2f { perimeter_point.position.head<2>() };
@@ -1317,7 +1313,7 @@ void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po) 
                                     // Seams: overhangs: don't remove overhang_angle_threshold, it seems to create artifacts. supermerill/SuperSlicer#4217
                                     // + 0.6f * perimeter_point.perimeter.flow_width
                                     // - tan(SeamPlacer::overhang_angle_threshold)
-                                    //         * po->layers()[layer_idx]->height;
+                                    //         * po->layers()[layer_idx].height;
                             perimeter_point.overhang =
                                     perimeter_point.overhang < 0.0f ? 0.0f : perimeter_point.overhang;
                         }
@@ -1443,7 +1439,7 @@ std::vector<std::pair<size_t, size_t>> SeamPlacer::find_seam_string(const PrintO
                 layers[start_seam.first].points[start_seam.second].perimeter.flow_width;
         Vec3f prev_position = layers[prev_point_index.first].points[prev_point_index.second].position;
         Vec3f projected_position = prev_position;
-        projected_position.z() = float(po->get_layer(next_layer)->slice_z);
+        projected_position.z() = float(po->layer(next_layer).slice_z);
 
         std::optional<std::pair<size_t, size_t>> maybe_next_seam = find_next_seam_in_layer(layers, projected_position,
                 next_layer,
@@ -1558,11 +1554,11 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
                 double nearest_sqr_dist = std::numeric_limits<double>::max();
                 for (const Perimeter* lower_peri : layer2seams[current_layer_idx - 1]) {
                     //old point
-                    Point lower_pt{ scale_t(lower_peri->final_seam_position.x()), scale_t(lower_peri->final_seam_position.y()) };
+                    Point lower_pt{ scale_i(lower_peri->final_seam_position.x()), scale_i(lower_peri->final_seam_position.y()) };
                     //for each segment
                     for (int i = perimeter.start_index; i < perimeter.end_index-1; i++) {
-                        Point pt = lower_pt.projection_onto(Point{scale_t(points[i].position.x()), scale_t(points[i].position.y())},
-                                                            Point{scale_t(points[i + 1].position.x()), scale_t(points[i + 1].position.y())});
+                        Point pt = lower_pt.projection_onto(Point{scale_i(points[i].position.x()), scale_i(points[i].position.y())},
+                                                            Point{scale_i(points[i + 1].position.x()), scale_i(points[i + 1].position.y())});
                         double dist_sqr = pt.distance_to_square(lower_pt);
                         if (dist_sqr < nearest_sqr_dist) {
                             nearest_sqr_dist = dist_sqr;
@@ -1574,8 +1570,8 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
                     }
                     //test last segment
                     {
-                        Point pt = lower_pt.projection_onto(Point{scale_t(points[perimeter.end_index - 1].position.x()), scale_t(points[perimeter.end_index - 1].position.y())},
-                                                            Point{scale_t(points[perimeter.start_index].position.x()), scale_t(points[perimeter.start_index].position.y())} );
+                        Point pt = lower_pt.projection_onto(Point{scale_i(points[perimeter.end_index - 1].position.x()), scale_i(points[perimeter.end_index - 1].position.y())},
+                                                            Point{scale_i(points[perimeter.start_index].position.x()), scale_i(points[perimeter.start_index].position.y())} );
                         double dist_sqr = pt.distance_to_square(lower_pt);
                         if (dist_sqr < nearest_sqr_dist) {
                             nearest_sqr_dist = dist_sqr;
@@ -1715,7 +1711,7 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
 
 #ifdef DEBUG_FILES
             auto randf = []() {
-                return float(safe_rand()) / float(RAND_MAX);
+                return float(safe_rand_unit());
             };
             Vec3f color { randf(), randf(), randf() };
             for (size_t i = 0; i < seam_string.size(); ++i) {
@@ -1752,7 +1748,7 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
     this->external_perimeters_first = print.default_region_config().external_perimeters_first;
 
     for (size_t obj_idx = 0; obj_idx < print.objects().size(); ++ obj_idx) {
-        const PrintObject *po = print.objects()[obj_idx];
+        const PrintObject *po = &print.objects()[obj_idx];
         print.set_status(int((obj_idx * 100) / print.objects().size()),
                          ("Computing seam visibility areas: object %s / %s"),
                          {std::to_string(obj_idx + 1), std::to_string(print.objects().size())},
@@ -1827,7 +1823,7 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
     }
 }
 
-static constexpr float MINIMAL_POLYGON_SIDE = scaled<float>(0.2f);
+static constexpr float MINIMAL_POLYGON_SIDE = scale_d(0.2f);
 std::tuple<bool,std::optional<Vec3f>> get_seam_from_modifier(const Layer& layer, const ExtrusionLoop& loop, const uint16_t print_object_instance_idx, const Point& last_po, const PrintObject* po) {
 
     bool has_custom_seam_modifier = false;
@@ -1867,21 +1863,110 @@ std::tuple<bool,std::optional<Vec3f>> get_seam_from_modifier(const Layer& layer,
                     seam_mesh->mesh.transform(model_volume->get_transformation().get_matrix());
                     seam_mesh->mesh.transform(model_instance->get_matrix());
                     seam_mesh->bb_volume = seam_mesh->mesh.bounding_box();
+                    // if cylinder & rotated, then the bb isn't enough.
+                    if (model_volume->type() == ModelVolumeType::SEAM_POSITION_INSIDE ||
+                        (model_volume->type() == ModelVolumeType::SEAM_POSITION_CENTER_Z &&
+                         (model_volume->get_rotation().x() != 0 || model_volume->get_rotation().y() != 0 ||
+                          seam_mesh->bb_volume.size().x() != seam_mesh->bb_volume.size().y()))) {
+                        MeshSlicingParams slicing_params;
+                        // get zs
+                        seam_mesh->zs.clear();
+                        for (const Layer &layer : po->layers()) {
+                            seam_mesh->zs.push_back(float(layer.unscaled_print_z()));
+                        }
+                        std::vector<Polygons> layers = slice_mesh(seam_mesh->mesh.its, seam_mesh->zs, slicing_params);
+                        assert(seam_mesh->zs.size() == layers.size());
+                        for (Polygons &polygons : layers) {
+                            if (polygons.empty()) {
+                                seam_mesh->layers_bb.emplace_back();
+                                if (model_volume->type() == ModelVolumeType::SEAM_POSITION_INSIDE) {
+                                    seam_mesh->layers_contour.emplace_back();
+                                }
+                            } else {
+                                assert(polygons.size() == 1);
+                                seam_mesh->layers_bb.push_back(get_extents(polygons));
+                                if (model_volume->type() == ModelVolumeType::SEAM_POSITION_INSIDE) {
+                                    assert(polygons.size() <= 1); // currently, it only support convex simple shape
+                                                                  // (not becasue it's hard, just very inneficient)
+                                    seam_mesh->layers_contour.push_back(polygons.empty() ? Polygon{} :
+                                                                                           polygons.front());
+                                }
+                            }
+                        }
+                        assert(seam_mesh->zs.size() == seam_mesh->layers_bb.size());
+                        assert(model_volume->type() != ModelVolumeType::SEAM_POSITION_INSIDE ||
+                               seam_mesh->zs.size() == seam_mesh->layers_contour.size());
+                    }
                 }
 
                 double test_lambda_z = 0;
                 Vec3d center_pos = (seam_mesh->bb_volume.min + seam_mesh->bb_volume.max) / 2;
                 double sphere_radius = std::min(seam_mesh->bb_volume.size().x() / 2, seam_mesh->bb_volume.size().y() / 2);
                 if (model_volume->type() == ModelVolumeType::SEAM_POSITION_CENTER) {
-                    test_lambda_z = std::abs(layer.print_z - center_pos.z());
+                    test_lambda_z = std::abs(layer.unscaled_print_z() - center_pos.z());
                 } else if (model_volume->type() == ModelVolumeType::SEAM_POSITION_CENTER_Z) {
                     double min_z = seam_mesh->bb_volume.min.z();
                     double max_z = seam_mesh->bb_volume.max.z();
                     assert(min_z < max_z);
-                    if (layer.print_z + EPSILON < min_z || layer.print_z > max_z + EPSILON) {
+                    if (layer.unscaled_print_z() + EPSILON < min_z || layer.unscaled_print_z() > max_z + EPSILON || seam_mesh->layers_bb.empty()) {
                         // out of z, don't take it into account
                         continue;
                     }
+                    // use slices to get the real center_pos
+                    // find nearest z
+                    size_t lidx = 0;
+                    for (; lidx < seam_mesh->layers_bb.size() && seam_mesh->zs[lidx] + EPSILON < layer.unscaled_print_z() ; ++lidx) {}
+                    if (!seam_mesh->layers_bb[lidx].empty()) {
+                        // set it
+                        Point pt = (seam_mesh->layers_bb[lidx].min + seam_mesh->layers_bb[lidx].max) / 2;
+                        center_pos.x() = unscaled(pt.x());
+                        center_pos.y() = unscaled(pt.y());
+                        sphere_radius = std::min(unscaled(seam_mesh->layers_bb[lidx].size().x()) / 2, unscaled(seam_mesh->layers_bb[lidx].size().y()) / 2);
+                    }
+                } else if(model_volume->type() == ModelVolumeType::SEAM_POSITION_INSIDE && !loop.paths().empty()) {
+                    double min_z = seam_mesh->bb_volume.min.z();
+                    double max_z = seam_mesh->bb_volume.max.z();
+                    if (layer.unscaled_print_z() + EPSILON < min_z || layer.unscaled_print_z() > max_z + EPSILON || seam_mesh->layers_contour.empty()) {
+                        // out of z, don't take it into account
+                        continue;
+                    }
+                    //get layer idx
+                    size_t lidx = 0;
+                    for (; lidx < seam_mesh->layers_contour.size() && seam_mesh->zs[lidx] + EPSILON < layer.unscaled_print_z() ; ++lidx) {}
+                    // TODO Grid optimisation
+                    Polyline loop_polyline = loop.as_polyline().to_polyline(scale_i(loop.paths().front().width()));
+                    //move the object's polyline to its plater position.
+                    loop_polyline.translate(po->instances()[print_object_instance_idx].shift);
+                    //first, check if cross bb
+                    if (!seam_mesh->layers_bb[lidx].cross(loop_polyline)) {
+                        //out of it, ignore this SEAM_POSITION_INSIDE
+                        continue;
+                    }
+                    //now check both polygons
+                        
+                    // get section of polyline inside the shape
+                    Polylines results = intersection_pl(loop_polyline, seam_mesh->layers_contour[lidx]);
+                    if (results.empty()) {
+                        //out of it, ignore this SEAM_POSITION_INSIDE
+                        continue;
+                    }
+                    // if multiple: use largest
+                    size_t best_polyline_idx = 0;
+                    distf_t best_length = results.size() == 1 ? 0 : results[0].length();
+                    for (size_t i = 1; i < results.size(); i++) {
+                        distf_t length = results[i].length();
+                        if (length > best_length) {
+                            best_polyline_idx = i;
+                            best_length = length;
+                        }
+                    }
+                    Polyline &seam_polyline = results[best_polyline_idx];
+
+                    // get center of polyline to use as attractor
+                    seam_polyline.clip_end(best_length/2);
+                    center_pos.x() = unscaled(seam_polyline.back().x());
+                    center_pos.y() = unscaled(seam_polyline.back().y());
+                    
                 }
                 // remove shift, as we used the transform. that way, we have a correct z vs the layer height, and same for the x and y vs polygon.
                 center_pos.x() -= unscaled(po->instances()[print_object_instance_idx].shift.x());
@@ -1889,7 +1974,7 @@ std::tuple<bool,std::optional<Vec3f>> get_seam_from_modifier(const Layer& layer,
 
                 Point xy_lambda = Point::new_scale(center_pos.x(), center_pos.y());
                 Point nearest = polygon.point_projection(xy_lambda).first;
-                Vec3d polygon_3dpoint{ unscaled(nearest.x()), unscaled(nearest.y()), (double)layer.print_z };
+                Vec3d polygon_3dpoint{ unscaled(nearest.x()), unscaled(nearest.y()), layer.unscaled_print_z() };
                 double test_lambda_dist = (polygon_3dpoint - center_pos).norm();
                 max_lambda_radius = std::max(max_lambda_radius, sphere_radius);
 
@@ -1922,8 +2007,8 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
         const Point &last_pos) const {
     using namespace SeamPlacerImpl;
     const PrintObject *po = layer->object();
-    // Must not be called with supprot layer.
-    assert(dynamic_cast<const SupportLayer*>(layer) == nullptr);
+    // Must not be called with support auxiliary layers.
+    assert(layer->get_property<LayerSupportProperty>() == nullptr);
     // Object layer IDs are incremented by the number of raft layers.
     assert(layer->id() >= po->slicing_parameters().raft_layers());
     const size_t layer_index = layer->id() - po->slicing_parameters().raft_layers();
@@ -1932,11 +2017,11 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
     //FIXME?: not working on arcs
     auto get_next_loop_point = [&loop](ExtrusionLoop::ClosestPathPoint current) {
         current.segment_idx += 1;
-        if (current.segment_idx >= loop.paths[current.path_idx].polyline.size()) {
-            current.path_idx = next_idx_modulo(current.path_idx, loop.paths.size());
+        if (current.segment_idx >= loop.paths()[current.path_idx].polyline().size()) {
+            current.path_idx = next_idx_modulo(current.path_idx, loop.paths().size());
             current.segment_idx = 0;
         }
-        current.foot_pt = loop.paths[current.path_idx].polyline.get_point(current.segment_idx);
+        current.foot_pt = loop.paths()[current.path_idx].polyline().get_point(current.segment_idx);
         return current;
     };
 
@@ -1949,12 +2034,12 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
     size_t closest_perimeter_point_index = 0;
     { // local space for the closest_perimeter_point_index
         Perimeter *closest_perimeter = nullptr;
-        ExtrusionLoop::ClosestPathPoint closest_point{0,0,loop.paths[0].polyline.front()};
-        size_t points_count = std::accumulate(loop.paths.begin(), loop.paths.end(), 0, [](size_t acc,const ExtrusionPath& p) {
-           return acc + p.polyline.size();
+        ExtrusionLoop::ClosestPathPoint closest_point{0,0,loop.paths()[0].polyline().front()};
+        size_t points_count = std::accumulate(loop.paths().begin(), loop.paths().end(), 0, [](size_t acc,const ExtrusionPath& p) {
+           return acc + p.polyline().size();
         });
         for (size_t i = 0; i < points_count; ++i) {
-            Vec2f unscaled_p = unscaled<float>(closest_point.foot_pt);
+            Vec2f unscaled_p = unscale_p(closest_point.foot_pt).cast<float>();
             closest_perimeter_point_index = find_closest_point(*layer_perimeters.points_tree.get(),
                     to_3d(unscaled_p, float(unscaled_z)));
             if (closest_perimeter != &layer_perimeters.points[closest_perimeter_point_index].perimeter) {
@@ -1976,7 +2061,7 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
         seam_index =
             // only recompute for spNearest, spCost and spCustom, as these are the only one that uses the current position to compute the seam ( see is_first_better).
                 (po->config().seam_position.value == spNearest || po->config().seam_position.value == spCost || po->config().seam_position.value == spCustom) ?
-                        pick_nearest_seam_point_index(layer_perimeters.points, perimeter.start_index, unscaled<float>(last_pos), *po)
+                        pick_nearest_seam_point_index(layer_perimeters.points, perimeter.start_index, unscale_p(last_pos).cast<float>(), *po)
                         : perimeter.seam_index
             ;
         seam_position = layer_perimeters.points[seam_index].position;
@@ -1993,7 +2078,7 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
             const SeamCandidate &perimeter_point = layer_perimeters.points[seam_index];
             ExtrusionLoop::ClosestPathPoint projected_point = loop.get_closest_path_and_point(seam_point, false);
             // determine depth of the seam point.
-            const float dist = (float) unscale(Point(seam_point - projected_point.foot_pt)).norm();
+            const float dist = (float) unscale_p(Point(seam_point - projected_point.foot_pt)).norm();
             float depth = dist;
             float beta_angle = cos(perimeter_point.local_ccw_angle / 2.0f);
             size_t index_of_prev =
@@ -2015,9 +2100,9 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
                                 * 0.5;
                 depth = 1.4142 * depth / beta_angle;
                 //fix depth, it is sometimes strongly overestimated (if the angle is shallow)
-                if (std::abs(depth) > loop.paths[projected_point.path_idx].width() * 5) {
+                if (std::abs(depth) > loop.paths()[projected_point.path_idx].width() * 5) {
                     // FIXME HACKFIX
-                    depth = loop.paths[projected_point.path_idx].width() * 5;
+                    depth = loop.paths()[projected_point.path_idx].width() * 5;
                     if(depth < 0) depth = (-depth);
                 }
                 // There are some nice geometric identities in determination of the correct depth of new seam point.
@@ -2036,12 +2121,12 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
             //lastly, for internal perimeters, do the staggering if requested
             if (po->config().staggered_inner_seams && loop.length() > 0.0) {
                 //fix depth, it is sometimes strongly underestimated
-                depth = std::max(loop.paths[projected_point.path_idx].width(), depth);
+                depth = std::max(loop.paths()[projected_point.path_idx].width(), depth);
 
                 while (depth > 0.0f) {
                     auto next_point = get_next_loop_point(projected_point);
-                    Vec2f a = unscale(projected_point.foot_pt).cast<float>();
-                    Vec2f b = unscale(next_point.foot_pt).cast<float>();
+                    Vec2f a = unscale_p(projected_point.foot_pt).cast<float>();
+                    Vec2f b = unscale_p(next_point.foot_pt).cast<float>();
                     float dist = (a - b).norm();
                     if (dist > depth) {
                         Vec2f final_pos = a + (b - a) * depth / dist;
@@ -2057,8 +2142,8 @@ Point SeamPlacer::place_seam(const Layer *layer, const ExtrusionLoop &loop, cons
                 std::stringstream stri;
                 stri << layer->id() << "_split_seam_" << isaqsdsdfsdfqzfn++ << ".svg";
                 SVG svg(stri.str());
-                for(auto& path : loop.paths)
-                    svg.draw(path.polyline, "blue");
+                for(auto& path : loop.paths())
+                    svg.draw(path.polyline(), "blue");
                 svg.draw(seam_point, "red");
                 svg.Close();
             }*/

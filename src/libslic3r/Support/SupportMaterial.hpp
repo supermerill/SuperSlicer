@@ -1,14 +1,17 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/ Copyright (c) Slic3r 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_SupportMaterial_hpp_
 #define slic3r_SupportMaterial_hpp_
 
-#include "../Flow.hpp"
-#include "../PrintConfig.hpp"
-#include "../Slicing.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Slicing.hpp"
 
 #include "SupportLayer.hpp"
 #include "SupportParameters.hpp"
@@ -16,6 +19,12 @@
 namespace Slic3r {
 
 class PrintObject;
+
+// Trace a borrowed row-major raster with a zero border and return scaled corner rings.
+// Origin, pixel size and offset are scaled; |2 * offset| must be less than pixel_size - 10.
+// With fill_holes, fill empty cells that have two opposite filled neighbors.
+Polygons contours_simplified(const Vec2i32 &grid_size, double pixel_size, Point left_bottom,
+    const std::vector<unsigned char> &grid, coord_t offset, bool fill_holes);
 
 // This class manages raft and supports for a single PrintObject.
 // Instantiated by Slic3r::Print::Object->_support_material()
@@ -79,12 +88,12 @@ private:
 
 	// Trim support layers by an object to leave a defined gap between
 	// the support volume and the object.
-	void trim_support_layers_by_object(
+	void trim_auxiliary_layers_by_object(
 	    const PrintObject   &object,
 	    SupportGeneratorLayersPtr         &support_layers,
-	    const coordf_t       gap_extra_above,
-	    const coordf_t       gap_extra_below,
-	    const coordf_t       gap_xy) const;
+	    const coord_t       gap_extra_above,
+	    const coord_t       gap_extra_below,
+	    const coord_t       gap_xy) const;
 
 /*
 	void generate_pillars_shape();

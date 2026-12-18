@@ -1,55 +1,98 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros
 ///|/ Copyright (c) 2020 Henner Zeller
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../libslic3r.h"
-#include "../Exception.hpp"
-#include "../Model.hpp"
-#include "../Utils.hpp"
-#include "../LocalesUtils.hpp"
-#include "../GCode.hpp"
-#include "../Geometry.hpp"
-#include "../GCode/ThumbnailData.hpp"
-#include "../PrintConfig.hpp"
-#include "../Semver.hpp"
-#include "../Time.hpp"
-#include "BBConfig.hpp"
-
-#include "../I18N.hpp"
 
 #include "3mf.hpp"
+
 #include <limits>
-#include <stdexcept>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string_view>
 
+#include <boost/algorithm/string/replace.hpp>
+#include <boost/algorithm/string/split.hpp>
 #include <boost/assign.hpp>
 #include <boost/bimap.hpp>
 #include <boost/filesystem.hpp>
-
-#include <boost/algorithm/string/split.hpp>
-#include <boost/algorithm/string/replace.hpp>
+#include <boost/log/trivial.hpp>
+#include <boost/property_tree/xml_parser.hpp>
 #include <boost/spirit/include/karma.hpp>
 #include <boost/spirit/include/qi_int.hpp>
-#include <boost/log/trivial.hpp>
-
-#include <boost/property_tree/xml_parser.hpp>
-namespace pt = boost::property_tree;
-
-#include <expat.h>
 #include <Eigen/Dense>
-#include "miniz_extension.hpp"
-
-#include "TextConfiguration.hpp"
-#include "EmbossShape.hpp"
-#include "ExPolygonSerialize.hpp" 
-
-#include "NSVGUtils.hpp"
-
+#include <expat.h>
 #include <fast_float/fast_float.h>
 
+#include "libslic3r/EmbossShape.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/I18N.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/PointSerialize.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Semver.hpp"
+#include "libslic3r/TextConfiguration.hpp"
+#include "libslic3r/Time.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "BBConfig.hpp"
 #include "bbs_3mf.hpp"
+#include "EmbossShape.hpp"
+#include "miniz_extension.hpp"
+#include "PointSerialize.hpp"
+#include "TextConfiguration.hpp"
+
+/*
+This file reads and writes 3MF projects for core callers.
+Import restores meshes and project data. Export writes the model to a ZIP archive,
+with optional configuration entries inside it.
+
+Import restores meshes, object placement and the project data attached to them;
+export serializes those owned model values into ZIP entries and optional settings.
+Layer-height profiles are project data, not mesh vertices: they are restored onto
+the matching object after geometry has been read and checked.
+
+The caller owns the Model and optional configuration passed to these entry points.
+Archive readers and writers own their temporary buffers for one operation. Keep
+format parsing separate from applying profiles or configuration so malformed
+optional data cannot be mistaken for a successfully restored object property.
+
+Operation notes:
+- load_3mf: read archive entries, restore meshes and apply stored object data
+- store_3mf: serialize the model and optional settings into archive entries;
+  when model metadata is exported, store only in-memory emboss SVG sources,
+  at most once per archive path. Write SVG references in the model
+  configuration files even when their bytes are unavailable.
+
+Representative direct calls (branches are not a timeline):
+
+    load_3mf()
+        |-- importer.load_model_from_file()
+        |   `-- _load_model_from_file()
+        |       `-- _extract_embossed_svg_shape_file(): cache the first readable SVG at each path
+        |-- importer.log_errors()
+        |-- handle_legacy_project_loaded()
+        |-- importer.version()
+        `-- importer.prusaslicer_generator_version()
+
+    store_3mf()
+        |-- exporter.save_model_to_file()
+        |   `-- _save_model_to_file()
+        |       |-- _add_emboss_svg_files_to_archive(): write available SVG bytes once per archive path
+        |       `-- _add_model_config_file_to_archive(): write SVG references independently of the bytes
+        `-- exporter.log_errors()
+*/
+
+namespace pt = boost::property_tree;
 
 // Slightly faster than sprintf("%.9g"), but there is an issue with the karma floating point formatter,
 // https://github.com/boostorg/spirit/pull/586
@@ -91,6 +134,8 @@ const std::string SLIC3R_PRINT_CONFIG_FILE = "Metadata/Slic3r.config"; // gcode-
 const std::string SUPER_PRINT_CONFIG_FILE = "Metadata/SuperSlicer.config"; // gcode-style
 const std::string PRUSA_PRINT_CONFIG_FILE = "Metadata/Slic3r_PE.config"; // gcode-style
 const std::string BBS_PROJECT_CONFIG_FILE = "Metadata/project_settings.config"; // json
+// Preset metadata of the selected profiles, one "[type:name]" ini section per profile (see PresetBundle::project_profile_sections()).
+const std::string SLIC3R_PROFILES_FILE = "Metadata/Slic3r_profiles.ini"; // ini
 
 const std::string SLIC3R_MODEL_CONFIG_FILE = "Metadata/Slic3r_model.config"; // xml
 const std::string SUPER_MODEL_CONFIG_FILE = "Metadata/SuperSlicer_model.config"; // xml
@@ -155,7 +200,8 @@ static constexpr const char* VOLUME_TYPE = "volume";
 static constexpr const char* NAME_KEY = "name";
 static constexpr const char* MODIFIER_KEY = "modifier";
 static constexpr const char* VOLUME_TYPE_KEY = "volume_type";
-static constexpr const char* MATRIX_KEY = "matrix";
+static constexpr const char* MATRIX_KEY = "matrix"; // mesh-baked transformation (transform from source file) to get the current mesh
+static constexpr const char* TRANSFORM_KEY = "transformation"; // transformation from the current mesh to get the wanted volume
 static constexpr const char* SOURCE_FILE_KEY = "source_file";
 static constexpr const char* SOURCE_OBJECT_ID_KEY = "source_object_id";
 static constexpr const char* SOURCE_VOLUME_ID_KEY = "source_volume_id";
@@ -536,6 +582,12 @@ namespace Slic3r {
         std::string m_name;
 
     public:
+        bool unbake_transformation = false;
+        // Receives the text of the profile sections entry, when not null and when the archive has this entry.
+        std::string *profile_sections = nullptr;
+        // The delegated loader performs its own mesh finalization.
+        bool loaded_by_bbs_importer = false;
+
         _3MF_Importer();
         ~_3MF_Importer();
 
@@ -564,11 +616,13 @@ namespace Slic3r {
         void _extract_layer_config_ranges_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, ConfigSubstitutionContext& config_substitutions);
         void _extract_sla_support_points_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat);
         void _extract_sla_drain_holes_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat);
+        void _extract_profile_sections_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat);
 
         void _extract_custom_gcode_per_print_z_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat);
 
         void _extract_print_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig& config, ConfigSubstitutionContext& subs_context, const std::string& archive_filename);
         bool _extract_model_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, Model& model);
+        // Cache the first readable SVG at this archive path and attach it to any matching volumes already loaded.
         void _extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat);
 
         // handlers to parse the .model file
@@ -640,7 +694,7 @@ namespace Slic3r {
         bool _handle_start_config_metadata(const char** attributes, unsigned int num_attributes);
         bool _handle_end_config_metadata();
 
-        bool _generate_volumes(ModelObject& object, const Geometry& geometry, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions, DynamicPrintConfig& global_config);
+        bool _generate_volumes(Model& model, ModelObject& object, const Geometry& geometry, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions, DynamicPrintConfig& global_config);
 
         // callbacks to parse the .model file
         static void XMLCALL _handle_start_model_xml_element(void* userData, const char* name, const char** attributes);
@@ -781,6 +835,7 @@ namespace Slic3r {
                                                    0);
                         if(!result)
                             throw Slic3r::FileIOError(e.what());
+                        loaded_by_bbs_importer = true;
                         return true;
                     }
                     catch (const std::exception& e)
@@ -859,6 +914,10 @@ namespace Slic3r {
                     // extract slic3r print config file
                     _extract_print_config_from_archive(archive, stat, config, config_substitutions, filename);
                     print_config_parsed = true;
+                }
+                else if (boost::algorithm::iequals(name, SLIC3R_PROFILES_FILE)) {
+                    // extract the preset metadata of the profiles
+                    _extract_profile_sections_from_archive(archive, stat);
                 }
                 else if (boost::algorithm::iequals(name, CUSTOM_GCODE_PER_PRINT_Z_FILE)) {
                     // extract slic3r layer config ranges file
@@ -949,10 +1008,10 @@ namespace Slic3r {
         if (m_version == 0) {
             // if the 3mf was not produced by PrusaSlicer and there is more than one instance,
             // split the object in as many objects as instances
-            size_t curr_models_count = m_model->objects.size();
+            size_t curr_models_count = m_model->objects().size();
             size_t i = 0;
             while (i < curr_models_count) {
-                ModelObject* model_object = m_model->objects[i];
+                ModelObject* model_object = &m_model->objects()[i];
                 if (model_object->instances.size() > 1) {
                     // select the geometry associated with the original model object
                     const Geometry* geometry = nullptr;
@@ -983,7 +1042,7 @@ namespace Slic3r {
                         new_model_object->clear_instances();
                         new_model_object->add_instance(*model_object->instances.back());
                         model_object->delete_last_instance();
-                        if (!_generate_volumes(*new_model_object, *geometry, volumes, config_substitutions, config))
+                        if (!_generate_volumes(model, *new_model_object, *geometry, volumes, config_substitutions, config))
                             return false;
                     }
                 }
@@ -992,11 +1051,11 @@ namespace Slic3r {
         }
 
         for (const IdToModelObjectMap::value_type& object : m_objects) {
-            if (object.second >= int(m_model->objects.size())) {
+            if (object.second >= int(m_model->objects().size())) {
                 add_error("Unable to find object");
                 return false;
             }
-            ModelObject* model_object = m_model->objects[object.second];
+            ModelObject* model_object = &m_model->objects()[object.second];
             IdToGeometryMap::const_iterator obj_geometry = m_geometries.find(object.first);
             if (obj_geometry == m_geometries.end()) {
                 add_error("Unable to find object geometry");
@@ -1056,7 +1115,7 @@ namespace Slic3r {
                 volumes_ptr = &volumes;
             }
 
-            if (!_generate_volumes(*model_object, obj_geometry->second, *volumes_ptr, config_substitutions, config))
+            if (!_generate_volumes(model, *model_object, obj_geometry->second, *volumes_ptr, config_substitutions, config))
                 return false;
 
             // convert from prusa if needed
@@ -1087,8 +1146,8 @@ namespace Slic3r {
         // If instances contain a single volume, the volume offset should be 0,0,0
         // This equals to say that instance world position and volume world position should match
         // Correct all instances/volumes for which this does not hold
-        for (int obj_id = 0; obj_id < int(model.objects.size()); ++obj_id) {
-            ModelObject* o = model.objects[obj_id];
+        for (int obj_id = 0; obj_id < int(model.objects().size()); ++obj_id) {
+            ModelObject* o = &model.objects()[obj_id];
             if (o->volumes.size() == 1) {
                 ModelVolume* v = o->volumes.front();
                 const Slic3r::Geometry::Transformation& first_inst_trafo = o->instances.front()->get_transformation();
@@ -1107,8 +1166,8 @@ namespace Slic3r {
             }
         }
 
-        for (int obj_id = 0; obj_id < int(model.objects.size()); ++obj_id) {
-            ModelObject* o = model.objects[obj_id];
+        for (int obj_id = 0; obj_id < int(model.objects().size()); ++obj_id) {
+            ModelObject* o = &model.objects()[obj_id];
             for (int vol_id = 0; vol_id < int(o->volumes.size()); ++vol_id) {
                 ModelVolume* v = o->volumes[vol_id];
                 if (v->source.input_file.empty())
@@ -1167,9 +1226,10 @@ namespace Slic3r {
             res = mz_zip_reader_extract_to_callback(&archive, stat.m_file_index, [](void* pOpaque, mz_uint64 file_ofs, const void* pBuf, size_t n)->size_t {
                 CallbackData* data = (CallbackData*)pOpaque;
                 if (!XML_Parse(data->parser, (const char*)pBuf, (int)n, (file_ofs + n == data->stat.m_uncomp_size) ? 1 : 0) || data->importer.parse_error()) {
-                    char error_buf[1024];
-                    ::sprintf(error_buf, "Error (%s) while parsing '%s' at line %d", data->importer.parse_error_message(), data->stat.m_filename, (int)XML_GetCurrentLineNumber(data->parser));
-                    throw Slic3r::FileIOError(error_buf);
+                    std::string error_msg = std::string("Error (") + std::string(data->importer.parse_error_message()) +
+                                           std::string(") while parsing '") + std::string(data->stat.m_filename) +
+                                           std::string("' at line ") + std::to_string((int)XML_GetCurrentLineNumber(data->parser));
+                    throw Slic3r::FileIOError(error_msg);
                 }
 
                 return n;
@@ -1284,6 +1344,19 @@ namespace Slic3r {
         }
     }
 
+    // The text is kept as it is: PresetBundle parses and filters it.
+    void _3MF_Importer::_extract_profile_sections_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
+    {
+        if (profile_sections == nullptr || stat.m_uncomp_size == 0)
+            return;
+        std::string buffer((size_t)stat.m_uncomp_size, 0);
+        if (mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, (void*)buffer.data(), (size_t)stat.m_uncomp_size, 0) == 0) {
+            add_error("Error while reading profile sections data to buffer");
+            return;
+        }
+        *profile_sections = std::move(buffer);
+    }
+
     void _3MF_Importer::_extract_layer_heights_profile_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
     {
         if (stat.m_uncomp_size > 0) {
@@ -1329,7 +1402,9 @@ namespace Slic3r {
 
                 std::vector<std::string> object_data_profile;
                 boost::split(object_data_profile, object_data[1], boost::is_any_of(";"), boost::token_compress_off);
-                if (object_data_profile.size() <= 4 || object_data_profile.size() % 2 != 0) {
+                // The ';'-separated list alternates Z positions and layer heights.
+                // Two points need four values. An odd number of values is invalid.
+                if (object_data_profile.size() < 4 || object_data_profile.size() % 2 != 0) {
                     add_error("Found invalid layer heights profile");
                     continue;
                 }
@@ -1581,7 +1656,8 @@ namespace Slic3r {
     }
 
     void _3MF_Importer::_extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat){
-        assert(m_path_to_emboss_shape_files.find(filename) == m_path_to_emboss_shape_files.end());
+        if (m_path_to_emboss_shape_files.find(filename) != m_path_to_emboss_shape_files.end())
+            return;
         auto file = std::make_unique<std::string>(stat.m_uncomp_size, '\0');
         mz_bool res  = mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, (void *) file->data(), stat.m_uncomp_size, 0);
         if (res == 0) {
@@ -1593,8 +1669,8 @@ namespace Slic3r {
         m_path_to_emboss_shape_files[filename] = std::move(file);
         
         // find embossed volume, for case svg is loaded after volume
-        for (const ModelObject* object : m_model->objects)
-        for (ModelVolume *volume : object->volumes) {
+        for (const ModelObject &object : m_model->objects())
+        for (ModelVolume *volume : object.volumes) {
             std::optional<EmbossShape> &es = volume->emboss_shape;
             if (!es.has_value())
                 continue;
@@ -1637,9 +1713,9 @@ namespace Slic3r {
         }
 
         if (!XML_ParseBuffer(m_xml_parser, (int)stat.m_uncomp_size, 1)) {
-            char error_buf[1024];
-            ::sprintf(error_buf, "Error (%s) while parsing xml file at line %d", XML_ErrorString(XML_GetErrorCode(m_xml_parser)), (int)XML_GetCurrentLineNumber(m_xml_parser));
-            add_error(error_buf);
+            std::string error_msg = std::string("Error (") + std::string(XML_ErrorString(XML_GetErrorCode(m_xml_parser))) +
+                                   std::string(") while parsing xml file at line ") + std::to_string((int)XML_GetCurrentLineNumber(m_xml_parser));
+            add_error(error_msg);
             return false;
         }
 
@@ -1700,7 +1776,7 @@ namespace Slic3r {
                     type  = static_cast<CustomGCode::Type>(tree.get<int>("<xmlattr>.type"));
                     extra = tree.get<std::string>("<xmlattr>.extra", "");
                 }
-                m_model->custom_gcode_per_print_z.gcodes.push_back(CustomGCode::Item{print_z, type, extruder, color, extra}) ;
+                m_model->custom_gcode_per_print_z.gcodes.push_back(CustomGCode::Item{scale_to_layer_coord(print_z), type, extruder, color, extra}) ;
             }
         }
     }
@@ -1846,11 +1922,11 @@ namespace Slic3r {
     {
         // deletes all non-built or non-instanced objects
         for (const IdToModelObjectMap::value_type& object : m_objects) {
-            if (object.second >= int(m_model->objects.size())) {
+            if (object.second >= int(m_model->objects().size())) {
                 add_error("Unable to find object");
                 return false;
             }
-            ModelObject *model_object = m_model->objects[object.second];
+            ModelObject *model_object = &m_model->objects()[object.second];
             if (model_object != nullptr && model_object->instances.size() == 0)
                 m_model->delete_object(model_object);
         }
@@ -1858,8 +1934,8 @@ namespace Slic3r {
         if (m_version == 0) {
             // if the 3mf was not produced by PrusaSlicer and there is only one object,
             // set the object name to match the filename
-            if (m_model->objects.size() == 1)
-                m_model->objects.front()->name = m_name;
+            if (m_model->objects().size() == 1)
+                m_model->objects().front().name = m_name;
         }
 
         // applies instances' matrices
@@ -1891,7 +1967,7 @@ namespace Slic3r {
 
         if (is_valid_object_type(get_attribute_value_string(attributes, num_attributes, TYPE_ATTR))) {
             // create new object (it may be removed later if no instances are generated from it)
-            m_curr_object.model_object_idx = (int)m_model->objects.size();
+            m_curr_object.model_object_idx = (int)m_model->objects().size();
             m_curr_object.object = m_model->add_object();
             if (m_curr_object.object == nullptr) {
                 add_error("Unable to create object");
@@ -1901,7 +1977,7 @@ namespace Slic3r {
             // set object data
             m_curr_object.object->name = get_attribute_value_string(attributes, num_attributes, NAME_ATTR);
             if (m_curr_object.object->name.empty())
-                m_curr_object.object->name = m_name + "_" + std::to_string(m_model->objects.size());
+                m_curr_object.object->name = m_name + "_" + std::to_string(m_model->objects().size());
 
             m_curr_object.id = get_attribute_value_int(attributes, num_attributes, ID_ATTR);
         }
@@ -2217,9 +2293,16 @@ namespace Slic3r {
         return true;
     }
 
-    // Definition of read/write method for EmbossShape
-    static void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume, mz_zip_archive &archive);
-    static std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned int num_attributes);
+    // Write the shape attributes, including an SVG reference if path_in_3mf is set.
+    static void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume);
+    namespace {
+    // Write the SVG's archive path and optional local path, or nothing if the
+    // archive path is empty.
+    void to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg);
+    }
+    // Read emboss settings from XML attributes; keep the SVG reference only if it has
+    // a path inside the 3MF archive.
+    std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned int num_attributes);
 
     bool _3MF_Importer::_handle_start_shape_configuration(const char **attributes, unsigned int num_attributes)
     {
@@ -2280,7 +2363,7 @@ namespace Slic3r {
                 return false;
             }
             else {
-                ModelInstance* instance = m_model->objects[object_item->second]->add_instance();
+                ModelInstance* instance = m_model->objects()[object_item->second].add_instance();
                 if (instance == nullptr) {
                     add_error("Unable to add object instance");
                     return false;
@@ -2432,7 +2515,7 @@ namespace Slic3r {
         return true;
     }
 
-    bool _3MF_Importer::_generate_volumes(ModelObject& object, const Geometry& geometry, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions, DynamicPrintConfig& global_config)
+    bool _3MF_Importer::_generate_volumes(Model& model, ModelObject& object, const Geometry& geometry, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions, DynamicPrintConfig& global_config)
     {
         if (!object.volumes.empty()) {
             add_error("Found invalid volumes count");
@@ -2449,15 +2532,24 @@ namespace Slic3r {
             }
 
             Transform3d volume_matrix_to_object = Transform3d::Identity();
-            bool        has_transform 		    = false;
+            Transform3d volume_transformation = Transform3d::Identity();
+            bool        has_pre_transform       = false;
+            bool        has_transform           = false;
             // extract the volume transformation from the volume's metadata, if present
             for (const Metadata& metadata : volume_data.metadata) {
                 if (metadata.key == MATRIX_KEY) {
                     volume_matrix_to_object = Slic3r::Geometry::transform3d_from_string(metadata.value);
-                    has_transform 			= ! volume_matrix_to_object.isApprox(Transform3d::Identity(), 1e-10);
-                    break;
+                    has_pre_transform       = !volume_matrix_to_object.isApprox(Transform3d::Identity(), 1e-10);
+                    //has_pre_transform       = true;
+                }
+                if (metadata.key == TRANSFORM_KEY) {
+                    volume_transformation   = Slic3r::Geometry::transform3d_from_string(metadata.value);
+                    has_transform           = true;
+                    model.baked_transformation = false;
                 }
             }
+            // has_transform -> SuperSlicer only, transformation not baked into the mesh. => volume_matrix_to_object shoud be identity => has_pre_transform should be false
+            // !has_transform && has_pre_transform -> PrusaSlicer compatible, the transform is baked into mesh, need to remove it while loading.
 
             // splits volume out of imported geometry
             indexed_triangle_set its;
@@ -2505,21 +2597,65 @@ namespace Slic3r {
                 if (object.instances.size() == 1) {
                     triangle_mesh.transform(object.instances.front()->get_transformation().get_matrix(), false);
                     object.instances.front()->set_transformation(Slic3r::Geometry::Transformation());
-                    //FIXME do the mesh fixing?
                 }
             }
+
             if (triangle_mesh.volume() < 0)
                 triangle_mesh.flip_triangles();
 
-			ModelVolume* volume = object.add_volume(std::move(triangle_mesh));
-            // stores the volume matrix taken from the metadata, if present
-            if (has_transform)
+            ModelVolume* volume;
+            if (!has_transform && !this->unbake_transformation) {
+                volume = object.add_volume(std::move(triangle_mesh), ModelVolumeType::MODEL_PART,
+                                           /*centered=*/true);
                 volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
+            } else if (!has_transform && this->unbake_transformation) {
+                //first load it as normal
+                //volume = object.add_volume(std::move(triangle_mesh), ModelVolumeType::MODEL_PART,
+                //                           /*centered=*/true);
+                //volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
+                //if (!volume_matrix_to_object.isApprox(Transform3d::Identity(), 1e-10)) {
+                //    // then if the transofrmation is not identity, undo-it
+                //    // transform back the vertex to original position (saved this way to retain compatibility with PS and 3mf format)
+                //    Transform3d matrix = volume->source.transform.get_matrix().inverse();
+                //    TriangleMesh mesh_copy = volume->mesh();
+                //    for (stl_vertex& vertex: mesh_copy.its.vertices) {
+                //        vertex = (matrix * vertex.cast<double>()).cast<float>();
+                //    }
+                //    //mesh_copy.transform(matrix, /*fix_left_handed=*/false);
+                //    volume->set_mesh(std::move(mesh_copy));
+                //    //volume->set_transformation(volume->get_transformation() * volume->source.transform);
+                //    volume->set_transformation(volume->source.transform);
+                //    volume->source.transform = Slic3r::Geometry::Transformation(Transform3d::Identity());
+                //}
+                if (has_pre_transform) {
+                    Slic3r::Geometry::Transformation transformation = Slic3r::Geometry::Transformation(volume_matrix_to_object);
+                    // transform back the vertex to original position (saved this way to retian compatibility with PS)
+                    Transform3d matrix = transformation.get_matrix().inverse();
+                    for (stl_vertex& vertex: triangle_mesh.its.vertices) {
+                        vertex = (matrix * vertex.cast<double>()).cast<float>();
+                    }
+                }
+                volume = object.add_volume(std::move(triangle_mesh), ModelVolumeType::MODEL_PART, false);
+                volume->set_transformation(volume_matrix_to_object);
+                volume->source.transform = Slic3r::Geometry::Transformation(Transform3d::Identity());
+            } else {
+                volume = object.add_volume(std::move(triangle_mesh), ModelVolumeType::MODEL_PART,
+                                           /*centered=*/false);
+                volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
+                //volume->set_transformation(Slic3r::Geometry::Transformation());
+                volume->set_transformation(volume_transformation);
+            }
+            volume->calculate_convex_hull();
+
+            //ModelVolume* volume = object.add_volume(std::move(triangle_mesh));
+            //// stores the volume matrix taken from the metadata, if present
+            //if (has_pre_transform)
+            //    volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
 
             // recreate custom supports, seam and mm segmentation from previously loaded attribute
             volume->supported_facets.reserve(triangles_count);
-            volume->seam_facets.reserve(triangles_count);
             volume->mm_segmentation_facets.reserve(triangles_count);
+            FacetsAnnotation *seam_facets = nullptr;
             for (size_t i=0; i<triangles_count; ++i) {
                 size_t index = volume_data.first_triangle_id + i;
                 assert(index < geometry.custom_supports.size());
@@ -2527,13 +2663,19 @@ namespace Slic3r {
                 assert(index < geometry.mm_segmentation.size());
                 if (! geometry.custom_supports[index].empty())
                     volume->supported_facets.set_triangle_from_string(i, geometry.custom_supports[index]);
-                if (! geometry.custom_seam[index].empty())
-                    volume->seam_facets.set_triangle_from_string(i, geometry.custom_seam[index]);
+                if (! geometry.custom_seam[index].empty()) {
+                    if (seam_facets == nullptr) {
+                        seam_facets = &volume->facets_annotation_mutable("builtin:seam");
+                        seam_facets->reserve(triangles_count);
+                    }
+                    seam_facets->set_triangle_from_string(i, geometry.custom_seam[index]);
+                }
                 if (! geometry.mm_segmentation[index].empty())
                     volume->mm_segmentation_facets.set_triangle_from_string(i, geometry.mm_segmentation[index]);
             }
             volume->supported_facets.shrink_to_fit();
-            volume->seam_facets.shrink_to_fit();
+            if (seam_facets != nullptr)
+                seam_facets->shrink_to_fit();
             volume->mm_segmentation_facets.shrink_to_fit();
 
             if (auto &es = volume_data.shape_configuration; es.has_value())
@@ -2547,7 +2689,7 @@ namespace Slic3r {
                 if (metadata.key == NAME_KEY)
                     volume->name = metadata.value;
                 else if ((metadata.key == MODIFIER_KEY) && (metadata.value == "1"))
-					volume->set_type(ModelVolumeType::PARAMETER_MODIFIER);
+                    volume->set_type(ModelVolumeType::PARAMETER_MODIFIER);
                 else if (metadata.key == VOLUME_TYPE_KEY)
                     volume->set_type(ModelVolume::type_from_string(metadata.value));
                 else if (metadata.key == SOURCE_FILE_KEY)
@@ -2568,7 +2710,7 @@ namespace Slic3r {
                     volume->source.is_converted_from_meters = metadata.value == "1";
                 else if (metadata.key == SOURCE_IS_BUILTIN_VOLUME_KEY)
                     volume->source.is_from_builtin_objects = metadata.value == "1";
-                else if (metadata.key == MATRIX_KEY)
+                else if (metadata.key == MATRIX_KEY || metadata.key == TRANSFORM_KEY)
                     ;//already parsed
                 else
                     if (metadata.value.empty() && metadata.key.find("pattern") != std::string::npos) {
@@ -2697,8 +2839,14 @@ namespace Slic3r {
         bool _add_layer_config_ranges_file_to_archive(mz_zip_archive& archive, Model& model, const DynamicPrintConfig& global_config);
         bool _add_sla_support_points_file_to_archive(mz_zip_archive& archive, Model& model);
         bool _add_sla_drain_holes_file_to_archive(mz_zip_archive& archive, Model& model);
-        bool _add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, const std::string &file_path);
+        bool _add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, const std::string &file_path, ConfigWriteTarget target);
+        bool _add_profile_sections_file_to_archive(mz_zip_archive& archive);
         bool _add_model_config_file_to_archive(mz_zip_archive& archive, const Model& model, const DynamicPrintConfig& print_config, const IdToObjectDataMap &objects_data, const std::string &file_path);
+        // Write each in-memory SVG source once, under its non-empty archive path.
+        // Warn if the bytes are missing or cannot be written. Never open the local SVG path during
+        // export because it may come from an imported project. The mesh already holds the shape
+        // geometry, and the model configuration files write SVG references independently.
+        void _add_emboss_svg_files_to_archive(mz_zip_archive& archive, const Model& model);
         bool _add_custom_gcode_per_print_z_file_to_archive(mz_zip_archive& archive, Model& model, const DynamicPrintConfig& config);
     };
 
@@ -2706,6 +2854,17 @@ namespace Slic3r {
     {
         clear_errors();
         m_options = options;
+
+        // check bake_transformation_in_mesh validity
+        if (m_options.bake_transformation_in_mesh < 0) {
+            // undecided -> get the saved one from model
+            m_options.bake_transformation_in_mesh = model.baked_transformation;
+        } else {
+            // enforced -> save it into the model
+            model.baked_transformation = m_options.bake_transformation_in_mesh == 1;
+        }
+
+        // save
         return _save_model_to_file(filename, model, config);
     }
 
@@ -2727,7 +2886,7 @@ namespace Slic3r {
             return false;
         }
 
-        if (!model.objects.empty() && m_options.thumbnail_data != nullptr && m_options.thumbnail_data->is_valid())
+        if (!model.objects().empty() && m_options.thumbnail_data != nullptr && m_options.thumbnail_data->is_valid())
         {
             // Adds the file Metadata/thumbnail.png.
             if (!_add_thumbnail_file_to_archive(archive, *m_options.thumbnail_data)) {
@@ -2810,15 +2969,21 @@ namespace Slic3r {
         // This file contains the content of FullPrintConfing / SLAFullPrintConfig.
         if (config && m_options.export_config) {
             // also add prusa (& superslicer for backward comp, just for some version from 2.3.56) print config
-            bool error = !_add_print_config_file_to_archive(archive, *config, SLIC3R_PRINT_CONFIG_FILE);
-            error = error || !_add_print_config_file_to_archive(archive, *config, PRUSA_PRINT_CONFIG_FILE);
-            error = error || !_add_print_config_file_to_archive(archive, *config, SUPER_PRINT_CONFIG_FILE);
+            // The three files carry the keys of the G-code; the Prusa-compatible one is converted to the Prusa key names.
+            // The preset metadata, refused by the G-code, is stored apart in the profile sections file.
+            bool error = !_add_print_config_file_to_archive(archive, *config, SLIC3R_PRINT_CONFIG_FILE, ConfigWriteTarget::GCode);
+            error = error || !_add_print_config_file_to_archive(archive, *config, PRUSA_PRINT_CONFIG_FILE, ConfigWriteTarget::GCode);
+            error = error || !_add_print_config_file_to_archive(archive, *config, SUPER_PRINT_CONFIG_FILE, ConfigWriteTarget::GCode);
+            error = error || !_add_profile_sections_file_to_archive(archive);
             if(error) {
                 close_zip_writer(&archive);
                 boost::filesystem::remove(filename);
                 return false;
             }
         }
+
+        if (config && m_options.export_modifiers)
+            _add_emboss_svg_files_to_archive(archive, model);
 
         // Adds slic3r model config file ("Metadata/Slic3r_model.config").
         // This file contains all the attributes of all ModelObjects and their ModelVolumes (names, parameter overrides).
@@ -2985,9 +3150,8 @@ namespace Slic3r {
         // all the object instances of all ModelObjects are stored and indexed in a 1 based linear fashion.
         // Therefore the list of object_ids here may not be continuous.
         unsigned int object_id = 1;
-        for (ModelObject* obj : model.objects) {
-            if (obj == nullptr)
-                continue;
+        for (ModelObject &model_object : const_cast<Model&>(model).objects()) {
+            ModelObject *obj = &model_object;
 
             // Index of an object in the 3MF file corresponding to the 1st instance of a ModelObject.
             unsigned int curr_id = object_id;
@@ -3159,7 +3323,12 @@ namespace Slic3r {
 
             const Transform3d& matrix = volume->get_matrix();
             for (const auto& vertex: its.vertices) {
-                Vec3f v = (matrix * vertex.cast<double>()).cast<float>();
+                Vec3f v;
+                if (m_options.bake_transformation_in_mesh != 0) {
+                    v = (matrix * vertex.cast<double>()).cast<float>();
+                } else {
+                    v = vertex;
+                }
                 char *ptr = buf;
                 boost::spirit::karma::generate(ptr, boost::spirit::lit("     <") << VERTEX_TAG << " x=\"");
                 ptr = format_coordinate(v.x(), ptr);
@@ -3221,7 +3390,8 @@ namespace Slic3r {
                     output_buffer += "\"";
                 }
 
-                std::string custom_seam_data_string = volume->seam_facets.get_triangle_as_string(i);
+                const FacetsAnnotation *seam_facets = volume->facets_annotation("builtin:seam");
+                std::string custom_seam_data_string = seam_facets == nullptr ? std::string() : seam_facets->get_triangle_as_string(i);
                 if (! custom_seam_data_string.empty()) {
                     output_buffer += " ";
                     output_buffer += CUSTOM_SEAM_ATTR;
@@ -3293,7 +3463,8 @@ namespace Slic3r {
         pt::ptree tree;
 
         unsigned int object_cnt = 0;
-        for (const ModelObject* object : model.objects) {
+        for (const ModelObject &model_object : model.objects()) {
+            const ModelObject *object = &model_object;
             object_cnt++;
             if (!object->is_cut())
                 continue;
@@ -3354,20 +3525,19 @@ namespace Slic3r {
     {
         assert(is_decimal_separator_point());
         std::string out = "";
-        char buffer[1024];
 
         unsigned int count = 0;
-        for (const ModelObject* object : model.objects) {
+        for (const ModelObject &model_object : model.objects()) {
+            const ModelObject *object = &model_object;
             ++count;
             const std::vector<double>& layer_height_profile = object->layer_height_profile.get();
             if (layer_height_profile.size() >= 4 && layer_height_profile.size() % 2 == 0) {
-                sprintf(buffer, "object_id=%d|", count);
-                out += buffer;
+                out += "object_id=" + std::to_string(count) + "|";
 
                 // Store the layer height profile as a single semicolon separated list.
                 for (size_t i = 0; i < layer_height_profile.size(); ++i) {
-                    sprintf(buffer, (i == 0) ? "%f" : ";%f", layer_height_profile[i]);
-                    out += buffer;
+                    if (i > 0) out += ";";
+                    out += std::to_string(layer_height_profile[i]);
                 }
                 
                 out += "\n";
@@ -3392,7 +3562,8 @@ namespace Slic3r {
         for (std::string* out : { &prusa_out , &default_out }) {
             pt::ptree tree;
             unsigned int object_cnt = 0;
-            for (const ModelObject* object : model.objects) {
+            for (const ModelObject &model_object : model.objects()) {
+                const ModelObject *object = &model_object;
                 object_cnt++;
                 const t_layer_config_ranges& ranges = object->layer_config_ranges;
                 if (!ranges.empty())
@@ -3440,7 +3611,7 @@ namespace Slic3r {
                                     log << "Keys in config:";
                                     for(const std::string &k : config.keys()) log << " " << k;
                                     log << "\n";
-                                    if (option != nullptr && option->type() == ConfigOptionType::coEnum) {
+                                    if (option != nullptr && option->type() == coEnum) {
                                         log << "enum : " << option->get_int();
                                         log << "\n";
                                         const ConfigOptionDef* def = nullptr;
@@ -3455,7 +3626,7 @@ namespace Slic3r {
                                             }
                                         }
                                     }
-                                    if (option != nullptr && option->type() == ConfigOptionType::coInt) {
+                                    if (option != nullptr && option->type() == coInt) {
                                         log << "int : " << option->get_int();
                                         log << "\n";
                                     }
@@ -3511,7 +3682,8 @@ namespace Slic3r {
         char buffer[1024];
 
         unsigned int count = 0;
-        for (const ModelObject* object : model.objects) {
+        for (const ModelObject &model_object : model.objects()) {
+            const ModelObject *object = &model_object;
             ++count;
             const std::vector<sla::SupportPoint>& sla_support_points = object->sla_support_points;
             if (!sla_support_points.empty()) {
@@ -3546,7 +3718,8 @@ namespace Slic3r {
         std::string out;
         
         unsigned int count = 0;
-        for (const ModelObject* object : model.objects) {
+        for (const ModelObject &model_object : model.objects()) {
+            const ModelObject *object = &model_object;
             ++count;
             sla::DrainHoles drain_holes = object->sla_drain_holes;
 
@@ -3590,7 +3763,20 @@ namespace Slic3r {
         return true;
     }
 
-    bool _3MF_Exporter::_add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig& config, const std::string &config_name)
+    // Write the profile sections text given in the options, as it is; no entry is written when there is no text.
+    bool _3MF_Exporter::_add_profile_sections_file_to_archive(mz_zip_archive& archive)
+    {
+        if (m_options.profile_sections.empty())
+            return true;
+        if (!mz_zip_writer_add_mem(&archive, SLIC3R_PROFILES_FILE.c_str(), (const void*)m_options.profile_sections.data(), m_options.profile_sections.length(), MZ_DEFAULT_COMPRESSION)) {
+            add_error("Unable to add profile sections file to archive");
+            return false;
+        }
+        return true;
+    }
+
+    // Only the keys whose nature allows the destination are written; the filter runs before the Prusa conversion.
+    bool _3MF_Exporter::_add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig& config, const std::string &config_name, ConfigWriteTarget target)
     {
         assert(is_decimal_separator_point());
         char buffer[1024];
@@ -3598,7 +3784,7 @@ namespace Slic3r {
         std::string out = buffer;
         if (config_name == PRUSA_PRINT_CONFIG_FILE) {
             for (std::string key : config.keys())
-                if (key != "compatible_printers") {
+                if (config.writes_key(key, target)) {
                     std::string value = config.opt_serialize(key);
                     config.to_prusa(key, value);
                     if (!key.empty())
@@ -3606,7 +3792,7 @@ namespace Slic3r {
                 }
         } else {
             for (const std::string& key : config.keys())
-                if (key != "compatible_printers")
+                if (config.writes_key(key, target))
                     out += "; " + key + " = " + config.opt_serialize(key) + "\n";
         }
 
@@ -3620,7 +3806,11 @@ namespace Slic3r {
         return true;
     }
 
-    bool _3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archive, const Model& model, const DynamicPrintConfig& print_config, const IdToObjectDataMap &objects_data, const std::string &file_path)
+    bool _3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive &archive,
+                                                          const Model &model,
+                                                          const DynamicPrintConfig &print_config,
+                                                          const IdToObjectDataMap &objects_data,
+                                                          const std::string &file_path)
     {
         enum class MetadataType{
             object,
@@ -3690,7 +3880,7 @@ namespace Slic3r {
                             log << "Keys in obj:";
                             for(const std::string &k : obj->config.keys()) log << " " << k;
                             log << "\n";
-                            if (option != nullptr && option->type() == ConfigOptionType::coEnum) {
+                            if (option != nullptr && option->type() == coEnum) {
                                 try{
                                     log << "raw_int_value : " << option->get_int() << "\n";
                                 } catch (std::exception ex) {}
@@ -3708,7 +3898,7 @@ namespace Slic3r {
                                     }
                                 }
                             }
-                            if (option != nullptr && option->type() == ConfigOptionType::coInt) {
+                            if (option != nullptr && option->type() == coInt) {
                                 log << "int : " << option->get_int();
                                 log << "\n";
                             }
@@ -3720,30 +3910,36 @@ namespace Slic3r {
                 }
 
                 for (const ModelVolume* volume : obj_metadata.second.object->volumes) {
-                if (volume == nullptr) continue;
-                        const VolumeToOffsetsMap& offsets = obj_metadata.second.volumes_offsets;
-                        VolumeToOffsetsMap::const_iterator it = offsets.find(volume);
-                        if (it != offsets.end()) {
-                            // stores volume's offsets
-                            stream << "  <" << VOLUME_TAG << " ";
-                            stream << FIRST_TRIANGLE_ID_ATTR << "=\"" << it->second.first_triangle_id << "\" ";
-                            stream << LAST_TRIANGLE_ID_ATTR << "=\"" << it->second.last_triangle_id << "\">\n";
+                    if (volume == nullptr)
+                        continue;
+                    const VolumeToOffsetsMap &offsets = obj_metadata.second.volumes_offsets;
+                    VolumeToOffsetsMap::const_iterator it = offsets.find(volume);
+                    if (it != offsets.end()) {
+                        // stores volume's offsets
+                        stream << "  <" << VOLUME_TAG << " ";
+                        stream << FIRST_TRIANGLE_ID_ATTR << "=\"" << it->second.first_triangle_id << "\" ";
+                        stream << LAST_TRIANGLE_ID_ATTR << "=\"" << it->second.last_triangle_id << "\">\n";
 
-                            // stores volume's name
-                            if (!volume->name.empty()) {
-                        add_metadata(stream, 3, MetadataType::volume, NAME_KEY, volume->name);
-                            }
+                        // stores volume's name
+                        if (!volume->name.empty()) {
+                            add_metadata(stream, 3, MetadataType::volume, NAME_KEY, volume->name);
+                        }
 
-                            // stores volume's modifier field (legacy, to support old slicers)
-                            if (volume->is_modifier()) {
-                        add_metadata(stream, 3, MetadataType::volume, MODIFIER_KEY, "1");
-                            }
-                            // stores volume's type (overrides the modifier field above)
-                    add_metadata(stream, 3, MetadataType::volume, VOLUME_TYPE_KEY, ModelVolume::type_to_string(volume->type()));
+                        // stores volume's modifier field (legacy, to support old slicers)
+                        if (volume->is_modifier()) {
+                            add_metadata(stream, 3, MetadataType::volume, MODIFIER_KEY, "1");
+                        }
+                        // stores volume's type (overrides the modifier field above)
+                        add_metadata(stream, 3, MetadataType::volume, VOLUME_TYPE_KEY,
+                                     ModelVolume::type_to_string(volume->type()));
 
+                        // is the transform is baked in the mesh ?
+                        if (m_options.bake_transformation_in_mesh != 0) {
+                            // old prusaslicer bake the transform in the mesh.
                             // stores volume's local matrix
-                            stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" " << KEY_ATTR << "=\"" << MATRIX_KEY << "\" " << VALUE_ATTR << "=\"";
-                    const Transform3d matrix = volume->get_matrix() * volume->source.transform.get_matrix();
+                            stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" "
+                                   << KEY_ATTR << "=\"" << MATRIX_KEY << "\" " << VALUE_ATTR << "=\"";
+                            const Transform3d matrix = volume->get_matrix() * volume->source.transform.get_matrix();
                             for (int r = 0; r < 4; ++r) {
                                 for (int c = 0; c < 4; ++c) {
                                     stream << matrix(r, c);
@@ -3752,109 +3948,156 @@ namespace Slic3r {
                                 }
                             }
                             stream << "\"/>\n";
-
-                            // stores volume's source data
-                            {
-                                std::string input_file = xml_escape(m_options.fullpath_sources ? volume->source.input_file : boost::filesystem::path(volume->source.input_file).filename().string());
-                                std::string prefix = std::string("   <") + METADATA_TAG + " " + TYPE_ATTR + "=\"" + VOLUME_TYPE + "\" " + KEY_ATTR + "=\"";
-                                if (! volume->source.input_file.empty()) {
-                                    stream << prefix << SOURCE_FILE_KEY      << "\" " << VALUE_ATTR << "=\"" << input_file << "\"/>\n";
-                                    stream << prefix << SOURCE_OBJECT_ID_KEY << "\" " << VALUE_ATTR << "=\"" << volume->source.object_idx << "\"/>\n";
-                                    stream << prefix << SOURCE_VOLUME_ID_KEY << "\" " << VALUE_ATTR << "=\"" << volume->source.volume_idx << "\"/>\n";
-                                    stream << prefix << SOURCE_OFFSET_X_KEY  << "\" " << VALUE_ATTR << "=\"" << volume->source.mesh_offset(0) << "\"/>\n";
-                                    stream << prefix << SOURCE_OFFSET_Y_KEY  << "\" " << VALUE_ATTR << "=\"" << volume->source.mesh_offset(1) << "\"/>\n";
-                                    stream << prefix << SOURCE_OFFSET_Z_KEY  << "\" " << VALUE_ATTR << "=\"" << volume->source.mesh_offset(2) << "\"/>\n";
-                                }
-                                assert(! volume->source.is_converted_from_inches || ! volume->source.is_converted_from_meters);
-                                if (volume->source.is_converted_from_inches)
-                            stream << prefix << SOURCE_IN_INCHES_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
-                                else if (volume->source.is_converted_from_meters)
-                            stream << prefix << SOURCE_IN_METERS_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
-                        if (volume->source.is_from_builtin_objects)
-                            stream << prefix << SOURCE_IS_BUILTIN_VOLUME_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
-                            }
-
-                            // stores volume's config data
-                            if (file_path == PRUSA_MODEL_CONFIG_FILE) {
-                                assert(volume->config.get().parent == nullptr);
-                                DynamicPrintConfig copy_config = volume->config.get(); 
-                                copy_config.parent = &obj_config_wparent;
-                                for (std::string key : volume->config.keys()) {
-                                    // convert to prusa config
-                                    std::string value = volume->config.opt_serialize(key);
-                                    copy_config.to_prusa(key, value);
-                                    if (!key.empty())
-                                        stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\"" << value << "\"/>\n";
-                                }
-                            } else {
-                                for (const std::string& key : volume->config.keys()) {
-                                    //stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\"" << volume->config.opt_serialize(key) << "\"/>\n";
-                                    std::string value = volume->config.opt_serialize(key);
-                                    if (!value.empty() || key.find("_pattern") == std::string::npos) {
-                                        stream << "  <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\"" << value << "\"/>\n";
-                                    } else {
-                                        std::ofstream log("ERROR_FILE_TO_SEND_TO_MERILL_PLZZZZ.txt", std::ios_base::app);
-                                        const ConfigOption *option = volume->config.option(key);
-                                        log << "error in volume, can't serialize " << key << ": '" << value << "' " << ((option != nullptr)?"exist":"doesn't exist") << "\n";
-                                        if (option != nullptr) {
-                                            log << "type : " << option->type();
-                                            log << ", flags : " << option->flags;
-                                            log << ", phony : " << option->is_phony();
-                                            log << ", serialized : '" << option->serialize() << "'";
-                                            log << "\n";
-                                        }
-                                        log << "Keys in volume:";
-                                        for(const std::string &k : volume->config.keys()) log << " " << k;
-                                        log << "\n";
-                                        if (option != nullptr && option->type() == ConfigOptionType::coEnum) {
-                                            try{
-                                                log << "raw_int_value : " << option->get_int() << "\n";
-                                            } catch (std::exception ex) {}
-                                            log << "enum : " << option->get_int();
-                                            log << "\n";
-                                            const ConfigOptionDef* def = nullptr;
-                                            try {
-                                                def = print_config.get_option_def(key);
-                                            }
-                                            catch (Exception) {}
-                                            if (def != nullptr) {
-                                                log << "map : " << "\n";
-                                                for (int i=0;i<def->enum_def->values().size();++i) {
-                                                    log << "\t" << i << " : " << def->enum_def->label(i) << "->" << def->enum_def->value(i) << "\n";
-                                                }
-                                            }
-                                        }
-                                        if (option != nullptr && option->type() == ConfigOptionType::coInt) {
-                                            log << "int : " << option->get_int();
-                                            log << "\n";
-                                        }
-                                        log.close();
-                                        assert(false);
-                                        add_error("Error while writing '" + key + "': no value. Please open an issue and put the ERROR_FILE_TO_SEND_TO_MERILL_PLZZZZ.txt file created next to the executable for debugging.");
-                                    }
+                        } else {
+                            stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" "
+                                   << KEY_ATTR << "=\"" << MATRIX_KEY << "\" " << VALUE_ATTR << "=\"";
+                            Transform3d matrix = volume->source.transform.get_matrix();
+                            for (int r = 0; r < 4; ++r) {
+                                for (int c = 0; c < 4; ++c) {
+                                    stream << matrix(r, c);
+                                    if (r != 3 || c != 3)
+                                        stream << " ";
                                 }
                             }
-
-                    if (const std::optional<EmbossShape> &es = volume->emboss_shape;
-                        es.has_value())
-                        to_xml(stream, *es, *volume, archive);
-                            
-                    if (const std::optional<TextConfiguration> &tc = volume->text_configuration;
-                        tc.has_value())
-                        TextConfigurationSerialization::to_xml(stream, *tc);
-
-                            // stores mesh's statistics
-                            const RepairedMeshErrors& stats = volume->mesh().stats().repaired_errors;
-                            stream << "   <" << MESH_TAG << " ";
-                            stream << MESH_STAT_EDGES_FIXED        << "=\"" << stats.edges_fixed        << "\" ";
-                            stream << MESH_STAT_DEGENERATED_FACETS << "=\"" << stats.degenerate_facets  << "\" ";
-                            stream << MESH_STAT_FACETS_REMOVED     << "=\"" << stats.facets_removed     << "\" ";
-                            stream << MESH_STAT_FACETS_RESERVED    << "=\"" << stats.facets_reversed    << "\" ";
-                            stream << MESH_STAT_BACKWARDS_EDGES    << "=\"" << stats.backwards_edges    << "\"/>\n";
-
-                            stream << "  </" << VOLUME_TAG << ">\n";
+                            stream << "\"/>\n";
+                            // stores volume's local matrix
+                            stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\" "
+                                   << KEY_ATTR << "=\"" << TRANSFORM_KEY << "\" " << VALUE_ATTR << "=\"";
+                            matrix = volume->get_matrix();
+                            for (int r = 0; r < 4; ++r) {
+                                for (int c = 0; c < 4; ++c) {
+                                    stream << matrix(r, c);
+                                    if (r != 3 || c != 3)
+                                        stream << " ";
+                                }
+                            }
+                            stream << "\"/>\n";
                         }
+
+                        // stores volume's source data
+                        {
+                            std::string input_file = xml_escape(
+                                m_options.fullpath_sources ?
+                                    volume->source.input_file :
+                                    boost::filesystem::path(volume->source.input_file).filename().string());
+                            std::string prefix = std::string("   <") + METADATA_TAG + " " + TYPE_ATTR + "=\"" +
+                                VOLUME_TYPE + "\" " + KEY_ATTR + "=\"";
+                            if (!volume->source.input_file.empty()) {
+                                stream << prefix << SOURCE_FILE_KEY << "\" " << VALUE_ATTR << "=\"" << input_file
+                                       << "\"/>\n";
+                                stream << prefix << SOURCE_OBJECT_ID_KEY << "\" " << VALUE_ATTR << "=\""
+                                       << volume->source.object_idx << "\"/>\n";
+                                stream << prefix << SOURCE_VOLUME_ID_KEY << "\" " << VALUE_ATTR << "=\""
+                                       << volume->source.volume_idx << "\"/>\n";
+                                stream << prefix << SOURCE_OFFSET_X_KEY << "\" " << VALUE_ATTR << "=\""
+                                       << volume->source.mesh_offset(0) << "\"/>\n";
+                                stream << prefix << SOURCE_OFFSET_Y_KEY << "\" " << VALUE_ATTR << "=\""
+                                       << volume->source.mesh_offset(1) << "\"/>\n";
+                                stream << prefix << SOURCE_OFFSET_Z_KEY << "\" " << VALUE_ATTR << "=\""
+                                       << volume->source.mesh_offset(2) << "\"/>\n";
+                            }
+                            assert(!volume->source.is_converted_from_inches ||
+                                   !volume->source.is_converted_from_meters);
+                            if (volume->source.is_converted_from_inches)
+                                stream << prefix << SOURCE_IN_INCHES_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
+                            else if (volume->source.is_converted_from_meters)
+                                stream << prefix << SOURCE_IN_METERS_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
+                            if (volume->source.is_from_builtin_objects)
+                                stream << prefix << SOURCE_IS_BUILTIN_VOLUME_KEY << "\" " << VALUE_ATTR
+                                       << "=\"1\"/>\n";
+                        }
+
+                        // stores volume's config data
+                        if (file_path == PRUSA_MODEL_CONFIG_FILE) {
+                            assert(volume->config.get().parent == nullptr);
+                            DynamicPrintConfig copy_config = volume->config.get();
+                            copy_config.parent = &obj_config_wparent;
+                            for (std::string key : volume->config.keys()) {
+                                // convert to prusa config
+                                std::string value = volume->config.opt_serialize(key);
+                                copy_config.to_prusa(key, value);
+                                if (!key.empty())
+                                    stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE
+                                           << "\" " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\""
+                                           << value << "\"/>\n";
+                            }
+                        } else {
+                            for (const std::string &key : volume->config.keys()) {
+                                // stream << "   <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE << "\"
+                                // " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\"" <<
+                                // volume->config.opt_serialize(key) << "\"/>\n";
+                                std::string value = volume->config.opt_serialize(key);
+                                if (!value.empty() || key.find("_pattern") == std::string::npos) {
+                                    stream << "  <" << METADATA_TAG << " " << TYPE_ATTR << "=\"" << VOLUME_TYPE
+                                           << "\" " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\""
+                                           << value << "\"/>\n";
+                                } else {
+                                    std::ofstream log("ERROR_FILE_TO_SEND_TO_MERILL_PLZZZZ.txt", std::ios_base::app);
+                                    const ConfigOption *option = volume->config.option(key);
+                                    log << "error in volume, can't serialize " << key << ": '" << value << "' "
+                                        << ((option != nullptr) ? "exist" : "doesn't exist") << "\n";
+                                    if (option != nullptr) {
+                                        log << "type : " << option->type();
+                                        log << ", flags : " << option->flags;
+                                        log << ", phony : " << option->is_phony();
+                                        log << ", serialized : '" << option->serialize() << "'";
+                                        log << "\n";
+                                    }
+                                    log << "Keys in volume:";
+                                    for (const std::string &k : volume->config.keys())
+                                        log << " " << k;
+                                    log << "\n";
+                                    if (option != nullptr && option->type() == coEnum) {
+                                        try {
+                                            log << "raw_int_value : " << option->get_int() << "\n";
+                                        } catch (std::exception ex) {}
+                                        log << "enum : " << option->get_int();
+                                        log << "\n";
+                                        const ConfigOptionDef *def = nullptr;
+                                        try {
+                                            def = print_config.get_option_def(key);
+                                        } catch (Exception) {}
+                                        if (def != nullptr) {
+                                            log << "map : "
+                                                << "\n";
+                                            for (int i = 0; i < def->enum_def->values().size(); ++i) {
+                                                log << "\t" << i << " : " << def->enum_def->label(i) << "->"
+                                                    << def->enum_def->value(i) << "\n";
+                                            }
+                                        }
+                                    }
+                                    if (option != nullptr && option->type() == coInt) {
+                                        log << "int : " << option->get_int();
+                                        log << "\n";
+                                    }
+                                    log.close();
+                                    assert(false);
+                                    add_error("Error while writing '" + key +
+                                              "': no value. Please open an issue and put the "
+                                              "ERROR_FILE_TO_SEND_TO_MERILL_PLZZZZ.txt file created next to the "
+                                              "executable for debugging.");
+                                }
+                            }
+                        }
+
+                        if (const std::optional<EmbossShape> &es = volume->emboss_shape; es.has_value())
+                            to_xml(stream, *es, *volume);
+
+                        if (const std::optional<TextConfiguration> &tc = volume->text_configuration; tc.has_value())
+                            TextConfigurationSerialization::to_xml(stream, *tc);
+
+                        // stores mesh's statistics
+                        const RepairedMeshErrors &stats = volume->mesh().stats().repaired_errors;
+                        stream << "   <" << MESH_TAG << " ";
+                        stream << MESH_STAT_EDGES_FIXED << "=\"" << stats.edges_fixed << "\" ";
+                        stream << MESH_STAT_DEGENERATED_FACETS << "=\"" << stats.degenerate_facets << "\" ";
+                        stream << MESH_STAT_FACETS_REMOVED << "=\"" << stats.facets_removed << "\" ";
+                        stream << MESH_STAT_FACETS_RESERVED << "=\"" << stats.facets_reversed << "\" ";
+                        stream << MESH_STAT_BACKWARDS_EDGES << "=\"" << stats.backwards_edges << "\"/>\n";
+
+                        stream << "  </" << VOLUME_TAG << ">\n";
                     }
+                }
                 stream << " </" << OBJECT_TAG << ">\n";
             }
 
@@ -3882,7 +4125,7 @@ bool _3MF_Exporter::_add_custom_gcode_per_print_z_file_to_archive( mz_zip_archiv
             pt::ptree& code_tree = main_tree.add("code", "");
 
             // store data of custom_gcode_per_print_z
-            code_tree.put("<xmlattr>.print_z"   , code.print_z  );
+            code_tree.put("<xmlattr>.print_z"   , unscaled(code.print_z_)  );
             code_tree.put("<xmlattr>.type"      , static_cast<int>(code.type));
             code_tree.put("<xmlattr>.extruder"  , code.extruder );
             code_tree.put("<xmlattr>.color"     , code.color    );
@@ -3984,17 +4227,28 @@ bool is_project_3mf(const std::string& filename)
     return config_found;
 }
 
-bool load_3mf(const char* path, DynamicPrintConfig& config, ConfigSubstitutionContext& config_substitutions, Model* model, bool check_version)
-{
+bool load_3mf(const char *path,
+              DynamicPrintConfig &config,
+              ConfigSubstitutionContext &config_substitutions,
+              Model *model,
+              bool check_version,
+              bool unbake_transformation,
+              std::string *profile_sections) {
     if (path == nullptr || model == nullptr)
         return false;
 
     // All import should use "C" locales for number formatting.
     CNumericLocalesSetter locales_setter;
     _3MF_Importer         importer;
+    const size_t first_object = model->objects().size();
+    importer.unbake_transformation = unbake_transformation;
+    importer.profile_sections = profile_sections;
     bool res = importer.load_model_from_file(path, *model, config, config_substitutions, check_version);
     importer.log_errors();
     handle_legacy_project_loaded(importer.version(), config, importer.prusaslicer_generator_version());
+
+    if (res && !importer.loaded_by_bbs_importer)
+        model->repair_imported_meshes(first_object);
 
     return res;
 }
@@ -4257,36 +4511,43 @@ Transform3d create_fix(const std::optional<Transform3d> &prev, const ModelVolume
     return *prev * fix_trmat;
 }
 
-bool to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg, const ModelVolume &volume, mz_zip_archive &archive){
+void to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg){
     if (svg.path_in_3mf.empty())
-        return true; // EmbossedText OR unwanted store .svg file into .3mf (protection of copyRight)
+        return;
 
     if (!svg.path.empty())
         stream << SVG_FILE_PATH_ATTR << "=\"" << xml_escape_double_quotes_attribute_value(svg.path) << "\" ";
     stream << SVG_FILE_PATH_IN_3MF_ATTR << "=\"" << xml_escape_double_quotes_attribute_value(svg.path_in_3mf) << "\" ";
-
-    std::shared_ptr<std::string> file_data = svg.file_data;
-    assert(file_data != nullptr); 
-    if (file_data == nullptr && !svg.path.empty())
-        file_data = read_from_disk(svg.path);
-    if (file_data == nullptr) {
-        BOOST_LOG_TRIVIAL(warning) << "Can't write svg file no filedata";
-        return false;
-    }
-    const std::string &file_data_str = *file_data; 
-
-    return mz_zip_writer_add_mem(&archive, svg.path_in_3mf.c_str(), 
-        (const void *) file_data_str.c_str(), file_data_str.size(), MZ_DEFAULT_COMPRESSION);
 }
 
 } // namespace
 
-void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume, mz_zip_archive &archive)
+void _3MF_Exporter::_add_emboss_svg_files_to_archive(mz_zip_archive &archive, const Model &model)
+{
+    std::set<std::string> stored_paths;
+    for (const ModelObject &object : model.objects())
+        for (const ModelVolume *volume : object.volumes) {
+            if (!volume->emboss_shape.has_value() || !volume->emboss_shape->svg_file.has_value())
+                continue;
+            const EmbossShape::SvgFile &svg = *volume->emboss_shape->svg_file;
+            // An empty path_in_3mf means this shape has no SVG source to include in the archive.
+            if (svg.path_in_3mf.empty() || stored_paths.count(svg.path_in_3mf) != 0)
+                continue;
+
+            if (svg.file_data == nullptr ||
+                !mz_zip_writer_add_mem(&archive, svg.path_in_3mf.c_str(), (const void *) svg.file_data->c_str(),
+                                       svg.file_data->size(), MZ_DEFAULT_COMPRESSION))
+                BOOST_LOG_TRIVIAL(warning) << "Can't write the SVG source '" << svg.path_in_3mf << "' into the 3MF.";
+            else
+                stored_paths.insert(svg.path_in_3mf);
+        }
+}
+
+void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume)
 {
     stream << "   <" << SHAPE_TAG << " ";
     if (es.svg_file.has_value())
-        if(!to_xml(stream, *es.svg_file, volume, archive))
-            BOOST_LOG_TRIVIAL(warning) << "Can't write svg file defiden embossed shape into 3mf";
+        to_xml(stream, *es.svg_file);
     
     stream << SHAPE_SCALE_ATTR << "=\"" << es.scale << "\" ";
 
@@ -4328,7 +4589,6 @@ std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned i
         fix_tr_mat = get_transform_from_3mf_specs_string(fix_tr_mat_str);
     }
 
-    std::string file_path = get_attribute_value_string(attributes, num_attributes, SVG_FILE_PATH_ATTR);
     std::string file_path_3mf = get_attribute_value_string(attributes, num_attributes, SVG_FILE_PATH_IN_3MF_ATTR);
 
     // MayBe: store also shapes to not store svg
@@ -4339,7 +4599,11 @@ std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned i
     HealedExPolygons final_shape;
     final_shape.is_healed = is_healed;
 
-    EmbossShape::SvgFile svg{file_path, file_path_3mf};
+    std::optional<EmbossShape::SvgFile> svg;
+    // Drop the SVG reference without a 3MF archive path so metadata alone cannot
+    // trigger reading an arbitrary local file.
+    if (!file_path_3mf.empty())
+        svg.emplace(get_attribute_value_string(attributes, num_attributes, SVG_FILE_PATH_ATTR), file_path_3mf);
     return EmbossShape{std::move(shapes), std::move(final_shape), scale, std::move(projection), std::move(fix_tr_mat), std::move(svg)};
 }
 

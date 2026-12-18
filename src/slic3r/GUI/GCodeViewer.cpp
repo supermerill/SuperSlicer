@@ -3,51 +3,61 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "libslic3r/libslic3r.h"
+
+/* G-code display and translucent model shells. Tower shells use configured purge
+   volumes to estimate rectangular bodies with open-side teeth and brims; their
+   heights follow the model or owner object, with a 10 mm minimum. Generated wipe
+   paths are displayed from G-code. Shell volumes own their meshes. */
 #include "GCodeViewer.hpp"
+#include "libslic3r/WipeTowerFootprint.hpp"
 
-#include "libslic3r/BuildVolume.hpp"
-#include "libslic3r/Print.hpp"
-#include "libslic3r/Geometry.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/Utils.hpp"
-#include "libslic3r/LocalesUtils.hpp"
-#include "libslic3r/PresetBundle.hpp"
-
-#include "slic3r/GUI/format.hpp"
-
-#include "GUI_App.hpp"
-#include "MainFrame.hpp"
-#include "Plater.hpp"
-#include "Camera.hpp"
-#include "I18N.hpp"
-#include "format.hpp"
-#include "GUI_Utils.hpp"
-#include "GUI.hpp"
-#include "DoubleSlider.hpp"
-#include "GLCanvas3D.hpp"
-#include "GLToolbar.hpp"
-#include "GUI_Preview.hpp"
-#include "GUI_ObjectManipulation.hpp"
-
-#include <imgui/imgui_internal.h>
-
-#include <GL/glew.h>
-#include <boost/locale/generator.hpp>
-#include <boost/log/trivial.hpp>
-#include <boost/algorithm/string/split.hpp>
-#include <boost/nowide/cstdio.hpp>
-#include <boost/nowide/fstream.hpp>
-#include <boost/property_tree/ptree.hpp>
-#include <boost/property_tree/ini_parser.hpp>
-#include <wx/progdlg.h>
-#include <wx/numformatter.h>
-
-#include <array>
 #include <algorithm>
+#include <array>
 #include <chrono>
 
+#include <boost/algorithm/string/split.hpp>
+#include <boost/locale/generator.hpp>
+#include <boost/log/trivial.hpp>
+#include <boost/nowide/cstdio.hpp>
+#include <boost/nowide/fstream.hpp>
+#include <boost/property_tree/ini_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
+
+#include <GL/glew.h>
+
+#include <imgui/imgui.h>
+#include <imgui/imgui_internal.h>
+
+#include <wx/numformatter.h>
+#include <wx/progdlg.h>
+
+#include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "Camera.hpp"
+#include "DoubleSlider.hpp"
+#include "format.hpp"
+#include "GLCanvas3D.hpp"
+#include "GLToolbar.hpp"
+#include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "GUI_ObjectManipulation.hpp"
+#include "GUI_Preview.hpp"
+#include "GUI_Utils.hpp"
+#include "I18N.hpp"
+#include "MainFrame.hpp"
+#include "Plater.hpp"
+#include "slic3r/GUI/format.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -1100,7 +1110,7 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, s
     ImGuiWrapper& imgui = *wxGetApp().imgui();
 
     auto add_item_to_line = [&imgui](const std::string& txt, const ImVec4& color, float spacing, size_t& current_length) {
-        static const size_t LENGTH_THRESHOLD = 60;
+        static const size_t LENGTH_THRESHOLD = 90;
 
         if (txt.empty())
             return false;
@@ -1628,6 +1638,8 @@ void GCodeViewer::update_shells_color_by_extruder(const DynamicPrintConfig* conf
         m_shells.volumes.update_colors_by_extruder(config);
 }
 
+// Clears viewer-owned rendering buffers, layer metadata, ranges, and statistics while retaining source references.
+// Returns no status; clearing these containers does not acquire ownership of or mutate the referenced G-code result.
 void GCodeViewer::reset()
 {
     m_moves_count = 0;
@@ -1642,11 +1654,12 @@ void GCodeViewer::reset()
     m_tool_colors = std::vector<ColorRGBA>();
     m_filament_colors = std::vector<ColorRGBA>();
     m_extruders_count = 0;
-    m_extruder_ids = std::vector<unsigned char>();
+    m_extruder_ids = std::vector<extruder_index_t>();
     m_filament_diameters = std::vector<float>();
     m_filament_densities = std::vector<float>();
     m_extrusions.reset_ranges();
     m_layers.reset();
+    m_layers_layer_ids.clear();
     m_layers_z_range = { 0, 0 };
     m_roles = std::vector<GCodeExtrusionRole>();
     m_print_statistics.reset();
@@ -1660,6 +1673,14 @@ void GCodeViewer::reset()
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
     m_contained_in_bed = true;
     m_legend_resizer.reset();
+}
+
+// After load() retains a result, maps each displayed Z through its opening move ID; missing heights use the slider's Z-gap rule.
+// Returns an owned vector with one value per displayed Z, leaves viewer state unchanged, and propagates allocation failures.
+std::vector<double> GCodeViewer::get_layers_max_heights() const
+{
+    return calculate_gcode_layer_heights(m_layers.get_zs(), m_layers_layer_ids,
+        m_gcode_result->get().layers_max_height);
 }
 
 void GCodeViewer::render()
@@ -1971,6 +1992,8 @@ void GCodeViewer::export_toolpaths_to_obj(const char* filename) const
     fclose(fp);
 }
 
+// Builds render buffers from ordered result moves; an extrusion opens a layer when its ID meets or exceeds the recorded layer count.
+// The viewer owns generated buffers and IDs, returns no status, and propagates allocation failures.
 void GCodeViewer::load_toolpaths(const GCodeProcessorResult& gcode_result)
 {
     // max index buffer size, in bytes
@@ -2913,6 +2936,7 @@ void GCodeViewer::load_toolpaths(const GCodeProcessorResult& gcode_result)
                 // start a new layer
                 const size_t start_it = (m_layers.empty() && first_travel_s_id != 0) ? first_travel_s_id : last_travel_s_id;
                 m_layers.append(static_cast<double>(move.position.z()), { start_it, move_id });
+                m_layers_layer_ids.emplace_back(move.layer_id);
             } else {
                 // update last layer
                 m_layers.get_ranges().back().last = move_id;
@@ -2942,6 +2966,7 @@ void GCodeViewer::load_toolpaths(const GCodeProcessorResult& gcode_result)
     // replace layers for spiral vase mode
     if (!gcode_result.spiral_vase_layers.empty()) {
         m_layers.reset();
+        m_layers_layer_ids.clear();
         for (const auto& layer : gcode_result.spiral_vase_layers) {
             m_layers.append(layer.first, { layer.second.first, layer.second.second });
         }
@@ -2978,10 +3003,10 @@ void GCodeViewer::load_shells(const Print& print)
         return;
 
     // adds objects' volumes 
-    for (const PrintObject* obj : print.objects()) {
-        const ModelObject* model_obj = obj->model_object();
+    for (const PrintObject& obj : print.objects()) {
+        const ModelObject* model_obj = obj.model_object();
         int object_id = -1;
-        const ModelObjectPtrs model_objects = wxGetApp().plater()->model().objects;
+        const ModelObjectPtrs model_objects = wxGetApp().plater()->model().object_ptrs();
         for (int i = 0; i < static_cast<int>(model_objects.size()); ++i) {
             if (model_obj->id() == model_objects[i]->id()) {
                 object_id = i;
@@ -3000,7 +3025,7 @@ void GCodeViewer::load_shells(const Print& print)
         m_shells.volumes.load_object(model_obj, object_id, instance_ids);
 
         // adjust shells' z if raft is present
-        const SlicingParameters& slicing_parameters = obj->slicing_parameters();
+        const SlicingParameters& slicing_parameters = obj.slicing_parameters();
         if (slicing_parameters.object_print_z_min != 0.0) {
             const Vec3d z_offset = slicing_parameters.object_print_z_min * Vec3d::UnitZ();
             for (size_t i = current_volumes_count; i < m_shells.volumes.volumes.size(); ++i) {
@@ -3039,7 +3064,7 @@ void GCodeViewer::load_shells(const Print& print)
     // search for sinking volumes and replace their mesh with the part of it with positive z
     for (const std::unique_ptr<GLVolume> &v : m_shells.volumes.volumes) {
         if (v->is_sinking()) {
-            TriangleMesh mesh(wxGetApp().plater()->model().objects[v->object_idx()]->volumes[v->volume_idx()]->mesh());
+            TriangleMesh mesh(wxGetApp().plater()->model().objects()[v->object_idx()].volumes[v->volume_idx()]->mesh());
             mesh.transform(v->world_matrix(), true);
             indexed_triangle_set upper_its;
             cut_mesh(mesh.its, 0.0f, &upper_its, nullptr);
@@ -3065,28 +3090,21 @@ void GCodeViewer::load_shells(const Print& print)
     m_max_bounding_box.reset();
 }
 
+// Borrow a Print and append owned translucent tower shells using approximate purge-based display depths and owner/model heights of at least 10 mm; update shell bounds for FFF printers, leave other printer types unchanged, and propagate allocation failures.
 void GCodeViewer::load_wipetower_shell(const Print& print)
 {
-    if (wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() == ptFFF && print.is_step_done(psWipeTower)) {
-        // adds wipe tower's volume
-        const double max_z = print.objects()[0]->model_object()->get_model()->max_z();
-        const PrintConfig& config = print.config();
-        const size_t extruders_count = config.nozzle_diameter.size();
-        if (extruders_count > 1 && config.wipe_tower && !config.complete_objects && config.parallel_objects_step.value == 0) {
-            const WipeTowerData& wipe_tower_data = print.wipe_tower_data();
-            const float depth = wipe_tower_data.depth;
-            const std::vector<std::pair<float, float>> z_and_depth_pairs = wipe_tower_data.z_and_depth_pairs;
-            const float brim_width = wipe_tower_data.brim_width;
-            if (depth != 0.) {
-                m_shells.volumes.load_wipe_tower_preview(config.wipe_tower_x, config.wipe_tower_y, config.wipe_tower_width, depth, z_and_depth_pairs,
-                    max_z, config.wipe_tower_cone_angle, config.wipe_tower_rotation_angle, false, brim_width);
+    if (wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() == ptFFF) {
+        for (const WipeTowerFootprint &tower : wipe_tower_footprints(print)) {
+                const double max_z = tower.object == nullptr ? print.model().max_z() : tower.object->max_z();
+                m_shells.volumes.load_wipe_tower_preview(float(tower.origin.x()), float(tower.origin.y()), float(tower.width),
+                    float(wipe_tower_preview_depth(print.full_print_config(), tower.width)), float(std::max(max_z, 10.0)),
+                    float(tower.rotation), float(tower.brim_width));
                 const std::unique_ptr<GLVolume> &volume = m_shells.volumes.volumes.back();
                 volume->color.a(0.25f);
                 volume->force_native_color = true;
                 volume->set_render_color(true);
                 m_shells_bounding_box.merge(volume->transformed_bounding_box());
                 m_max_bounding_box.reset();
-            }
         }
     }
 }
@@ -3132,9 +3150,13 @@ void GCodeViewer::refresh_render_paths(bool keep_sequential_current_first, bool 
         case EViewType::Chronology:     { color = m_extrusions.ranges.elapsed_time[static_cast<size_t>(m_time_estimate_mode)].get_color_at(path.elapsed_time); break; } //TODO: 
         case EViewType::VolumetricRate: { color = m_extrusions.ranges.volumetric_rate.get_color_at(path.volumetric_rate); break; }
         case EViewType::VolumetricFlow: { color = m_extrusions.ranges.volumetric_flow.get_color_at(path.volumetric_flow); break; }
-        case EViewType::Tool:           { color = m_tool_colors[path.extruder_id]; break; }
-        case EViewType::Filament:       { color = m_filament_colors[path.extruder_id]; break; }
-        case EViewType::Object:         { color = path.object_id == 0 ? ColorRGBA::DARK_GRAY() : get_a_color(path.object_id); break; }
+        case EViewType::Tool:           { color = m_tool_colors[static_cast<size_t>(path.extruder_id)]; break; }
+        case EViewType::Filament:       { color = m_filament_colors[static_cast<size_t>(path.extruder_id)]; break; }
+        case EViewType::Object: {
+            color = path.object_id == GCodeProcessorResult::OBJECT_INSTANCE_ID_NONE ?
+                        ColorRGBA::DARK_GRAY() : get_a_color(path.object_id);
+            break;
+        }
         case EViewType::ColorPrint:     {
             if (path.cp_color_id >= static_cast<unsigned char>(m_tool_colors.size()))
                 color = ColorRGBA::GRAY();
@@ -3397,7 +3419,9 @@ void GCodeViewer::refresh_render_paths(bool keep_sequential_current_first, bool 
         TBuffer& buffer = const_cast<TBuffer&>(m_buffers[tbuffer_id]); // this break const-correctness
         if (buffer.paths.size() <= path_id) return; // invalid data check
         const Path& path = buffer.paths[path_id];
-        if (m_tool_colors.size() <= path.extruder_id) return; // invalid data check
+        if (path.extruder_id == EXTRUDER_ID_UNKNOWN || path.extruder_id < EXTRUDER_ID_UNKNOWN ||
+            m_tool_colors.size() <= static_cast<size_t>(path.extruder_id))
+            return; // invalid data check
         const Path::Sub_Path& sub_path = path.sub_paths[sub_path_id];
         if (m_sequential_view.current.last < sub_path.first.s_id || sub_path.last.s_id < m_sequential_view.current.first)
             continue;
@@ -3942,12 +3966,17 @@ void GCodeViewer::render_toolpaths()
                 switch (buffer.render_primitive_type)
                 {
                 case TBuffer::ERenderPrimitiveType::Line: {
+                    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
+                        float lwidth  = 1.f;
 #if ENABLE_GL_CORE_PROFILE
-                    if (!OpenGLManager::get_gl_info().is_core_profile())
-                        glsafe(::glLineWidth(static_cast<GLfloat>(line_width(camera.get_zoom()))));
+                        lwidth = line_width(camera.get_zoom());
 #else
-                    glsafe(::glLineWidth(static_cast<GLfloat>(line_width(zoom))));
+                        lwidth = line_width(zoom);
 #endif // ENABLE_GL_CORE_PROFILE
+                        lwidth = std::min(OpenGLManager::get_gl_info().get_max_line_width(), lwidth);
+                        lwidth = std::max(OpenGLManager::get_gl_info().get_min_line_width(), lwidth);
+                        glsafe(::glLineWidth(lwidth));
+                    }
                     render_as_lines(it_path, buffer.render_paths.end(), *shader, uniform_color);
                     break;
                 }
@@ -4258,19 +4287,19 @@ void GCodeViewer::render_legend(float& legend_height)
             return ret;
     };
 
-    auto color_print_ranges = [this](unsigned char extruder_id, const std::vector<CustomGCode::Item>& custom_gcode_per_print_z) {
+    auto color_print_ranges = [this](extruder_index_t extruder_id, const std::vector<CustomGCode::Item>& custom_gcode_per_print_z) {
         std::vector<std::pair<ColorRGBA, std::pair<double, double>>> ret;
         ret.reserve(custom_gcode_per_print_z.size());
 
         for (const auto& item : custom_gcode_per_print_z) {
-            if (extruder_id + 1 != static_cast<unsigned char>(item.extruder))
+            if (static_cast<size_t>(extruder_id) + 1 != item.extruder)
                 continue;
 
             if (item.type != ColorChange)
                 continue;
 
             const std::vector<double> zs = m_layers.get_zs();
-            auto lower_b = std::lower_bound(zs.begin(), zs.end(), item.print_z - Slic3r::DoubleSlider::epsilon());
+            auto lower_b = std::lower_bound(zs.begin(), zs.end(), unscaled(item.print_z_) - Slic3r::DoubleSlider::epsilon());
             if (lower_b == zs.end())
                 continue;
 
@@ -4370,10 +4399,11 @@ void GCodeViewer::render_legend(float& legend_height)
     }
 
     // get used filament (meters and grams) from used volume in respect to the active extruder
-    auto get_used_filament_from_volume = [this, imperial_units](double volume, int extruder_id) {
+    auto get_used_filament_from_volume = [this, imperial_units](double volume, extruder_index_t extruder_id) {
+        const size_t extruder_index = static_cast<size_t>(extruder_id);
         double koef = imperial_units ? 1.0 / ObjectManipulation::in_to_mm : 0.001;
-        std::pair<double, double> ret = { koef * volume / (PI * sqr(0.5 * m_filament_diameters[extruder_id])),
-                                          volume * m_filament_densities[extruder_id] * 0.001 };
+        std::pair<double, double> ret = { koef * volume / (PI * sqr(0.5 * m_filament_diameters[extruder_index])),
+                                          volume * m_filament_densities[extruder_index] * 0.001 };
         return ret;
     };
 
@@ -4381,14 +4411,15 @@ void GCodeViewer::render_legend(float& legend_height)
         // calculate used filaments data
         used_filaments_m = std::vector<double>(m_extruders_count, 0.0);
         used_filaments_g = std::vector<double>(m_extruders_count, 0.0);
-        for (size_t extruder_id : m_extruder_ids) {
+        for (extruder_index_t extruder_id : m_extruder_ids) {
             if (m_print_statistics.volumes_per_extruder.find(extruder_id) == m_print_statistics.volumes_per_extruder.end())
                 continue;
             double volume = m_print_statistics.volumes_per_extruder.at(extruder_id);
 
             auto [used_filament_m, used_filament_g] = get_used_filament_from_volume(volume, extruder_id);
-            used_filaments_m[extruder_id] = used_filament_m;
-            used_filaments_g[extruder_id] = used_filament_g;
+            const size_t extruder_index = static_cast<size_t>(extruder_id);
+            used_filaments_m[extruder_index] = used_filament_m;
+            used_filaments_g[extruder_index] = used_filament_g;
         }
 
         std::string longest_used_filament_string;
@@ -4417,7 +4448,7 @@ void GCodeViewer::render_legend(float& legend_height)
         assert(m_objects_count == m_print_statistics.volumes_per_role_per_extruder_per_object.size());
         for (auto [object_idx, volumes_per_role_per_extruder] : m_print_statistics.volumes_per_role_per_extruder_per_object) {
             assert(object_idx < m_objects_count);
-            for (size_t extruder_id : m_extruder_ids) {
+            for (extruder_index_t extruder_id : m_extruder_ids) {
                 if (volumes_per_role_per_extruder.find(extruder_id) == volumes_per_role_per_extruder.end()) {
                     continue;
                 }
@@ -4585,11 +4616,12 @@ void GCodeViewer::render_legend(float& legend_height)
         }
         case EViewType::Tool:                 {
             // shows only extruders actually used
-            for (unsigned char extruder_id : m_extruder_ids) {
-              if (m_tool_colors.size() > extruder_id) {
-                if (used_filaments_m[extruder_id] > 0.0 && used_filaments_g[extruder_id] > 0.0)
-                    append_item(EItemType::Rect, m_tool_colors[extruder_id], _u8L("Extruder") + " " + std::to_string(extruder_id + 1),
-                        true, "", 0.0f, 0.0f, offsets, used_filaments_m[extruder_id], used_filaments_g[extruder_id]);
+            for (extruder_index_t extruder_id : m_extruder_ids) {
+              const size_t extruder_index = static_cast<size_t>(extruder_id);
+              if (m_tool_colors.size() > extruder_index) {
+                if (used_filaments_m[extruder_index] > 0.0 && used_filaments_g[extruder_index] > 0.0)
+                    append_item(EItemType::Rect, m_tool_colors[extruder_index], _u8L("Extruder") + " " + std::to_string(extruder_id + 1),
+                        true, "", 0.0f, 0.0f, offsets, used_filaments_m[extruder_index], used_filaments_g[extruder_index]);
               }
             }
             break;
@@ -4598,9 +4630,10 @@ void GCodeViewer::render_legend(float& legend_height)
         {
             // shows only filament actually used
             size_t i = 0;
-            for (unsigned char extruder_id : m_extruder_ids) {
-                if (m_filament_colors.size() > extruder_id) {
-                    append_item(EItemType::Rect, m_filament_colors[extruder_id], _u8L("Filament") + " " + std::to_string(extruder_id + 1),
+            for (extruder_index_t extruder_id : m_extruder_ids) {
+                const size_t extruder_index = static_cast<size_t>(extruder_id);
+                if (m_filament_colors.size() > extruder_index) {
+                    append_item(EItemType::Rect, m_filament_colors[extruder_index], _u8L("Filament") + " " + std::to_string(extruder_id + 1),
                                 true, "", 0.0f, 0.0f, offsets, used_filaments_m[i], used_filaments_g[i]);
                     i++;
                 }
@@ -4615,7 +4648,7 @@ void GCodeViewer::render_legend(float& legend_height)
                     // shows only Object actually used
                     if (used_filaments_m[object_id] > 0) {
                         append_item(EItemType::Rect,
-                                    (object_id == 0 ? ColorRGBA::DARK_GRAY() : get_a_color(object_id)),
+                                    get_a_color(object_id),
                                     m_objects_ids[object_id], true, "", 0.0f, 0.0f, offsets,
                                     used_filaments_m[object_id], used_filaments_g[object_id]);
                     }
@@ -4627,7 +4660,7 @@ void GCodeViewer::render_legend(float& legend_height)
         {
             const std::vector<CustomGCode::Item>& custom_gcode_per_print_z = wxGetApp().is_editor() ? wxGetApp().plater()->model().custom_gcode_per_print_z.gcodes : m_custom_gcode_per_print_z;
             size_t total_items = 1;
-            for (unsigned char i : m_extruder_ids) {
+            for (extruder_index_t i : m_extruder_ids) {
                 total_items += color_print_ranges(i, custom_gcode_per_print_z).size();
             }
 
@@ -4659,20 +4692,21 @@ void GCodeViewer::render_legend(float& legend_height)
             }
             else { // multi extruder use case
                 // shows only extruders actually used
-                for (unsigned char i : m_extruder_ids) {
-                  if (m_tool_colors.size() > i) {
+                for (extruder_index_t i : m_extruder_ids) {
+                  const size_t extruder_index = static_cast<size_t>(i);
+                  if (m_tool_colors.size() > extruder_index) {
                     const std::vector<std::pair<ColorRGBA, std::pair<double, double>>> cp_values = color_print_ranges(i, custom_gcode_per_print_z);
                     const int items_cnt = static_cast<int>(cp_values.size());
                     if (items_cnt == 0)
                         // There are no color changes, but there are some pause print or custom Gcode
-                        append_item(EItemType::Rect, m_tool_colors[i], _u8L("Extruder") + " " + std::to_string(i + 1) + " " + _u8L("default color"));
+                        append_item(EItemType::Rect, m_tool_colors[extruder_index], _u8L("Extruder") + " " + std::to_string(i + 1) + " " + _u8L("default color"));
                     else {
                         for (int j = items_cnt; j >= 0; --j) {
                             // create label for color change item
                             std::string label = _u8L("Extruder") + " " + std::to_string(i + 1);
                             if (j == 0) {
                                 label += " " + upto_label(cp_values.front().second.first);
-                                append_item(EItemType::Rect, m_tool_colors[i], label);
+                                append_item(EItemType::Rect, m_tool_colors[extruder_index], label);
                                 break;
                             }
                             else if (j == items_cnt) {
@@ -4916,12 +4950,13 @@ void GCodeViewer::render_legend(float& legend_height)
                 add_strings_row_to_table(_u8L("Print settings") + ":", ImGuiWrapper::get_COL_LIGHT(),
                     trim_text_if_needed(m_settings_ids.print), ImGuiWrapper::to_ImVec4(ColorRGBA::WHITE()));
             if (!m_settings_ids.filament.empty()) {
-                for (unsigned char i : m_extruder_ids) {
-                    if (i < static_cast<unsigned char>(m_settings_ids.filament.size()) && !m_settings_ids.filament[i].empty()) {
+                for (extruder_index_t i : m_extruder_ids) {
+                    const size_t extruder_index = static_cast<size_t>(i);
+                    if (extruder_index < m_settings_ids.filament.size() && !m_settings_ids.filament[extruder_index].empty()) {
                         std::string txt = _u8L("Filament");
                         txt += (m_extruder_ids.size() == 1) ? ":" : " " + std::to_string(i + 1);
                         add_strings_row_to_table(txt, ImGuiWrapper::get_COL_LIGHT(),
-                            trim_text_if_needed(m_settings_ids.filament[i]), ImGuiWrapper::to_ImVec4(ColorRGBA::WHITE()));
+                            trim_text_if_needed(m_settings_ids.filament[extruder_index]), ImGuiWrapper::to_ImVec4(ColorRGBA::WHITE()));
                     }
                 }
             }

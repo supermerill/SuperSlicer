@@ -1,19 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_WifiConfigDialog_hpp_
 #define slic3r_WifiConfigDialog_hpp_
 
-#include "GUI_Utils.hpp"
+#include <string>
 
-#include "../Utils/WifiScanner.hpp"
-
-#include <wx/event.h>
 #include <wx/dialog.h>
-#include <wx/combobox.h>
-#include <wx/textctrl.h>
+#include <wx/event.h>
+#include <wx/string.h>
 
-#include "Widgets/ComboBox.hpp"
-#include "Widgets/TextInput.hpp"
+#include "GUI_Utils.hpp"
+class ComboBox;
+class TextInput;
 
 namespace Slic3r {
+class WifiScanner;
+
 namespace GUI {
 
 class RemovableDriveManager;

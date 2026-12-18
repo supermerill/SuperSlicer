@@ -1,7 +1,11 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Lukáš Matěna @lukasmatena, Roman Beránek @zavorka
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+#include "Thread.hpp"
+
 #ifdef _WIN32
 	#include <windows.h>
 	#include <boost/nowide/convert.hpp>
@@ -15,15 +19,17 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <locale>
 #include <mutex>
 #include <random>
+#include <string>
 #include <thread>
 #include <time.h>
 #include <chrono>
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 
-#include "Thread.hpp"
 #include "Utils.hpp"
 #include "LocalesUtils.hpp"
 
@@ -133,7 +139,6 @@ std::optional<std::string> get_current_thread_name()
 	s_fnGetThreadDescription(::GetCurrentThread(), &ptr);
 	return (ptr == nullptr) ? std::string() : boost::nowide::narrow(ptr);
 }
-
 #else // _WIN32
 
 #ifdef __APPLE__
@@ -239,6 +244,8 @@ void not_parallel_for(size_t begin, size_t size, std::function<void(size_t)> pro
 #endif
 
 static thread_local ThreadData s_thread_data;
+static std::optional<uint32_t> s_random_seed;
+
 ThreadData& thread_data()
 {
 	return s_thread_data;
@@ -246,18 +253,38 @@ ThreadData& thread_data()
 
 std::mt19937&   ThreadData::random_generator() {
     if (! m_random_generator_initialized) {
-        std::random_device rd;
-        m_random_generator.seed(rd()); //can also be initialized by clock() + std::this_thread::get_id().hash()
+        if (s_random_seed) {
+            m_random_generator.seed(*s_random_seed);
+        } else {
+            std::random_device rd;
+            m_random_generator.seed(rd()); //can also be initialized by clock() + std::this_thread::get_id().hash()
+        }
         m_random_generator_initialized = true;
     }
     return m_random_generator;
 }
 
+void ThreadData::seed_random_generator(uint32_t seed)
+{
+    m_random_generator.seed(seed);
+    m_random_generator_initialized = true;
+}
+
+void set_random_seed(uint32_t seed)
+{
+    s_random_seed = seed;
+    thread_data().seed_random_generator(seed);
+}
+
 // Thread-safe function that returns a random number between 0 and max (inclusive, like rand()).
 int safe_rand(int max) {
     std::mt19937 &generator = thread_data().random_generator();
-    std::uniform_int_distribution<int> distribution(0, max);
-    return distribution(generator);
+    // std::uniform_int_distribution is implementation-defined; scale one 32-bit draw instead.
+    return int((uint64_t(generator()) * (uint64_t(max) + 1)) >> 32);
+}
+
+double safe_rand_unit() {
+    return safe_rand(INT32_MAX) / double(INT32_MAX);
 }
 
 // Spawn (n - 1) worker threads on Intel TBB thread pool and name them by an index and a system thread ID.

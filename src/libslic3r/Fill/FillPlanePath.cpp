@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2022 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ ported from lib/Slic3r/Fill/Concentric.pm:
@@ -6,12 +7,14 @@
 ///|/ Copyright (c) 2012 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../ClipperUtils.hpp"
-#include "../ShortestPath.hpp"
-#include "../Surface.hpp"
 
 #include "FillPlanePath.hpp"
+
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ShortestPath.hpp"
+#include "libslic3r/Surface.hpp"
 
 namespace Slic3r {
 
@@ -157,7 +160,7 @@ void FillPlanePath::_fill_surface_single(
     if (params.dont_connect() || params.density > 0.5 || all_poly.size() <= 1)
         chained = chain_polylines(std::move(all_poly));
     else
-        connect_infill(std::move(all_poly), expolygon, chained, scale_t(this->get_spacing()), params);
+        connect_infill(std::move(all_poly), expolygon, chained, scale_i(this->get_spacing()), params);
     // paths must be repositioned and rotated back
     for (Polyline &pl : chained) {
         pl.translate(double(shift.x()), double(shift.y()));

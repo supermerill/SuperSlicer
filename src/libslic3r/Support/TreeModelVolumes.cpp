@@ -1,27 +1,11 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-// Tree supports by Thomas Rahm, losely based on Tree Supports by CuraEngine.
-// Original source of Thomas Rahm's tree supports:
-// https://github.com/ThomasRahm/CuraEngine
-//
-// Original CuraEngine copyright:
-// Copyright (c) 2021 Ultimaker B.V.
-// CuraEngine is released under the terms of the AGPLv3 or higher.
 
 #include "TreeModelVolumes.hpp"
-#include "TreeSupportCommon.hpp"
-
-#include "../BuildVolume.hpp"
-#include "../ClipperUtils.hpp"
-#include "../Flow.hpp"
-#include "../Layer.hpp"
-#include "../Point.hpp"
-#include "../Print.hpp"
-#include "../PrintConfig.hpp"
-#include "../Utils.hpp"
-#include "../format.hpp"
 
 #include <string_view>
 
@@ -29,6 +13,27 @@
 
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_group.h>
+
+#include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/format.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "TreeSupportCommon.hpp"
+
+// Tree supports by Thomas Rahm, losely based on Tree Supports by CuraEngine.
+// Original source of Thomas Rahm's tree supports:
+// https://github.com/ThomasRahm/CuraEngine
+//
+// Original CuraEngine copyright:
+// Copyright (c) 2021 Ultimaker B.V.
+// CuraEngine is released under the terms of the AGPLv3 or higher.
 
 namespace Slic3r::FFFTreeSupport
 {
@@ -48,7 +53,7 @@ static Polygons calculateMachineBorderCollision(Polygon machine_border)
     return {};
 #else
     //FIXME offsetting by 1000mm easily overflows int32_tr coordinate.
-    Polygons out = offset(machine_border, scaled<float>(1000.), jtMiter, 1.2);
+    Polygons out = offset(machine_border, scale_d(1000.), jtMiter, 1.2);
     machine_border.reverse(); // Makes the polygon negative so that we subtract the actual volume from the collision area.
     out.emplace_back(std::move(machine_border));
     return out;
@@ -115,7 +120,7 @@ TreeModelVolumes::TreeModelVolumes(
         tbb::parallel_for(tbb::blocked_range<size_t>(num_raft_layers, num_layers, std::min<size_t>(1, std::max<size_t>(16, num_layers / (8 * tbb::this_task_arena::max_concurrency())))),
             [&](const tbb::blocked_range<size_t> &range) {
             for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx)
-                outlines[layer_idx] = polygons_simplify(to_polygons(print_object.get_layer(layer_idx - num_raft_layers)->lslices()), mesh_settings.resolution, polygons_strictly_simple);
+                outlines[layer_idx] = polygons_simplify(to_polygons(print_object.layer(layer_idx - num_raft_layers).lslices()), mesh_settings.resolution, polygons_strictly_simple);
         });
     }
 #endif
@@ -272,7 +277,7 @@ void TreeModelVolumes::precalculate(const PrintObject& print_object, const coord
             // Collect expolygons in reverse order (largest to smallest).
             std::vector<std::pair<Slic3r::ExPolygons, SVG::ExPolygonAttributes>> expolygons_with_attributes;
             for (int k = int(j - 1); k >= int(i); -- k) {
-                std::string legend = format("radius-%1%", unscaled<float>(sorted[k].first.first));
+                std::string legend = format("radius-%1%", float(unscaled(sorted[k].first.first)));
                 expolygons_with_attributes.push_back({ union_ex(sorted[k].second), SVG::ExPolygonAttributes(legend, std::string(colors[(k - int(i)) % num_colors]), 1.) });
                 SVG::export_expolygons(debug_out_path("treesupport_cache-%s-%d-%s.svg", name.data(), sorted[i].first.second, legend.c_str()), { expolygons_with_attributes.back() });
             }
@@ -545,6 +550,8 @@ void TreeModelVolumes::calculateCollision(const coord_t radius, const LayerIndex
                     for (LayerIndex layer_idx = range.begin(); layer_idx != range.end(); ++ layer_idx) {
                         LayerIndex layer_idx_below = layer_idx - z_distance_bottom_layers - 1;
                         assert(layer_idx_below >= 0);
+                        assert(layer_idx < collision_areas_offsetted.end());
+                        assert(layer_idx_below < outlines.size());
                         const Polygons &current = collision_areas_offsetted[layer_idx];
                         const Polygons &below   = outlines[layer_idx_below];
                         Polygons placable = diff(
@@ -664,10 +671,13 @@ void TreeModelVolumes::calculateAvoidance(const std::vector<RadiusLayerPair> &ke
             // Limiting the offset step so that unioning the shrunk latest_avoidance with the current layer collisions
             // will not create gaps in the resulting avoidance region letting a tree support branch tunneling through an object wall.
             float move_step      = 1.9 * std::max(task.radius, m_current_min_xy_dist);
+            // Threshold must be >= 0.5 to prevent division by zero when move_step is cast to int in round_up_divide
+            // Note: Early return skips cache insertion (line 709), causing getAvoidance() to recalculate on every access
+            if (move_step < 0.5f) return;
             int   move_steps     = round_up_divide<int>(max_move, move_step);
             assert(move_steps > 0);
             float last_move_step = max_move - (move_steps - 1) * move_step;
-            if (last_move_step < scaled<float>(0.05)) {
+            if (last_move_step < scale_d(0.05)) {
                 assert(move_steps >= 1);
                 if (move_steps > 1) {
                     // Avoid taking a very short last step, stretch the other steps a bit instead.

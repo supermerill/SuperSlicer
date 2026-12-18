@@ -1,38 +1,41 @@
-// The following code for merging circles into arches originates from https://github.com/FormerLurker/ArcWelderLib
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Arc Welder: Anti-Stutter Library
-//
-// Compresses many G0/G1 commands into G2/G3(arc) commands where possible, ensuring the tool paths stay within the specified resolution.
-// This reduces file size and the number of gcodes per second.
-//
-// Uses the 'Gcode Processor Library' for gcode parsing, position processing, logging, and other various functionality.
-//
-// Copyright(C) 2021 - Brad Hochgesang
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// This program is free software : you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published
-// by the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
-// GNU Affero General Public License for more details.
-//
-//
-// You can contact the author at the following email address: 
-// FormerLurker@pm.me
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// change for superslicer: better handling for 2Pi & PI arcs.
-// todo: move start & end point to have a better center (a diff of ~40 unit in radius can move the center by ~50000)
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/ The following code for merging circles into arches originates from https://github.com/FormerLurker/ArcWelderLib
+///|/
+///|/ /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///|/ Arc Welder: Anti-Stutter Library
+///|/
+///|/ Compresses many G0/G1 commands into G2/G3(arc) commands where possible, ensuring the tool paths stay within the specified resolution.
+///|/ This reduces file size and the number of gcodes per second.
+///|/
+///|/ Uses the 'Gcode Processor Library' for gcode parsing, position processing, logging, and other various functionality.
+///|/
+///|/ Copyright(C) 2021 - Brad Hochgesang
+///|/ /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///|/ This program is free software : you can redistribute it and/or modify
+///|/ it under the terms of the GNU Affero General Public License as published
+///|/ by the Free Software Foundation, either version 3 of the License, or
+///|/ (at your option) any later version.
+///|/
+///|/ This program is distributed in the hope that it will be useful,
+///|/ but WITHOUT ANY WARRANTY; without even the implied warranty of
+///|/ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+///|/ GNU Affero General Public License for more details.
+///|/
+///|/
+///|/ You can contact the author at the following email address:
+///|/ FormerLurker@pm.me
+///|/ /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///|/ change for superslicer: better handling for 2Pi & PI arcs.
+///|/ todo: move start & end point to have a better center (a diff of ~40 unit in radius can move the center by ~50000)
+///|/ /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
 
 #include "ArcWelder.hpp"
 #include "Circle.hpp"
 
-#include "../MultiPoint.hpp"
-#include "../Polygon.hpp"
+#include "libslic3r/MultiPoint.hpp"
+#include "libslic3r/Polygon.hpp"
 
 #include <numeric>
 #include <random>
@@ -319,7 +322,7 @@ static std::optional<Circle> try_create_circle(const Points::const_iterator begi
             Vec2i64 v = last_point - first_point;
             Vec2d   vd = v.cast<double>();
             double  ld = v.squaredNorm();
-            if (ld > sqr(scaled<double>(0.0015))) {
+            if (ld > sqr(scale_d(0.0015))) {
                 Vec2i64 c = (first_point.cast<int64_t>() + last_point.cast<int64_t>()) / 2;
                 Vec2i64 prev_point = first_point;
                 int     prev_side = sign(v.dot(prev_point - c));
@@ -635,7 +638,7 @@ float arc_length(const Vec2f &start_pos, const Vec2f &end_pos, Vec2f &center_pos
 // returns the new end iterator.
 static inline Segments::iterator douglas_peucker_in_place(Segments::iterator begin, Segments::iterator end, const double tolerance)
 {
-    return douglas_peucker<int64_t>(begin, end, begin, tolerance, [](const Segment &s) { return s.point; });
+    return douglas_peucker_impl(begin, end, begin, tolerance, [](const Segment &s) { return s.point; });
 }
 
 Path fit_path(const Points &src_in, double tolerance, double fit_circle_percent_tolerance)
@@ -649,7 +652,7 @@ Path fit_path(const Points &src_in, double tolerance, double fit_circle_percent_
     if (tolerance <= 0 || src_in.size() <= 2) {
         // No simplification, just convert.
         std::transform(src_in.begin(), src_in.end(), std::back_inserter(out), [](const Point &p) -> Segment { return { p }; });
-    } else if (double tolerance_fine = std::max(0.03 * tolerance, scaled<double>(0.000060)); 
+    } else if (double tolerance_fine = std::max(0.03 * tolerance, scale_d(0.000060)); 
         fit_circle_percent_tolerance <= 0 || tolerance_fine > 0.5 * tolerance) {
         // Convert and simplify to a polyline.
         std::transform(src_in.begin(), src_in.end(), std::back_inserter(out), [](const Point &p) -> Segment { return { p }; });
@@ -751,7 +754,7 @@ Path fit_path(const Points &src_in, double tolerance, double fit_circle_percent_
                     Line line(arc->start_point, arc->end_point);
                     bool arc_valid = false;
                     for (auto it2 = std::next(begin); it2 != std::prev(end); ++ it2)
-                        if (line_alg::distance_to_squared(line, *it2) > tolerance2) {
+                        if (line.distance_to_squared(*it2) > tolerance2) {
                             // Polyline could not be fitted by a line segment, thus the arc is considered valid.
                             arc_valid = true;
                             break;
@@ -763,7 +766,7 @@ Path fit_path(const Points &src_in, double tolerance, double fit_circle_percent_
             }
 #endif
             if (arc) {
-                // printf("Arc radius: %lf, length: %lf\n", unscaled<double>(arc->radius), arc_length(arc->start_point.cast<double>(), arc->end_point.cast<double>(), arc->radius));
+                // printf("Arc radius: %lf, length: %lf\n", unscaled(arc->radius), arc_length(arc->start_point.cast<double>(), arc->end_point.cast<double>(), arc->radius));
                 // If there is a trailing polyline, decimate it first before saving a new arc.
                 if (out.size() - begin_pl_idx > 2) {
                     // Decimating linear segmens only.
@@ -782,8 +785,8 @@ Path fit_path(const Points &src_in, double tolerance, double fit_circle_percent_
                     }
                     //const Point& p1 = out[begin_pl_idx].point;
                     //const Point& p2 = out.back().point;
-                    //assert(p2.distance_to_square(p1) > sqr(scaled<double>(0.0011)));
-                    assert(length > scaled<double>(0.0011));
+                    //assert(p2.distance_to_square(p1) > sqr(scale_d(0.0011)));
+                    assert(length > scale_d(0.0011));
                 }
 #endif
                 // test for special cases
@@ -919,7 +922,12 @@ void reverse(Path &path)
         assert(prev->orientation == Orientation::Unknown);
         for (auto it = std::next(prev); it != path.end(); ++ it) {
             prev->radius      = it->radius;
-            prev->orientation = it->orientation == Orientation::CCW ? Orientation::CW : Orientation::CCW;
+            if (prev->radius == 0) {
+                assert(it->orientation == Orientation::Unknown);
+                prev->orientation = Orientation::Unknown;
+            } else {
+                prev->orientation = it->orientation == Orientation::CCW ? Orientation::CW : Orientation::CCW;
+            }
 #ifdef _DEBUG
             prev->length = it->length;
             prev->center = it->center;
@@ -1031,6 +1039,71 @@ double clip_end(Path &path, coordf_t distance)
     return distance;
 }
 
+
+double clip_end_old_size(Path &path, coordf_t distance)
+{
+#ifdef _DEBUG
+    for (size_t i = 1; i < path.size(); i++) {
+        if (path[i].radius) {
+            coordf_t new_length = segment_length<coordf_t>(path[i - 1], path[i]);
+            assert(is_approx(new_length, path[i].length, EPSILON));
+        }
+    }
+#endif
+    while (distance > 0) {
+        const Segment last = path.back();
+        path.pop_back();
+        if (path.empty())
+            break;
+        if (last.linear()) {
+            // Linear segment
+            Vec2d  v    = (path.back().point - last.point).cast<coordf_t>();
+            double lsqr = v.squaredNorm();
+            if (lsqr > sqr(distance + SCALED_EPSILON)) {
+                path.push_back({ last.point + Point::round(v * (distance / sqrt(lsqr))) });
+                // Length to go is zero.
+                return sqrt(lsqr);
+            }
+            distance -= sqrt(lsqr);
+            // check if not the same point as the one we just deleted.
+            if (distance < 0) {
+                assert(distance > -SCALED_EPSILON);
+                path.push_back(last);
+            }
+        } else {
+            // Circular segment
+            double angle = arc_angle(path.back().point.cast<double>(), last.point.cast<double>(), last.radius);
+            double len   = std::abs(last.radius) * angle;
+            if (len > distance + SCALED_EPSILON) {
+                // Rotate the segment end point in reverse towards the start point.
+                if (last.ccw())
+                    angle *= -1.;
+                path.push_back({
+                    last.point.rotated(angle * (distance / len), Point::round(
+                        arc_center(path.back().point.cast<double>(), last.point.cast<double>(), double(last.radius), last.ccw()))),
+                    last.radius, last.orientation });
+#ifdef _DEBUG
+                path.back().length = segment_length<coordf_t>(path[path.size()-2], path.back());
+                path.back().center = arc_center_scalar(path[path.size()-2].point, path.back().point, path.back().radius, path.back().ccw());
+                for (size_t i = 1; i < path.size(); i++) {
+                    if(path[i].radius)
+                        assert(is_approx(segment_length<coordf_t>(path[i-1], path[i]), path[i].length, EPSILON));
+                }
+#endif
+                // Length to go is zero.
+                return len;
+            }
+            distance -= len;
+        }
+    }
+    assert(path.size() > 1);
+    assert(path[path.size() - 2].point.distance_to(path.back().point) > SCALED_EPSILON);
+
+    // Return remaining distance to go.
+    assert(distance >= -SCALED_EPSILON);
+    return 0;
+}
+
 PathSegmentProjection point_to_path_projection(const Path &path, const Point &point, double search_radius2)
 {
     assert(path.size() != 1);
@@ -1063,7 +1136,7 @@ PathSegmentProjection point_to_path_projection(const Path &path, const Point &po
                 // Linear segment
                 Point proj;
                 // distance_to_squared() will possibly return the start or end point of a line segment.
-                if (double d2 = line_alg::distance_to_squared(Line(prev, it->point), point, &proj); d2 < out.distance2) {
+                if (double d2 = Line::distance_to_squared_abp(prev, it->point, point, &proj); d2 < out.distance2) {
                     out.point     = proj;
                     out.distance2 = d2;
                     out.center = {0, 0};

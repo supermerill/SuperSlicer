@@ -1,19 +1,26 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef GUI_THREAD_HPP
 #define GUI_THREAD_HPP
 
-#include <utility>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <optional>
+#include <random>
 #include <string>
 #include <thread>
-#include <random>
+#include <utility>
+
 #include <boost/thread.hpp>
 
-#include <oneapi/tbb/task_scheduler_observer.h>
-#include <oneapi/tbb/enumerable_thread_specific.h>
 #include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_scheduler_observer.h>
 
 namespace Slic3r {
 
@@ -85,6 +92,7 @@ using tbb::parallel_for;
 class ThreadData {
 public:
     std::mt19937&   random_generator();
+    void            seed_random_generator(uint32_t seed);
 
     void            tbb_worker_thread_set_c_locales();
 
@@ -96,8 +104,15 @@ private:
 
 ThreadData& thread_data();
 
+// Sets the seed used by safe_rand(). Call this before worker threads start if deterministic
+// command line slicing is required. The current thread generator is reset immediately.
+void set_random_seed(uint32_t seed);
+
 // Thread-safe function that returns a random number between 0 and max (inclusive, like rand() with RAND_MAX).
+// The same seed gives the same values with every standard library; RAND_MAX itself differs between them.
 int safe_rand(int max = RAND_MAX);
+// Thread-safe random number in [0, 1], identical on every platform for the same seed.
+double safe_rand_unit();
 
 // For unknown reasons and in sporadic cases when GCode export is processing, some participating thread
 // in tbb::parallel_pipeline has not set locales to "C", probably because this thread is newly spawned.

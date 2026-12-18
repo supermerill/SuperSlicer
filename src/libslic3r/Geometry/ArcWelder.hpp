@@ -1,9 +1,16 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+
 #ifndef slic3r_Geometry_ArcWelder_hpp_
 #define slic3r_Geometry_ArcWelder_hpp_
 
+#include <cassert>
+#include <cmath>
 #include <optional>
+#include <type_traits>
 
-#include "../Point.hpp"
+#include "libslic3r/Point.hpp"
 
 namespace Slic3r { namespace Geometry { namespace ArcWelder {
 
@@ -408,9 +415,9 @@ double arc_fit_max_deviation(const Point &start_point, const Point &end_point, c
 
 // 1.2m diameter, maximum given by coord_t in 32b
 //static_assert(sizeof(coord_t) == 4); // disabled, but keep the 1.2m max diameter, as it's enough I think.
-static constexpr const coordf_t default_scaled_max_radius = scaled(600.);
+static constexpr const coordf_t default_scaled_max_radius = scale_d(600.);
 // 0.05mm
-static constexpr const coordf_t default_scaled_resolution = scaled(0.05);
+static constexpr const coordf_t default_scaled_resolution = scale_d(0.05);
 // 5 percent
 static constexpr const double default_arc_length_percent_tolerance = 0.05;
 
@@ -528,6 +535,8 @@ void reverse(Path &path);
 // If path is shorter than len, remaining path length to trim will be returned.
 double clip_start(Path &path, const coordf_t len);
 double clip_end(Path &path, const coordf_t len);
+// retunr the old distance (before the clip) bewteen the size-1 point (after the clip) and the one after (before the clip then)
+double clip_end_old_size(Path &path, const coordf_t len);
 
 struct PathSegmentProjection
 {

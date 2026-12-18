@@ -1,26 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Vojtěch Bubník @bubnikv, Filip Sykala @Jony01, Lukáš Hejl @hejllukas
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "GLGizmoPainterBase.hpp"
-#include "slic3r/GUI/GLCanvas3D.hpp"
-#include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
-
-#include <GL/glew.h>
-
-#include "slic3r/GUI/GUI_App.hpp"
-#include "slic3r/GUI/Camera.hpp"
-#include "slic3r/GUI/Plater.hpp"
-#include "slic3r/GUI/OpenGLManager.hpp"
-#include "slic3r/Utils/UndoRedo.hpp"
-#include "libslic3r/Model.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/TriangleMesh.hpp"
-#include "libslic3r/TriangleSelector.hpp"
 
 #include <memory>
 #include <optional>
 
+#include <GL/glew.h>
+
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
+
+#include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/OpenGLManager.hpp"
+#include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/UndoRedo.hpp"
 namespace Slic3r::GUI {
 
 std::shared_ptr<GLModel> GLGizmoPainterBase::s_sphere = nullptr;
@@ -166,10 +169,9 @@ void GLGizmoPainterBase::render_cursor_circle()
     const float radius = m_cursor_radius * float(wxGetApp().plater()->get_camera().get_zoom());
 #endif // ENABLE_GL_CORE_PROFILE || ENABLE_OPENGL_ES
 
-#if ENABLE_GL_CORE_PROFILE
-    if (!OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
+    if (OpenGLManager::get_gl_info().get_max_line_width() > 1) {
         glsafe(::glLineWidth(1.5f));
+    }
     glsafe(::glDisable(GL_DEPTH_TEST));
 
 #if !ENABLE_GL_CORE_PROFILE && !ENABLE_OPENGL_ES
@@ -410,18 +412,18 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
                 const Vec3d &point  = hit_point.mesh_hit.cast<double>();
                 const double x_cord = plane->first_axis.dot(point - plane->origin);
                 const double y_cord = plane->second_axis.dot(point - plane->origin);
-                polyline.points.emplace_back(scale_(x_cord), scale_(y_cord));
+                polyline.points.emplace_back(scale_i(x_cord), scale_i(y_cord));
             }
 
-            polyline.simplify(scale_(m_cursor_radius) / 10.);
+            polyline.simplify(scale_d(m_cursor_radius) / 10.);
 
             const int                           mesh_idx = hit_points.front().mesh_idx;
             std::vector<ProjectedMousePosition> new_hit_points;
             new_hit_points.reserve(polyline.points.size());
             // Project 2D simplified hit_points beck to 3D.
             for (const Point &point : polyline.points) {
-                const double x_cord        = unscale<double>(point.x());
-                const double y_cord        = unscale<double>(point.y());
+                const double x_cord        = unscaled(point.x());
+                const double y_cord        = unscaled(point.y());
                 const Vec3d  new_hit_point = plane->origin + x_cord * plane->first_axis + y_cord * plane->second_axis;
                 const int    facet_idx     = m_c->raycaster()->raycasters()[mesh_idx]->get_closest_facet(new_hit_point.cast<float>());
                 new_hit_points.push_back({new_hit_point.cast<float>(), mesh_idx, size_t(facet_idx)});

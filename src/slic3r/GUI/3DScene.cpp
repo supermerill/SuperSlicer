@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Lukáš Matěna @lukasmatena, Enrico Turri @enricoturri1966, Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, Vojtěch Bubník @bubnikv, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, David Kocík @kocikdav, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2017 Eyal Soha @eyal0
 ///|/ Copyright (c) Slic3r 2015 Alessandro Ranellucci @alranel
@@ -8,43 +9,61 @@
 ///|/ Copyright (c) 2013 Guillaume Seguin @iXce
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include <GL/glew.h>
 
+/* Scene volumes own display/raycast meshes. A tower proxy is a deliberately
+   approximate display estimate from configured purge volumes and layer heights,
+   not generated wipe geometry. Its orange rectangular body has a +Y open-side
+   zig-zag and brim, but no cone. A local 0.3 mm safety expansion supports tower
+   arrangement; this estimate is excluded from outside-bed shader detection.
+   Extrusion previews consume core-owned CPU line projections of compatible
+   continuous runs. Inherited widths and heights and the requested XY shift are
+   resolved before meshing; role destinations and unsupported paths split meshes.
+
+       _3DScene::extrusionentity_to_verts()
+           |-- project_extrusion_geometry() [core-owned XY lines and dimensions]
+           `-- thick_lines_to_verts() [append to the selected GUI geometry]
+*/
 #include "3DScene.hpp"
-#include "GLShader.hpp"
-#include "GUI_App.hpp"
-#include "Plater.hpp"
-#include "BitmapCache.hpp"
-#include "Camera.hpp"
-
-#include "libslic3r/BuildVolume.hpp"
-#include "libslic3r/ExtrusionEntity.hpp"
-#include "libslic3r/ExtrusionEntityCollection.hpp"
-#include "libslic3r/Geometry.hpp"
-#include "libslic3r/Print.hpp"
-#include "libslic3r/SLAPrint.hpp"
-#include "libslic3r/Slicing.hpp"
-#include "libslic3r/Format/STL.hpp"
-#include "libslic3r/Utils.hpp"
-#include "libslic3r/AppConfig.hpp"
-#include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/Tesselate.hpp"
-#include "libslic3r/PrintConfig.hpp"
 
 #include <cassert>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#include <boost/log/trivial.hpp>
-
-#include <boost/filesystem/operations.hpp>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/log/trivial.hpp>
 
 #include <Eigen/Dense>
 
+#include <GL/glew.h>
+
+#include "libslic3r/Config/AppConfig.hpp"
+#include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionGeometryUnits.hpp"
+#include "libslic3r/Format/STL.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/SLAPrint.hpp"
+#include "libslic3r/Slicing.hpp"
+#include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
+#include "libslic3r/Utils.hpp"
+
+#include "BitmapCache.hpp"
+#include "Camera.hpp"
+#include "GLShader.hpp"
+#include "GUI_App.hpp"
+#include "OpenGLManager.hpp"
+#include "Plater.hpp"
 #ifdef HAS_GLSAFE
 void glAssertRecentCallImpl(const char* file_name, unsigned int line, const char* function_name)
 {
@@ -75,6 +94,40 @@ void glAssertRecentCallImpl(const char* file_name, unsigned int line, const char
 
 namespace Slic3r {
 
+double wipe_tower_preview_depth(const DynamicPrintConfig& config, double width)
+{
+    const ConfigOption* nozzles = config.option("nozzle_diameter");
+    double layer_height = config.option("layer_height")->get_float();
+    const double first_layer_height = config.option<ConfigOptionFloatOrPercent>("first_layer_height")->get_effective_value(nozzles->get_float(0));
+    if (first_layer_height > 0.0)
+        layer_height = std::min(layer_height, first_layer_height);
+    if (layer_height <= 0.0 || width <= 0.0)
+        return 10.0;
+
+    // Independent nozzles use their own prime volume; a shared nozzle can use the pair matrix.
+    const size_t n = nozzles->size();
+    const ConfigOption* minimal_purge = config.option("filament_minimal_purge_on_wipe_tower");
+    const bool semm = config.option("single_extruder_multi_material")->get_bool();
+    double maximum = 0.0;
+    if (!semm) {
+        for (size_t i = 0; i < n; ++i)
+            maximum += minimal_purge->get_float(i);
+    } else {
+        const ConfigOption* matrix = config.option("wiping_volumes_matrix");
+        const bool has_matrix = matrix->size() == n * n;
+        for (size_t i = 0; i < n; ++i) {
+            double row_maximum = 0.0;
+            for (size_t j = 0; j < n; ++j) {
+                const double minimum = minimal_purge->get_float(j);
+                const double volume = has_matrix ? std::max(matrix->get_float(i * n + j), minimum) : minimum;
+                row_maximum = std::max(row_maximum, volume);
+            }
+            maximum += row_maximum;
+        }
+    }
+    return std::max(maximum / layer_height / width, 10.0);
+}
+
 const float GLVolume::SinkingContours::HalfWidth = 0.25f;
 
 void GLVolume::SinkingContours::render()
@@ -97,7 +150,7 @@ void GLVolume::SinkingContours::update()
     const Model& model = GUI::wxGetApp().plater()->model();
 
     if (object_idx < 0 ||
-        object_idx >= int(model.objects.size()) ||
+        object_idx >= int(model.objects().size()) ||
         !m_parent.is_sinking() ||
         m_parent.is_below_printbed()){
         m_model.reset();
@@ -115,7 +168,7 @@ void GLVolume::SinkingContours::update()
     m_old_box = box;
     m_shift = Vec3d::Zero();
 
-    const TriangleMesh& mesh = model.objects[object_idx]->volumes[m_parent.volume_idx()]->mesh();
+    const TriangleMesh& mesh = model.objects()[object_idx].volumes[m_parent.volume_idx()]->mesh();
 
     m_model.reset();
     GUI::GLModel::Geometry init_data;
@@ -127,7 +180,7 @@ void GLVolume::SinkingContours::update()
     const Polygons polygons = union_(slice_mesh(mesh.its, 0.0f, slicing_params));
     if (polygons.empty()) return;
 
-    for (const ExPolygon& expoly : diff_ex(expand(polygons, float(scale_(HalfWidth))), shrink(polygons, float(scale_(HalfWidth))))) {
+    for (const ExPolygon& expoly : diff_ex(expand(polygons, float(scale_d(HalfWidth))), shrink(polygons, float(scale_d(HalfWidth))))) {
         const std::vector<Vec3d> triangulation = triangulate_expolygon_3d(expoly);
         init_data.reserve_vertices(init_data.vertices_count() + triangulation.size());
         init_data.reserve_indices(init_data.indices_count() + triangulation.size());
@@ -147,10 +200,9 @@ void GLVolume::NonManifoldEdges::render()
 {
     update();
 
-#if ENABLE_GL_CORE_PROFILE
-    if (!GUI::OpenGLManager::get_gl_info().is_core_profile())
-#endif // ENABLE_GL_CORE_PROFILE
+    if (GUI::OpenGLManager::get_gl_info().get_max_line_width() > 1) {
         glsafe(::glLineWidth(2.0f));
+    }
 
     GLShaderProgram* shader = GUI::wxGetApp().get_current_shader();
     if (shader == nullptr)
@@ -177,8 +229,8 @@ void GLVolume::NonManifoldEdges::update()
     m_model.reset();
     const int object_idx = m_parent.object_idx();
     const Model& model = GUI::wxGetApp().plater()->model();
-    if (0 <= object_idx && object_idx < int(model.objects.size())) {
-        const ModelObject* model_object = model.objects[object_idx];
+    if (0 <= object_idx && object_idx < int(model.objects().size())) {
+        const ModelObject *model_object = &model.objects()[object_idx];
         const int volume_idx = m_parent.volume_idx();
         if (0 <= volume_idx && volume_idx < int(model_object->volumes.size())) {
             const ModelVolume* model_volume = model_object->volumes[volume_idx];
@@ -225,9 +277,13 @@ const ColorRGBA GLVolume::NEGATIVE_VOLUME_COLOR     = { 0.2f, 0.2f, 0.2f, 0.5f }
 const ColorRGBA GLVolume::PARAMETER_MODIFIER_COLOR  = { 1.0, 0.2f, 1.0f, 0.5f }; // pink and not yellow { 1.0, 1.0f, 0.2f, 0.5f };
 const ColorRGBA GLVolume::SUPPORT_BLOCKER_COLOR    = {1.0f, 0.2f, 0.2f, 0.5f}; // red
 const ColorRGBA GLVolume::SUPPORT_ENFORCER_COLOR   = {0.2f, 0.2f, 1.0f, 0.5f}; // blue
+const ColorRGBA GLVolume::SUPPORT_COLUMN_COLOR     = {0.2f, 0.75f, 0.3f, 0.5f}; // green
+const ColorRGBA GLVolume::NO_SUPPORT_ZONE_COLOR    = {1.0f, 0.65f, 0.1f, 0.5f}; // amber
+const ColorRGBA GLVolume::SUPPORT_INTERFACE_COLUMN_COLOR = {0.1f, 0.65f, 0.8f, 0.5f}; // teal
 const ColorRGBA GLVolume::SEAM_POSITION_COLOR      = { 0.8f, 0.9f, 0.2f, 0.5f }; // yellow - brown
 const ColorRGBA GLVolume::BRIM_PATCH_COLOR         = { 0.2f, 1.0f, 5.0f, 0.5f }; //cyan
 const ColorRGBA GLVolume::BRIM_NEGATIVE_COLOR      = { 0.7f, 0.2f, 1.0f, 0.5f }; //blue-purple
+const ColorRGBA GLVolume::NO_TRAVEL_COLOR          = { 1.0f, 0.45f, 0.1f, 0.5f }; // orange
 
 GLVolume::GLVolume(float r, float g, float b, float a)
     : m_sla_shift_z(0.0)
@@ -277,7 +333,9 @@ void GLVolume::set_render_color(bool force_transparent)
             const ColorRGBA rc = outside ? SELECTED_OUTSIDE_COLOR : SELECTED_COLOR;
             if (color == NEGATIVE_VOLUME_COLOR || color == PARAMETER_MODIFIER_COLOR ||
                 color == SUPPORT_BLOCKER_COLOR || color == SUPPORT_ENFORCER_COLOR ||
-                color == SEAM_POSITION_COLOR || color == BRIM_PATCH_COLOR || color == BRIM_NEGATIVE_COLOR)
+                color == SUPPORT_COLUMN_COLOR || color == NO_SUPPORT_ZONE_COLOR || color == SUPPORT_INTERFACE_COLUMN_COLOR ||
+                color == SEAM_POSITION_COLOR || color == BRIM_PATCH_COLOR || color == BRIM_NEGATIVE_COLOR ||
+                color == NO_TRAVEL_COLOR)
                 set_render_color(ColorRGBA(rc.r() * color.r(), rc.g() * color.g(), rc.b() * color.b(), rc.a() * color.a()));
             else
                 set_render_color(rc);
@@ -308,12 +366,20 @@ ColorRGBA color_from_model_volume(const ModelVolume& model_volume)
         color = GLVolume::SUPPORT_BLOCKER_COLOR;
     else if (model_volume.is_support_enforcer())
         color = GLVolume::SUPPORT_ENFORCER_COLOR;
+    else if (model_volume.is_support_column())
+        color = GLVolume::SUPPORT_COLUMN_COLOR;
+    else if (model_volume.is_no_support_zone())
+        color = GLVolume::NO_SUPPORT_ZONE_COLOR;
+    else if (model_volume.is_support_interface_column())
+        color = GLVolume::SUPPORT_INTERFACE_COLUMN_COLOR;
     else if (model_volume.is_seam_position())
         color = GLVolume::SEAM_POSITION_COLOR;
     else if (model_volume.is_brim_patch())
         color = GLVolume::BRIM_PATCH_COLOR;
     else if (model_volume.is_brim_negative())
         color = GLVolume::BRIM_NEGATIVE_COLOR;
+    else if (model_volume.is_no_travel())
+        color = GLVolume::NO_TRAVEL_COLOR;
 
     return color;
 }
@@ -361,7 +427,7 @@ BoundingBoxf3 GLVolume::transformed_convex_hull_bounding_box(const Transform3d &
 
 BoundingBoxf3 GLVolume::transformed_non_sinking_bounding_box(const Transform3d& trafo) const
 {
-    return GUI::wxGetApp().plater()->model().objects[object_idx()]->volumes[volume_idx()]->mesh().transformed_bounding_box(trafo, 0.0);
+    return GUI::wxGetApp().plater()->model().objects()[object_idx()].volumes[volume_idx()]->mesh().transformed_bounding_box(trafo, 0.0);
 }
 
 const BoundingBoxf3& GLVolume::transformed_non_sinking_bounding_box() const
@@ -374,29 +440,32 @@ const BoundingBoxf3& GLVolume::transformed_non_sinking_bounding_box() const
     return *m_transformed_non_sinking_bounding_box;
 }
 
-void GLVolume::set_range(double min_z, double max_z)
+void GLVolume::set_range(double min_z_mm, double max_z_mm)
 {
     this->tverts_range.first = 0;
     this->tverts_range.second = this->model.indices_count();
 
-    if (!this->print_zs.empty()) {
+    coord_t max_z = scale_to_layer_coord(max_z_mm);
+    coord_t min_z = scale_to_layer_coord(min_z_mm);
+
+    if (!this->_print_zs.empty()) {
         // The Z layer range is specified.
         // First test whether the Z span of this object is not out of (min_z, max_z) completely.
-        if (this->print_zs.front() > max_z || this->print_zs.back() < min_z)
+        if (this->_print_zs.front() > max_z || this->_print_zs.back() < min_z)
             this->tverts_range.second = 0;
         else {
             // Then find the lowest layer to be displayed.
             size_t i = 0;
-            for (; i < this->print_zs.size() && this->print_zs[i] < min_z; ++i);
-            if (i == this->print_zs.size())
+            for (; i < this->_print_zs.size() && this->_print_zs[i] < min_z; ++i);
+            if (i == this->_print_zs.size())
                 // This shall not happen.
                 this->tverts_range.second = 0;
             else {
                 // Remember start of the layer.
                 this->tverts_range.first = this->offsets[i];
                 // Some layers are above $min_z. Which?
-                for (; i < this->print_zs.size() && this->print_zs[i] <= max_z; ++i);
-                if (i < this->print_zs.size())
+                for (; i < this->_print_zs.size() && this->_print_zs[i] <= max_z; ++i);
+                if (i < this->_print_zs.size())
                     this->tverts_range.second = this->offsets[i];
             }
         }
@@ -505,13 +574,13 @@ int GLVolumeCollection::load_object_volume(
 }
 
 #if ENABLE_OPENGL_ES
+// Build owned jagged preview/raycast meshes from positive millimeter dimensions (depth clamped to 10 mm, zero height to 0.1 mm), degrees rotation and a 0.3 mm safety margin; append an orange volume excluded from outside-bed detection, return its index, optionally copy its mesh to borrowed out_mesh, and propagate allocation failures.
 int GLVolumeCollection::load_wipe_tower_preview(
-    float pos_x, float pos_y, float width, float depth, const std::vector<std::pair<float, float>>& z_and_depth_pairs, float height, float cone_angle,
-    float rotation_angle, bool size_unknown, float brim_width, TriangleMesh* out_mesh)
+    float pos_x, float pos_y, float width, float depth, float height, float rotation_angle, float brim_width, TriangleMesh* out_mesh)
 #else
+// Build owned jagged preview/raycast meshes from positive millimeter dimensions (depth clamped to 10 mm, zero height to 0.1 mm), degrees rotation and a 0.3 mm safety margin; append an orange volume excluded from outside-bed detection, return its index, and propagate allocation failures.
 int GLVolumeCollection::load_wipe_tower_preview(
-    float pos_x, float pos_y, float width, float depth, const std::vector<std::pair<float, float>>& z_and_depth_pairs, float height, float cone_angle,
-    float rotation_angle, bool size_unknown, float brim_width)
+    float pos_x, float pos_y, float width, float depth, float height, float rotation_angle, float brim_width)
 #endif // ENABLE_OPENGL_ES
 {
     if (height == 0.0f)
@@ -520,30 +589,22 @@ int GLVolumeCollection::load_wipe_tower_preview(
     // Because the GLVolume is also used for arrangement, it must be safely larger
     // than the actual extruded tower, otherwise the arranged tower ends up out of bed.
     float offset = 0.3f;
-    pos_x -= offset;
-    pos_y -= offset;
     width += 2.f * offset;
     depth += 2.f * offset;
-    brim_width += offset;
 
     static const float brim_height = 0.2f;
-//    const float scaled_brim_height = brim_height / height;
 
     TriangleMesh mesh;
     ColorRGBA color = ColorRGBA::DARK_YELLOW();
+    color.r(0.9f);
+    color.g(0.6f);
 
-    // In case we don't know precise dimensions of the wipe tower yet, we'll draw
-    // the box with different color with one side jagged:
-    if (size_unknown) {
-        color.r(0.9f);
-        color.g(0.6f);
-
-        // Too narrow tower would interfere with the teeth. The estimate is not precise anyway.
+    {
+        // A depth of at least 10 mm keeps the inward tooth tip at or behind the front edge.
         depth = std::max(depth, 10.f);
         float min_width = 30.f;
 
-        // We'll now create the box with jagged edge. y-coordinates of the pre-generated model
-        // are shifted so that the front edge has y=0 and centerline of the back edge has y=depth:
+        // Shift the table by depth in Y so the front is at zero and the open edge has teeth at depth +/-10 mm.
         float out_points_idx[][3] = { { 0, -depth, 0 }, { 0, 0, 0 }, { 38.453f, 0, 0 }, { 61.547f, 0, 0 }, { 100.0f, 0, 0 }, { 100.0f, -depth, 0 }, { 55.7735f, -10.0f, 0 }, { 44.2265f, 10.0f, 0 },
             { 38.453f, 0, 1 }, { 0, 0, 1 }, { 0, -depth, 1 }, { 100.0f, -depth, 1 }, { 100.0f, 0, 1 }, { 61.547f, 0, 1 }, { 55.7735f, -10.0f, 1 }, { 44.2265f, 10.0f, 1 } };
         static constexpr const int out_facets_idx[][3] = {
@@ -558,9 +619,7 @@ int GLVolumeCollection::load_wipe_tower_preview(
             its.indices.emplace_back(face);
         TriangleMesh tooth_mesh(std::move(its));
 
-        // We have the mesh ready. It has one tooth and width of min_width. We will now
-        // append several of these together until we are close to the required width
-        // of the block. Than we can scale it precisely.
+        // Repeat the 30 mm tooth segment, then scale X to the exact body width and Z to its height.
         size_t n = std::max(1, int(width / min_width)); // How many shall be merged?
         for (size_t i = 0; i < n; ++i) {
             mesh.merge(tooth_mesh);
@@ -569,34 +628,14 @@ int GLVolumeCollection::load_wipe_tower_preview(
 
         mesh.scale(Vec3f(width / (n * min_width), 1.f, height)); // Scaling to proper width
     }
-    else {
-        for (size_t i=1; i<z_and_depth_pairs.size(); ++i) {
-            TriangleMesh m = make_cube(width, z_and_depth_pairs[i-1].second, z_and_depth_pairs[i].first-z_and_depth_pairs[i-1].first);
-            m.translate(0.f, -z_and_depth_pairs[i-1].second/2.f + z_and_depth_pairs[0].second/2.f, z_and_depth_pairs[i-1].first);
-            mesh.merge(m);
-        }
+    {
+        // We'll make another mesh to show the brim (fixed layer height):
+        TriangleMesh brim_mesh = make_cube(width + 2.f * brim_width, depth + 2.f * brim_width, brim_height);
+        brim_mesh.translate(-brim_width, -brim_width, 0.f);
+        mesh.merge(brim_mesh);
+
     }
-
-    // We'll make another mesh to show the brim (fixed layer height):
-    TriangleMesh brim_mesh = make_cube(width + 2.f * brim_width, depth + 2.f * brim_width, 0.2f);
-    brim_mesh.translate(-brim_width, -brim_width, 0.f);
-    mesh.merge(brim_mesh);
-
-    // Now the stabilization cone and its base.
-    const auto [R, scale_x] = WipeTower::get_wipe_tower_cone_base(width, height, depth, cone_angle);
-    if (R > 0.) {
-        TriangleMesh cone_mesh(its_make_cone(R, height));
-        cone_mesh.scale(Vec3f(1.f/scale_x, 1.f, 1.f));
-
-        TriangleMesh disk_mesh(its_make_cylinder(R, brim_height));
-        disk_mesh.scale(Vec3f(1. / scale_x, 1., 1.)); // Now it matches the base, which may be elliptic.
-        disk_mesh.scale(Vec3f(1.f + scale_x*brim_width/R, 1.f + brim_width/R, 1.f)); // Scale so the brim is not deformed.
-        cone_mesh.merge(disk_mesh);
-        cone_mesh.translate(width / 2., depth / 2., 0.);
-        mesh.merge(cone_mesh);
-    }
-
-
+    mesh.translate(-offset, -offset, 0.f);
     volumes.emplace_back(new GLVolume(color));
     GLVolume& v = *volumes.back();
 #if ENABLE_OPENGL_ES
@@ -613,7 +652,7 @@ int GLVolumeCollection::load_wipe_tower_preview(
     v.geometry_id.first = 0;
     v.geometry_id.second = wipe_tower_instance_id().id;
     v.is_wipe_tower = true;
-    v.shader_outside_printer_detection_enabled = !size_unknown;
+    v.shader_outside_printer_detection_enabled = false;
     return int(volumes.size() - 1);
 }
 
@@ -888,7 +927,7 @@ void GLVolumeCollection::update_colors_by_extruder(const DynamicPrintConfig* con
 
     if (static_cast<PrinterTechnology>(config->opt_int("printer_technology")) == ptSLA) {
         const std::string& txt_color = config->opt_string("material_colour").empty() ? 
-                                       print_config_def.get("material_colour")->get_default_value<ConfigOptionString>()->value : 
+                                       PrintConfigDef::instance().get("material_colour")->get_default_value<ConfigOptionString>()->value : 
                                        config->opt_string("material_colour");
         ColorRGB rgb;
         if (decode_color(txt_color, rgb))
@@ -935,14 +974,14 @@ void GLVolumeCollection::update_colors_by_extruder(const DynamicPrintConfig* con
     }
 }
 
-std::vector<double> GLVolumeCollection::get_current_print_zs(bool active_only) const
+std::vector<coord_t> GLVolumeCollection::get_current_print_zs(bool active_only) const
 {
     // Collect layer top positions of all volumes.
-    std::vector<double> print_zs;
+    std::vector<coord_t> print_zs;
     for (const std::unique_ptr<GLVolume> &vol : this->volumes)
     {
         if (!active_only || vol->is_active)
-            append(print_zs, vol->print_zs);
+            append(print_zs, vol->_print_zs);
     }
     std::sort(print_zs.begin(), print_zs.end());
 
@@ -951,7 +990,7 @@ std::vector<double> GLVolumeCollection::get_current_print_zs(bool active_only) c
     int k = 0;
     for (int i = 0; i < n;) {
         int j = i + 1;
-        coordf_t zmax = print_zs[i] + EPSILON;
+        coord_t zmax = print_zs[i] /*+ EPSILON*/;
         for (; j < n && print_zs[j] <= zmax; ++ j) ;
         print_zs[k ++] = (j > i + 1) ? (0.5 * (print_zs[i] + print_zs[j - 1])) : print_zs[i];
         i = j;
@@ -1034,11 +1073,11 @@ static void thick_lines_to_geometry(
         const bool is_last = (ii == lines_end - 1);
         const bool is_closing = closed && is_last;
 
-        const Vec2d v = unscale(line.vector()).normalized();
-        const double len = unscale<double>(line.length());
+        const Vec2d v = unscale_p(line.vector()).normalized();
+        const double len = unscaled(line.length());
 
-        const Vec2d a = unscale(line.a);
-        const Vec2d b = unscale(line.b);
+        const Vec2d a = unscale_p(line.a);
+        const Vec2d b = unscale_p(line.b);
         Vec2d a1 = a;
         Vec2d a2 = a;
         Vec2d b1 = b;
@@ -1054,7 +1093,7 @@ static void thick_lines_to_geometry(
         }
 
         // calculate new XY normals
-        const Vec2d xy_right_normal = unscale(line.normal()).normalized();
+        const Vec2d xy_right_normal = unscale_p(line.normal()).normalized();
 
         std::array<int, 4> idx_a = { 0, 0, 0, 0 };
         std::array<int, 4> idx_b = { 0, 0, 0, 0 };
@@ -1263,8 +1302,8 @@ static void thick_lines_to_geometry(
         const double height = heights[i];
         const double width = widths[i];
 
-        const Vec3d unit_v = unscale(line.vector()).normalized();
-        const double len = unscale<double>(line.length());
+        const Vec3d unit_v = unscale_p(line.vector()).normalized();
+        const double len = unscaled(line.length());
 
         Vec3d n_top = Vec3d::Zero();
         Vec3d n_right = Vec3d::Zero();
@@ -1284,8 +1323,8 @@ static void thick_lines_to_geometry(
 
         const Vec3d rl_displacement = 0.5 * width * n_right;
         const Vec3d tb_displacement = 0.5 * height * n_top;
-        const Vec3d l_a = unscale(line.a);
-        const Vec3d l_b = unscale(line.b);
+        const Vec3d l_a = unscale_p(line.a);
+        const Vec3d l_b = unscale_p(line.b);
 
         a[Right]  = l_a + rl_displacement;
         a[Left]   = l_a - rl_displacement;
@@ -1470,108 +1509,23 @@ void _3DScene::thick_lines_to_verts(
     thick_lines_to_geometry(lines, widths, heights, closed, geometry);
 }
 
-// Fill in the qverts and tverts with quads and triangles for the extrusion_path.
-void _3DScene::extrusionentity_to_verts(const ExtrusionPath& extrusion_path, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry)
-{
-    Polyline            polyline = extrusion_path.polyline.to_polyline(); //TODO: 2.7 check: need to set a resolution?
-    polyline.remove_duplicate_points();
-    polyline.translate(copy);
-    const Lines               lines = polyline.lines();
-    std::vector<double> widths(lines.size(), extrusion_path.width());
-    std::vector<double> heights(lines.size(), extrusion_path.height());
-    thick_lines_to_verts(lines, widths, heights, false, print_z, geometry);
-}
-
-// Fill in the qverts and tverts with quads and triangles for the extrusion_loop.
-void _3DScene::extrusionentity_to_verts(const ExtrusionLoop& extrusion_loop, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry)
-{
-    Lines               lines;
-    std::vector<double> widths;
-    std::vector<double> heights;
-    for (const ExtrusionPath& extrusion_path : extrusion_loop.paths) {
-        Polyline            polyline = extrusion_path.polyline.to_polyline();
-        polyline.remove_duplicate_points();
-        polyline.translate(copy);
-        const Lines lines_this = polyline.lines();
-        append(lines, lines_this);
-        widths.insert(widths.end(), lines_this.size(), extrusion_path.width());
-        heights.insert(heights.end(), lines_this.size(), extrusion_path.height());
-    }
-    thick_lines_to_verts(lines, widths, heights, true, print_z, geometry);
-}
-
-// Fill in the qverts and tverts with quads and triangles for the extrusion_multi_path.
-void _3DScene::extrusionentity_to_verts(const ExtrusionMultiPath& extrusion_multi_path, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry)
-{
-    Lines               lines;
-    std::vector<double> widths;
-    std::vector<double> heights;
-    for (const ExtrusionPath& extrusion_path : extrusion_multi_path.paths) {
-        Polyline            polyline = extrusion_path.polyline.to_polyline();
-        polyline.remove_duplicate_points();
-        polyline.translate(copy);
-        const Lines lines_this = polyline.lines();
-        append(lines, lines_this);
-        widths.insert(widths.end(), lines_this.size(), extrusion_path.width());
-        heights.insert(heights.end(), lines_this.size(), extrusion_path.height());
-    }
-    thick_lines_to_verts(lines, widths, heights, false, print_z, geometry);
-}
-
-// Fill in the qverts and tverts with quads and triangles for the extrusion_multi_path.
-void _3DScene::extrusionentity_to_verts(const ExtrusionMultiPath3D &extrusion_multi_path, float print_z, const Point &copy, GUI::GLModel::Geometry& geometry) {
-    Lines               lines;
-    std::vector<double> widths;
-    std::vector<double> heights;
-    for (const ExtrusionPath3D &extrusion_path : extrusion_multi_path.paths) {
-        Polyline            polyline = extrusion_path.polyline.to_polyline();
-        polyline.remove_duplicate_points();
-        polyline.translate(copy);
-        const Lines lines_this = polyline.lines();
-        append(lines, lines_this);
-        widths.insert(widths.end(), lines_this.size(), extrusion_path.width());
-        heights.insert(heights.end(), lines_this.size(), extrusion_path.height());
-    }
-    thick_lines_to_verts(lines, widths, heights, false, print_z, geometry);
-}
-
 void _3DScene::extrusionentity_to_verts(const ExtrusionEntity &extrusion_entity, float print_z, const Point& copy, GUI::GLModel::Geometry& geometry,
     std::optional<std::map<GCodeExtrusionRole, GUI::GLModel::Geometry*>> gl_map)
 {
-    if (!gl_map.has_value() || gl_map.value().empty()) {
-        ExtrusionToVert visitor(print_z, copy, geometry);
-        extrusion_entity.visit(visitor);
-    } else{
-        ExtrusionToVertMap visitor(print_z, copy, geometry, gl_map.value());
-        extrusion_entity.visit(visitor);
+    std::vector<GUI::GLModel::Geometry *> geometries{&geometry};
+    std::map<GCodeExtrusionRole, size_t> destinations;
+    if (gl_map) {
+        for (const auto &[role, destination] : *gl_map) {
+            const std::vector<GUI::GLModel::Geometry *>::iterator found =
+                std::find(geometries.begin(), geometries.end(), destination);
+            const size_t index = size_t(found - geometries.begin());
+            if (found == geometries.end())
+                geometries.push_back(destination);
+            destinations.emplace(role, index);
+        }
     }
-}
-
-void ExtrusionToVert::use(const ExtrusionPath &path) { _3DScene::extrusionentity_to_verts(path, print_z, copy, geometry); }
-void ExtrusionToVert::use(const ExtrusionPath3D &path3D) { _3DScene::extrusionentity_to_verts(path3D, print_z, copy, geometry); }
-void ExtrusionToVert::use(const ExtrusionMultiPath &multipath) { _3DScene::extrusionentity_to_verts(multipath, print_z, copy, geometry); }
-void ExtrusionToVert::use(const ExtrusionMultiPath3D &multipath3D) { _3DScene::extrusionentity_to_verts(multipath3D, print_z, copy, geometry); }
-void ExtrusionToVert::use(const ExtrusionLoop &loop) { _3DScene::extrusionentity_to_verts(loop, print_z, copy, geometry); }
-void ExtrusionToVert::use(const ExtrusionEntityCollection &collection) {
-    for (const ExtrusionEntity *extrusion_entity : collection.entities())
-        extrusion_entity->visit(*this);
-}
-
-void ExtrusionToVertMap::use(const ExtrusionPath& path) { _3DScene::extrusionentity_to_verts(path, print_z, copy, get_geometry(path)); }
-void ExtrusionToVertMap::use(const ExtrusionPath3D& path3D) { _3DScene::extrusionentity_to_verts(path3D, print_z, copy, get_geometry(path3D)); }
-void ExtrusionToVertMap::use(const ExtrusionMultiPath& multipath) {
-    for (const ExtrusionPath &path : multipath.paths) _3DScene::extrusionentity_to_verts(path, print_z, copy, get_geometry(path));
-    /*_3DScene::extrusionentity_to_verts(multipath, print_z, copy, get_geometry(multipath)); */}
-void ExtrusionToVertMap::use(const ExtrusionMultiPath3D& multipath3D) {
-    for (const ExtrusionPath3D &path3D : multipath3D.paths) _3DScene::extrusionentity_to_verts(path3D, print_z, copy, get_geometry(path3D));
-    /*_3DScene::extrusionentity_to_verts(multipath3D, print_z, copy, get_geometry(multipath3D)); */}
-void ExtrusionToVertMap::use(const ExtrusionLoop& loop) { for (const ExtrusionPath &path : loop.paths) _3DScene::extrusionentity_to_verts(path, print_z, copy, get_geometry(path)); }//_3DScene::extrusionentity_to_verts(loop, print_z, copy, get_geometry(loop)); }
-void ExtrusionToVertMap::use(const ExtrusionEntityCollection& collection) { for (const ExtrusionEntity* extrusion_entity : collection.entities()) extrusion_entity->visit(*this); }
-GUI::GLModel::Geometry& ExtrusionToVertMap::get_geometry(const ExtrusionEntity& e) {
-    auto it = geometries.find(extrusion_role_to_gcode_extrusion_role(e.role()));
-    if (it == geometries.end())
-        return default_geometry;
-    return *it->second;
+    for (const ExtrusionGeometryMesh &mesh : project_extrusion_geometry(extrusion_entity, copy, destinations))
+        thick_lines_to_verts(mesh.lines, mesh.widths, mesh.heights, mesh.closed, print_z, *geometries[mesh.destination]);
 }
 
 

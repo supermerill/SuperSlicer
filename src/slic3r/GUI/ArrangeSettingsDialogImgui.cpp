@@ -1,12 +1,17 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "ArrangeSettingsDialogImgui.hpp"
+
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+
 #include "I18N.hpp"
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/GUI.hpp"
-
 namespace Slic3r { namespace GUI {
 
 struct Settings {
@@ -147,9 +152,8 @@ void ArrangeSettingsDialogImgui::set_arrange_settings_distance_from_objects(cons
         if (tech == ptSLA) {
             dist = dd_opt->value;
         } else if (tech == ptFFF) {
-            const ConfigOptionBool *co_opt = conf.option<ConfigOptionBool>("complete_objects");
             const ConfigOption *nz_opt = conf.option("nozzle_diameter");
-            if (co_opt && co_opt->value && nz_opt) {
+            if (print_complete_objects(conf) && nz_opt) {
                 dist = float(min_object_distance(&conf, 0.));
             } else {
                 dist = 0.f;

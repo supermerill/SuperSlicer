@@ -1,22 +1,25 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2023 Oleksandra Iushchenko @YuSanka, Pavel Mikuš @Godrak, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) 2021 Ilya @xorza
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include <cassert>
-
-#include "libslic3r/Flow.hpp"
-#include "libslic3r/Slicing.hpp"
-#include "libslic3r/libslic3r.h"
 
 #include "PresetHints.hpp"
 
-#include <wx/intl.h> 
+#include <cassert>
 
-#include "GUI.hpp"
+#include <wx/intl.h>
+
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Slicing.hpp"
+
 #include "format.hpp"
+#include "GUI.hpp"
 #include "I18N.hpp"
-
 namespace Slic3r {
 
 using Slic3r::GUI::format_wxstr;
@@ -111,7 +114,9 @@ std::string PresetHints::cooling_description(const Preset &preset_fil, const Pre
 {
     wxString out;
     // -1 is disable, 0 or 1 is "no fan". (and 1 will be "low fan" in the future)
-    const int    min_fan_speed             = preset_printer.config.get_int("fan_printer_min_speed");
+    // If the printer profile omits fan_printer_min_speed, describe cooling with a minimum fan speed of 0%.
+    const ConfigOption *minimum = preset_printer.config.option("fan_printer_min_speed");
+    const int    min_fan_speed             = minimum ? minimum->get_int() : 0;
     const int    default_fan_speed         = get_fan_speed(preset_fil, "default_fan_speed");
     const int    max_fan_speed             = preset_fil.config.opt_int("max_fan_speed", 0);
     const int    peri_fan_speed            = get_fan_speed(preset_fil, "perimeter_fan_speed");
@@ -212,7 +217,7 @@ std::string PresetHints::cooling_description(const Preset &preset_fil, const Pre
     if (slowdown_below_layer_time > 0) {
         out += std::string("\n\n");
         out += format_wxstr(_L("If estimated layer time is below ~%1%s"), slowdown_below_layer_time);
-        if (max_fan_speed > 0 && max_fan_speed > min_fan_speed) {
+        if (max_fan_speed > 0 && max_fan_speed > min_fan_speed && fan_below_layer_time > slowdown_below_layer_time) {
             out += " ";
             out += format_wxstr(_L("fan will run by default to %1%%%"), max_fan_speed);
 
@@ -229,7 +234,7 @@ std::string PresetHints::cooling_description(const Preset &preset_fil, const Pre
                 out += ")";
             out += " and";
         }
-            
+
         out += " ";
         out += format_wxstr(_L("print speed will be reduced so that no less than %1%s are spent on that layer"), slowdown_below_layer_time);
         if (min_print_speed > 0) {
@@ -240,6 +245,19 @@ std::string PresetHints::cooling_description(const Preset &preset_fil, const Pre
                 out += " ";
                 out += format_wxstr(_L("(however, speed will never be reduced below %1%mm/s)"), min_print_speed);
             }
+        }
+        if (fan_below_layer_time > 0
+            && slowdown_below_layer_time > 0
+            && fan_below_layer_time < slowdown_below_layer_time
+            && max_fan_speed > min_fan_speed) {
+        
+            out += format_wxstr(_L("\n\nIf estimated layer time is below ~%1%s, even after the slowdown, "
+                "fan will run at least at %4%%%"),
+                fan_below_layer_time, max_fan_speed);
+            out += ".\n";
+            out += format_wxstr(_L("If the fan speed is set and is higher than %1%%%, it won't be changed."), max_fan_speed);
+            out += "\n";
+            out += format_wxstr(_L("Also, the fan speed over %1% won't be touched by this feature."), format_wxstr("%1%, %2%, %3%, %4%", _L("Top surfaces"), _L("Ironings"), _L("Bridges"), _L("Internal bridges")));
         }
     }
 
@@ -370,7 +388,7 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
                 const double base_speed = speed_normal;
                 // Apply the first layer limit.
                 if (first_layer_speed.value > 0)
-                    speed_normal = std::min(first_layer_speed.get_abs_value(base_speed), speed_normal);
+                    speed_normal = std::min(first_layer_speed.get_effective_value(base_speed), speed_normal);
                 speed_normal = std::max(first_layer_min_speed.value, speed_normal);
             }
             return (speed_normal > 0.) ? speed_normal : speed_max;
@@ -382,7 +400,7 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
                 const double base_speed = speed_normal;
                 // Apply the first layer limit.
                 if(first_layer_infill_speed.value > 0)
-                    speed_normal = std::min(first_layer_infill_speed.get_abs_value(base_speed), speed_normal);
+                    speed_normal = std::min(first_layer_infill_speed.get_effective_value(base_speed), speed_normal);
                 speed_normal = std::max(first_layer_min_speed.value, speed_normal);
             }
             return (speed_normal > 0.) ? speed_normal : speed_max;
@@ -393,7 +411,7 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
                 first_positive(first_layer_extrusion_width_ptr, external_perimeter_extrusion_width, extrusion_width),
                 first_positive(first_layer_extrusion_spacing_ptr, external_perimeter_extrusion_spacing, extrusion_spacing),
                 nozzle_diameter, lh, 
-                std::min(filament_max_overlap, (float)print_config.opt<ConfigOptionPercent>("external_perimeter_overlap")->get_abs_value(1)),
+                std::min(filament_max_overlap, (float)print_config.opt<ConfigOptionPercent>("external_perimeter_overlap")->get_effective_value(1)),
                 bfr);
             if (external_flow.height() > external_flow.width())
                 external_flow = external_flow.with_height(external_flow.width());
@@ -408,7 +426,7 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
                 first_positive(first_layer_extrusion_width_ptr, perimeter_extrusion_width, extrusion_width),
                 first_positive(first_layer_extrusion_spacing_ptr, perimeter_extrusion_spacing, extrusion_spacing),
                 nozzle_diameter, lh,
-                std::min(filament_max_overlap, (float)print_config.opt<ConfigOptionPercent>("perimeter_overlap")->get_abs_value(1)),
+                std::min(filament_max_overlap, (float)print_config.opt<ConfigOptionPercent>("perimeter_overlap")->get_effective_value(1)),
                 bfr);
             if (perimeter_flow.height() > perimeter_flow.width())
                 perimeter_flow = perimeter_flow.with_height(perimeter_flow.width());
@@ -537,8 +555,8 @@ std::string PresetHints::recommended_thin_wall_thickness(const PresetBundle& pre
     }
 
     float filament_max_overlap = (float)filament_config.get_computed_value("filament_max_overlap", 0);
-    float ext_peri_overlap = (float)print_config.opt<ConfigOptionPercent>("external_perimeter_overlap")->get_abs_value(1);
-    float peri_overlap = (float)print_config.opt<ConfigOptionPercent>("perimeter_overlap")->get_abs_value(1);
+    float ext_peri_overlap = (float)print_config.opt<ConfigOptionPercent>("external_perimeter_overlap")->get_effective_value(1);
+    float peri_overlap = (float)print_config.opt<ConfigOptionPercent>("perimeter_overlap")->get_effective_value(1);
     Flow  external_perimeter_flow =  Flow::new_from_config(frExternalPerimeter,
         print_config,
         nozzle_diameter,
@@ -593,7 +611,7 @@ std::string PresetHints::recommended_extrusion_width(const PresetBundle& preset_
     for(int i=0; i< nb_nozzles; i++)
         nozzle_diameter = std::max(nozzle_diameter, printer_config.opt_float("nozzle_diameter", i));
     double layer_height = print_config.opt_float("layer_height");
-    double first_layer_height = print_config.option<ConfigOptionFloatOrPercent>("first_layer_height")->get_abs_value(nozzle_diameter);
+    double first_layer_height = print_config.option<ConfigOptionFloatOrPercent>("first_layer_height")->get_effective_value(nozzle_diameter);
 
     std::string out;
 

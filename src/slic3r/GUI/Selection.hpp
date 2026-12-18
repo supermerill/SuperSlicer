@@ -1,18 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Enrico Turri @enricoturri1966, Oleksandra Iushchenko @YuSanka, Filip Sykala @Jony01, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Selection borrows the scene/model and caches selected volume indices and
+   temporary transforms. Tower proxies select individually in volume mode,
+   keeping their configuration offsets separate from model-instance transforms. */
 #ifndef slic3r_GUI_Selection_hpp_
 #define slic3r_GUI_Selection_hpp_
 
+#include <optional>
+#include <set>
+
 #include "libslic3r/Geometry.hpp"
-#include "GUI_Geometry.hpp"
+
 #include "3DScene.hpp"
 #include "CoordAxes.hpp"
-
-#include <set>
-#include <optional>
-
+#include "GUI_Geometry.hpp"
 namespace Slic3r {
 
 class Shader;
@@ -85,6 +91,7 @@ public:
         // Model is stored through a pointer to avoid including heavy Model.hpp.
         // It is created in constructor.
         std::unique_ptr<Model> m_model;
+        mutable ModelObjectPtrs m_objects_cache;
 
         Selection::EMode m_mode;
 
@@ -188,6 +195,7 @@ public:
     EMode get_mode() const { return m_mode; }
     void set_mode(EMode mode) { m_mode = mode; }
 
+    // Select one scene volume, keeping tower proxies separate from model instances.
     void add(unsigned int volume_idx, bool as_single_selection = true, bool check_for_already_contained = false);
     void remove(unsigned int volume_idx);
 
@@ -270,7 +278,6 @@ public:
     const GLVolume* get_volume(unsigned int volume_idx) const;
     const GLVolume* get_first_volume() const { return get_volume(*m_list.begin()); }
     GLVolume* get_volume(unsigned int volume_idx);
-
     const ObjectIdxsToInstanceIdxsMap& get_content() const { return m_cache.content; }
 
     unsigned int volumes_count() const { return (unsigned int)m_list.size(); }

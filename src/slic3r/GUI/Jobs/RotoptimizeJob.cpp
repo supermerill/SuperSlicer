@@ -1,23 +1,24 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, Tomáš Mészáros @tamasmeszaros, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #include "RotoptimizeJob.hpp"
 
-#include "libslic3r/MTUtils.hpp"
-#include "libslic3r/SLA/Rotfinder.hpp"
+#include "libslic3r/Config/AppConfig.hpp"
 #include "libslic3r/MinAreaBoundingBox.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/MTUtils.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/SLA/Rotfinder.hpp"
 #include "libslic3r/SLAPrint.hpp"
 
-#include "slic3r/GUI/Plater.hpp"
-#include "libslic3r/PresetBundle.hpp"
-
 #include "slic3r/GUI/GUI_App.hpp"
-#include "libslic3r/AppConfig.hpp"
-
-#include <slic3r/GUI/I18N.hpp>
-
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/Selection.hpp"
 namespace Slic3r { namespace GUI {
 
 void RotoptimizeJob::prepare()
@@ -72,7 +73,7 @@ void RotoptimizeJob::process(Ctl &ctl)
 
 
     for (ObjRot &objrot : m_selected_object_ids) {
-        ModelObject *o = m_plater->model().objects[size_t(objrot.idx)];
+        ModelObject *o = &m_plater->model().objects()[size_t(objrot.idx)];
         if (!o) continue;
 
         if (Methods[m_method_id].findfn)
@@ -96,7 +97,7 @@ void RotoptimizeJob::finalize(bool canceled, std::exception_ptr &eptr)
         return;
 
     for (const ObjRot &objrot : m_selected_object_ids) {
-        ModelObject *o = m_plater->model().objects[size_t(objrot.idx)];
+        ModelObject *o = &m_plater->model().objects()[size_t(objrot.idx)];
         if (!o) continue;
 
         for(ModelInstance * oi : o->instances) {

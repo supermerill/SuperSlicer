@@ -1,29 +1,32 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 - 2023 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Lukáš Hejl @hejllukas
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "ClipperUtils.hpp"
-#include "Geometry.hpp"
-#include "Tesselate.hpp"
-#include "TriangleMesh.hpp"
+
 #include "TriangleMeshSlicer.hpp"
-#include "Utils.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <deque>
-#include <queue>
 #include <mutex>
 #include <new>
+#include <queue>
 #include <utility>
 
+#include <ankerl/unordered_dense.h>
 #include <boost/log/trivial.hpp>
-
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/scalable_allocator.h>
 
-#include <ankerl/unordered_dense.h>
+#include "ClipperUtils.hpp"
+#include "Geometry.hpp"
+#include "PointUtils.hpp"
+#include "Tesselate.hpp"
+#include "TriangleMesh.hpp"
+#include "Utils.hpp"
 
 #ifndef NDEBUG
 //    #define EXPENSIVE_DEBUG_CHECKS
@@ -56,6 +59,16 @@
 #if defined(SLIC3R_DEBUG) || defined(SLIC3R_DEBUG_SLICE_PROCESSING)
 #include "SVG.hpp"
 #endif
+
+/* Mesh sections and projected slabs share exact-degeneracy preparation.
+   A filtered working copy is needed only when the source has a zero-length
+   triangle edge; source indices remain available to painting selections.
+   Both paths normalize their raw rings without adding offsets or merging them.
+
+       slice_mesh -> mesh_without_degenerate_faces -> make_loops
+       slice_mesh_slabs -> mesh_without_degenerate_faces -> make_slab_loops
+       make_loops / make_slab_loops -> normalize_mesh_polygons
+*/
 
 namespace Slic3r {
 
@@ -168,7 +181,7 @@ inline Vec3f contour_point_to_v3f(const Point &pt, const T z)
 {
     return to_3d(
         // unscale using doubles for higher accuracy
-        unscaled<double>(pt).
+        unscale_p(pt).
             // then convert to floats
             cast<float>(),
         float(z));
@@ -1205,7 +1218,7 @@ static void chain_open_polylines_exact(std::vector<OpenPolyline> &open_polylines
 // Depending on "try_connect_reversed", it may or may not connect segments crossing triangles of opposite orientation.
 static void chain_open_polylines_close_gaps(std::vector<OpenPolyline> &open_polylines, Polygons &loops, double max_gap, bool try_connect_reversed)
 {
-    const coord_t max_gap_scaled = (coord_t)scale_(max_gap);
+    const coord_t max_gap_scaled = scale_i(max_gap);
 
     // Sort the open polylines by their length, so the new loops will be seeded from longer chains.
     // Update the polyline lengths, return only not yet consumed polylines.
@@ -1409,6 +1422,9 @@ static Polygons make_loops(
     return loops;
 }
 
+// Chains the lines of each layer into loops, in parallel over the layers. Positive reorients all loops CCW.
+// PositiveLargestContour keeps only the loop with the largest absolute area, made CCW, and leaves the layer
+// empty when every loop has a zero area. throw_on_cancel is called at layer 0 and every 65,536th layer.
 template<typename ThrowOnCancel>
 static std::vector<Polygons> make_loops(
     // Lines will have their flags modified.
@@ -1427,6 +1443,7 @@ static std::vector<Polygons> make_loops(
 
                 Polygons &polygons = layers[line_idx];
                 polygons = make_loops(lines[line_idx]);
+                normalize_mesh_polygons(polygons);
 
                 auto this_mode = line_idx < params.slicing_mode_normal_below_layer ? params.mode_below : params.mode;
                 if (! polygons.empty()) {
@@ -1446,12 +1463,16 @@ static std::vector<Polygons> make_loops(
                                 max_area_polygon = &p;
                             }
                         }
-                        assert(max_area_polygon != nullptr);
-                        if (max_area < 0.)
-                            max_area_polygon->reverse();
-                        Polygon p(std::move(*max_area_polygon));
-                        polygons.clear();
-                        polygons.emplace_back(std::move(p));
+                        if (max_area_polygon == nullptr) {
+                            // Only degenerate zero-area loops: there is no area to keep, so the layer stays empty.
+                            polygons.clear();
+                        } else {
+                            if (max_area < 0.)
+                                max_area_polygon->reverse();
+                            Polygon p(std::move(*max_area_polygon));
+                            polygons.clear();
+                            polygons.emplace_back(std::move(p));
+                        }
                     }
                 }
             }
@@ -1576,10 +1597,15 @@ static std::vector<Polygons> make_slab_loops(
                             svg.Close();
                         }
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
+                        // Chaining can legitimately collapse every loop to a
+                        // line or point after coordinate quantization.
+                        if (loops.empty() && open_polylines.empty())
+                            continue;
                         assert(! loops.empty());
                         assert(open_polylines.empty());
                         if (! open_polylines.empty())
                             BOOST_LOG_TRIVIAL(trace) << "make_slab_loops - chaining failed. #" << open_polylines.size() << " open polylines";
+                        normalize_mesh_polygons(loops);
                     }
                 }
             }
@@ -1799,13 +1825,15 @@ static std::vector<stl_vertex> transform_mesh_vertices_for_slicing(const indexed
 }
 
 std::vector<Polygons> slice_mesh(
-    const indexed_triangle_set       &mesh,
+    const indexed_triangle_set       &source_mesh,
     // Unscaled Zs
     const std::vector<float>         &zs,
     const MeshSlicingParams          &params,
     std::function<void()>             throw_on_cancel)
 {
     BOOST_LOG_TRIVIAL(debug) << "slice_mesh to polygons";
+    indexed_triangle_set scratch;
+    const indexed_triangle_set &mesh = mesh_without_degenerate_faces(source_mesh, scratch);
        
     std::vector<IntersectionLines> lines;
 
@@ -1819,7 +1847,7 @@ std::vector<Polygons> slice_mesh(
             // It likely is not worthwile to copy the vertices. Apply the transformation in place.
             if (is_identity(params.trafo)) {
                 lines = slice_make_lines(
-                    mesh.vertices, [](const Vec3f &p) { return Vec3f(scaled<float>(p.x()), scaled<float>(p.y()), p.z()); }, 
+                    mesh.vertices, [](const Vec3f &p) { return Vec3f(scale_d(p.x()), scale_d(p.y()), p.z()); }, 
                     mesh.indices, face_edge_ids, zs, throw_on_cancel);
             } else {
                 // Transform the vertices, scale up in XY, not in Z.
@@ -1876,11 +1904,13 @@ std::vector<Polygons> slice_mesh(
 
 // Specialized version for a single slicing plane only, running on a single thread.
 Polygons slice_mesh(
-    const indexed_triangle_set       &mesh,
+    const indexed_triangle_set       &source_mesh,
     // Unscaled Zs
     const float                       plane_z,
     const MeshSlicingParams          &params)
 {
+    indexed_triangle_set scratch;
+    const indexed_triangle_set &mesh = mesh_without_degenerate_faces(source_mesh, scratch);
     std::vector<IntersectionLines> lines;
 
     {
@@ -1922,7 +1952,7 @@ Polygons slice_mesh(
         // It likely is not worthwile to copy the vertices. Apply the transformation in place.
         if (trafo_identity) {
             lines.emplace_back(slice_make_lines(
-                mesh.vertices, [](const Vec3f &p) { return Vec3f(scaled<float>(p.x()), scaled<float>(p.y()), p.z()); }, 
+                mesh.vertices, [](const Vec3f &p) { return Vec3f(scale_d(p.x()), scale_d(p.y()), p.z()); }, 
                 mesh.indices, face_edge_ids, plane_z, [&face_mask](int face_idx) { return face_mask[face_idx]; }));
         } else {
             // Transform the vertices, scale up in XY, not in Z.
@@ -1960,13 +1990,13 @@ std::vector<ExPolygons> slice_mesh_ex(
         tbb::blocked_range<size_t>(0, layers_p.size()),
         [&layers_p, &params, &layers, throw_on_cancel]
         (const tbb::blocked_range<size_t>& range) {
-            coord_t resolution = scale_t(params.resolution);
+            coord_t resolution = scale_i(params.resolution);
             for (size_t layer_id = range.begin(); layer_id < range.end(); ++ layer_id) {
                 throw_on_cancel();
                 ExPolygons &expolygons = layers[layer_id];
                 const auto this_mode = layer_id < params.slicing_mode_normal_below_layer ? params.mode_below : params.mode;
                 Slic3r::make_expolygons(
-                    layers_p[layer_id], scale_t(params.closing_radius), scale_t(params.model_resolution), scale_t(params.extra_offset),
+                    layers_p[layer_id], scale_i(params.closing_radius), scale_i(params.model_resolution), scale_i(params.extra_offset),
                     this_mode == MeshSlicingParams::SlicingMode::EvenOdd ? ClipperLib::pftEvenOdd : 
                     this_mode == MeshSlicingParams::SlicingMode::PositiveLargestContour ? ClipperLib::pftPositive : ClipperLib::pftNonZero,
                     &expolygons);
@@ -2025,7 +2055,7 @@ std::vector<ExPolygons> slice_mesh_ex(
 // with the exception that the triangle set this function processes may not cover the whole top resp. bottom surface.
 // top resp. bottom surfaces are calculated only if out_top resp. out_bottom is not null.
 void slice_mesh_slabs(
-    const indexed_triangle_set       &mesh,
+    const indexed_triangle_set       &source_mesh,
     // Unscaled Zs
     const std::vector<float>         &zs,
     const Transform3d                &trafo,
@@ -2034,6 +2064,8 @@ void slice_mesh_slabs(
     std::function<void()>             throw_on_cancel)
 {
     BOOST_LOG_TRIVIAL(debug) << "slice_mesh_slabs to polygons";
+    indexed_triangle_set scratch;
+    const indexed_triangle_set &mesh = mesh_without_degenerate_faces(source_mesh, scratch);
 
 #ifdef EXPENSIVE_DEBUG_CHECKS
     {
@@ -2254,14 +2286,18 @@ Polygons project_mesh(
     const int step = 10;
     for (Polygons *storage : {&top.front(), &bottom.back()}) {
         if (storage->size() > 1000) {
-            int i;
-            for (i = step; i < storage->size(); i += step) {
-                p_union.insert(p_union.begin(), storage->begin() + i - step, storage->begin() + i);
-                p_union = union_(p_union);
+            int i_start, i_end;
+            for (i_start = 0, i_end = step; i_end < storage->size(); i_start = i_end, i_end += step) {
+                // don't cut before a hole, it may mess evrything.
+                while ((*storage)[i_end].is_clockwise() && i_end < storage->size()) {
+                    i_end++;
+                }
+                Polygons p2(storage->begin() + i_start, storage->begin() + i_end);
+                p_union = union_(p_union, p2);
             }
-            assert(i > p_union.size() && i - step >= 0);
-            p_union.insert(p_union.begin(), storage->begin() + i - step, storage->end());
-            p_union = union_(p_union);
+            assert(i_start < storage->size() && i_end >= storage->size());
+            Polygons p2(storage->begin() + i_start, storage->end());
+            p_union = union_(p_union, p2);
         } else {
             p_union = union_(p_union, *storage);
         }
@@ -2317,8 +2353,8 @@ void cut_mesh(const indexed_triangle_set &mesh, float z, indexed_triangle_set *u
             for (int i = 0; i < 3; ++ i) {
                 const Vec3f &src = vertices[i];
                 Vec3d       &dst = vertices_scaled[i];
-                dst.x() = scaled<double>(src.x());
-                dst.y() = scaled<double>(src.y());
+                dst.x() = scale_d(src.x());
+                dst.y() = scale_d(src.y());
                 dst.z() = src.z();
             }
             slice_type = slice_facet(double(z), vertices_scaled, mesh.indices[facet_idx], facets_edge_ids[facet_idx], idx_vertex_lowest, min_z == max_z, line);

@@ -1,22 +1,29 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2022 Vojtěch Bubník @bubnikv, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+/* Declares layer and movement sliders, Ruler graduations, and TickCodeInfo G-code markers.
+   Slider controls store Z, time, surface-area, and per-layer-height data used by labels. */
 #ifndef slic3r_GUI_DoubleSlider_hpp_
 #define slic3r_GUI_DoubleSlider_hpp_
 
-#include "libslic3r/CustomGCode.hpp"
-#include "wxExtensions.hpp"
+#include <functional>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
 
-#include <wx/window.h>
 #include <wx/control.h>
 #include <wx/dc.h>
 #include <wx/slider.h>
+#include <wx/window.h>
 
-#include <mutex>
-#include <set>
-#include <vector>
+#include "libslic3r/CustomGCode.hpp"
 
+#include "wxExtensions.hpp"
 class wxMenu;
 
 namespace Slic3r {
@@ -90,7 +97,6 @@ enum DrawMode
 {
     dmRegular,
     dmSlaPrint,
-    dmSequentialFffPrint,
     dmSequentialGCodeView,
 };
 
@@ -253,8 +259,11 @@ public:
     void    SetLayersTimes(const std::vector<float>& layers_times, float total_time);
     void    SetLayersTimes(const std::vector<double>& layers_times);
     void    SetLayersAreas(const std::vector<float>& layers_areas);
+    // Store one supplied display height per slider layer; an empty vector keeps the existing Z-gap labels.
+    void    SetLayersMaxHeights(const std::vector<double>& layers_max_heights);
 
-    void    SetDrawMode(bool is_sla_print, bool is_sequential_print);
+    // Select SLA display or regular FFF display without restricting height events.
+    void    SetDrawMode(bool is_sla_print);
     void    SetDrawMode(DrawMode mode) { m_draw_mode = mode; }
 
     void    SetManipulationMode(Mode mode)  { m_mode = mode; }
@@ -316,6 +325,7 @@ protected:
 
     void    render();
     void    draw_focus_rect(wxDC& dc);
+    // Draw the current add/delete action and record its clickable rectangle.
     void    draw_action_icon(wxDC& dc, const wxPoint pt_beg, const wxPoint pt_end);
     void    draw_scroll_line(wxDC& dc, const int lower_pos, const int higher_pos);
     void    draw_thumb(wxDC& dc, const wxCoord& pos_coord, const SelectedSlider& selection);
@@ -328,6 +338,7 @@ protected:
     void    draw_revert_icon(wxDC& dc);
     void    draw_cog_icon(wxDC &dc);
     void    draw_thumb_item(wxDC& dc, const wxPoint& pos, const SelectedSlider& selection);
+    // Draw the selected thumb's info line and its FFF height-event action.
     void    draw_info_line_with_icon(wxDC& dc, const wxPoint& pos, SelectedSlider selection);
     void    draw_tick_on_mouse_position(wxDC &dc);
     void    draw_tick_text(wxDC& dc, const wxPoint& pos, int tick, LabelType label_type = ltHeight, bool right_side = true) const;
@@ -348,6 +359,7 @@ private:
     int     get_tick_near_point(const wxPoint& pt);
 
     double      get_scroll_step();
+    // Format a tick label; supplied heights apply only to visible ltHeightWithLayer labels (see calculate_gcode_layer_heights).
     wxString    get_label(int tick, LabelType label_type = ltHeightWithLayer) const;
     void        get_lower_and_higher_position(int& lower_pos, int& higher_pos);
     int         get_tick_from_position(const wxCoord x, const wxCoord y);
@@ -357,6 +369,7 @@ private:
     void        get_size(int* w, int* h) const;
     double      get_double_value(const SelectedSlider& selection);
     int         get_tick_from_value(double value, bool force_lower_bound = false) const;
+    // Describe the selected marker or available actions; SLA has no marker tooltip.
     wxString    get_tooltip(int tick = -1);
     int         get_edited_tick_for_position(wxPoint pos, Type type = ColorChange);
 
@@ -442,6 +455,7 @@ private:
     TickCodeInfo        m_ticks;
     std::vector<double> m_layers_times;
     std::vector<double> m_layers_areas;
+    std::vector<double> m_layers_max_heights;
     std::vector<double> m_layers_values;
     std::vector<std::string>    m_extruder_colors;
     std::string         m_print_obj_idxs;

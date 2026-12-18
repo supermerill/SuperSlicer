@@ -6,7 +6,9 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_FillBase_hpp_
 #define slic3r_FillBase_hpp_
 
@@ -14,26 +16,52 @@
 #include <cfloat>
 #include <cstdint>
 #include <memory>
-#include <stdexcept>
-
 #include <type_traits>
+
 #include <boost/log/trivial.hpp>
 
-#include "../libslic3r.h"
-#include "../BoundingBox.hpp"
-#include "../Exception.hpp"
-#include "../PrintConfig.hpp"
-#include "../Exception.hpp"
-#include "../Utils.hpp"
+#include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityVisitors.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
 
-#include "../ExPolygon.hpp"
-#include "../ExtrusionEntity.hpp"
-#include "../ExtrusionEntityCollection.hpp"
-#include "../Flow.hpp"
+/* Define native fill patterns and their shared flow/connection parameters.
+   Create a Fill, configure its layer and spacing, then call fill_surface() for
+   centerlines or fill_surface_extrusion() for owned extrusion geometry. The
+   generic Children destination overload retains its existing root state and
+   appends new children; raw-pointer output transfers ownership to the caller.
+   FillWithPerimeter adds boundary paths to the selected fill algorithm.
+*/
 
 namespace Slic3r {
 
 class Surface;
+
+// Read a fill-pattern option that may be a plugin-defined enum. Built-in
+// patterns map back to their native enum; a plugin-only pattern returns the
+// fallback because legacy callers have no native implementation for it.
+inline InfillPattern region_infill_pattern(const PrintRegionConfig &config,
+                                           const char *key,
+                                           InfillPattern fallback)
+{
+    const ConfigOption *option = config.option(key);
+    if (option == nullptr)
+        return fallback;
+
+    std::string value = option->serialize();
+    if (!value.empty() && value.front() == '!')
+        value.erase(value.begin());
+
+    InfillPattern pattern = fallback;
+    if (!ConfigOptionEnum<InfillPattern>::from_string(value, pattern))
+        return fallback;
+    return pattern;
+}
 
 namespace FillAdaptive {
     struct Octree;
@@ -64,13 +92,17 @@ struct FillParams
     // Don't connect the fill lines around the inner perimeter.
     InfillConnection connection{ icConnected };
 
+    // If full_infill(), the empty space can be filled with a gapfill pass.
+    //TODO: save the region areas where it needs to be added, to avoid splitting infill.
+    bool add_gap_fill = false;
+
     // Length of an infill anchor along the perimeter.
     // 1000mm is roughly the maximum length line that fits into a 32bit coord_t.
     float       anchor_length   { 1000.f };
     float       anchor_length_max   { 1000.f };
 
     // internal resolution.
-    coord_t    fill_resolution          { scale_t(0.0125) };
+    coord_t    fill_resolution          { scale_i(0.0125) };
 
     // Don't adjust spacing to fill the space evenly.
     bool        dont_adjust { true };
@@ -98,7 +130,7 @@ struct FillParams
     //full configuration for the region, to avoid copying every bit that is needed. Use this for process-specific parameters.
     PrintRegionConfig const *config{ nullptr };
 
-    // Zero based extruder ID.
+    // One-based extruder configuration value; zero keeps the configured default.
     unsigned int    extruder = 0;
 
     // For Concentric infill, to switch between Classic and Arachne.
@@ -169,9 +201,13 @@ public:
     // Do not sort the fill lines to optimize the print head path?
     virtual bool no_sort() const { return false; }
 
-    // This method have to fill the ExtrusionEntityCollection. It call fill_surface by default
+    // Produce owned raw pointers for this recipe; the default implementation calls fill_surface.
     virtual void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) const;
-    
+    // Acquire the virtual producer's output into a destination that already contains Children.
+    // Existing children, root identity, properties and permissions stay unchanged, even for empty output.
+    void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntity &out) const;
+    // called & use fill_surface_extrusion and put gap fill after in empty spaces.
+    void fill_surface_extrusion_with_gap_fill(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) const;
     // Perform the fill.
     virtual Polylines fill_surface(const Surface *surface, const FillParams &params) const;
     virtual ThickPolylines fill_surface_arachne(const Surface *surface, const FillParams &params) const;
@@ -276,12 +312,15 @@ class ExtrusionSetRole : public ExtrusionVisitor {
     ExtrusionRole new_role;
 public:
     ExtrusionSetRole(ExtrusionRole role) : new_role(role) {}
-    void use(ExtrusionPath &path) override { path.set_role(new_role); }
-    void use(ExtrusionPath3D &path3D) override { path3D.set_role(new_role); }
-    void use(ExtrusionMultiPath &multipath) override { for (ExtrusionPath &path : multipath.paths) path.set_role(new_role); }
-    void use(ExtrusionMultiPath3D &multipath) override { for (ExtrusionPath &path : multipath.paths) path.set_role(new_role); }
-    void use(ExtrusionLoop &loop) override { for (ExtrusionPath &path : loop.paths) path.set_role(new_role); }
-    void use(ExtrusionEntityCollection &collection) override { for (ExtrusionEntity *entity : collection.entities()) entity->visit(*this); }
+    void default_use(ExtrusionEntity &entity) override {
+        if (!entity.is_leaf()) {
+            for (ExtrusionEntityUPtr &child : entity.children())
+                if (child)
+                    child->visit(*this);
+        } else {
+            entity.get_or_add_property<ExtrusionAttributes>().set_role(new_role);
+        }
+    }
 };
 
 } // namespace Slic3r

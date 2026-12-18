@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Filip Sykala @Jony01, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2021 Boleslaw Ciesielski
 ///|/ Copyright (c) 2019 John Drake @foxox
@@ -10,28 +11,11 @@
 ///|/ Copyright (c) Slic3r 2012 - 2016 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Model.hpp"
-#include "libslic3r.h"
-#include "BuildVolume.hpp"
-#include "Exception.hpp"
-#include "Model.hpp"
-#include "ModelArrange.hpp"
-#include "Geometry/ConvexHull.hpp"
-#include "Polygon.hpp"
-#include "ClipperUtils.hpp"
-#include "Print.hpp"
-#include "MTUtils.hpp"
-#include "TriangleMeshSlicer.hpp"
-#include "TriangleSelector.hpp"
 
-#include "Format/AMF.hpp"
-#include "Format/OBJ.hpp"
-#include "Format/STL.hpp"
-#include "Format/3mf.hpp"
-#include "Format/STEP.hpp"
-#include "Format/SVG.hpp"
-
+#include <algorithm>
 #include <cfloat>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -40,13 +24,73 @@
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/iostream.hpp>
 
+#include <Eigen/Dense>
+
 #include <oneapi/tbb/concurrent_vector.h>
 
-#include "SVG.hpp"
-#include <Eigen/Dense>
+#include "BuildVolume.hpp"
+#include "ClipperUtils.hpp"
+#include "Exception.hpp"
+#include "Format/3mf.hpp"
+#include "Format/AMF.hpp"
+#include "Format/OBJ.hpp"
+#include "Format/STEP.hpp"
+#include "Format/STL.hpp"
+#include "Format/SVG.hpp"
 #include "GCode/GCodeWriter.hpp"
+#include "Geometry/ConvexHull.hpp"
+#include "libslic3r.h"
+#include "ModelArrange.hpp"
+#include "MTUtils.hpp"
+#include "Polygon.hpp"
+#include "Print.hpp"
+#include "SVG.hpp"
+#include "TriangleMeshSlicer.hpp"
+#include "TriangleSelector.hpp"
+
+/*
+Model stores the scene for the GUI and callers without a GUI.
+Loading reads geometry and project data through the format loaders.
+Each loader finalizes its decoded volumes after annotations have been read:
+unpainted meshes use ADMesh repair and painted meshes are only validated.
+Editing changes objects, their placement, local settings or painting data.
+Callers must prevent concurrent access while the model is being changed.
+
+Operation notes:
+- read_from_file / read_from_archive
+- Format loaders: read scene data into the model
+- merge_objects_into_multipart
+- add_object: create the result without removing the sources
+- Copy volumes and settings from each source's first instance
+- center_around_origin: recenter the result, then compensate its placement
+
+Representative direct calls (branches are not a timeline):
+
+    Model::read_from_file()
+        |-- load_stl()
+        |-- load_obj()
+        |-- load_step()
+        |-- load_amf()
+        |-- load_3mf()
+        `-- load_svg()
+
+    Model::repair_imported_meshes()
+        |-- TriangleMesh::repair(): replace only an unpainted usable candidate
+        `-- mesh_validation_warnings(): inspect and report remaining defects
+
+    Model::merge_objects_into_multipart()
+        |-- this->add_object()
+        |-- merged->add_instance()
+        |-- merged->add_volume()
+        |-- merged->sort_volumes()
+        |-- merged->center_around_origin()
+        `-- merged->translate_instances()
+*/
 
 namespace Slic3r {
+
+// Describe a volume's remaining mesh defects without changing its face indices.
+static std::string mesh_validation_warning(const ModelObject &object, const ModelVolume &volume);
 
 Model& Model::assign_copy(const Model &rhs)
 {
@@ -61,16 +105,20 @@ Model& Model::assign_copy(const Model &rhs)
     }
     // copy objects
     this->clear_objects();
-    this->objects.reserve(rhs.objects.size());
-	for (const ModelObject *model_object : rhs.objects) {
+    this->m_objects.reserve(rhs.m_objects.size());
+	for (const ModelObjectUPtr &model_object : rhs.m_objects) {
         // Copy including the ID, leave ID set to invalid (zero).
         auto mo = ModelObject::new_copy(*model_object);
         mo->set_model(this);
-		this->objects.emplace_back(mo);
+		this->m_objects.emplace_back(ModelObjectUPtr(mo));
     }
 
     // copy custom code per height
     this->custom_gcode_per_print_z = rhs.custom_gcode_per_print_z;
+
+    // copy extra properties
+    this->baked_transformation = rhs.baked_transformation;
+
     return *this;
 }
 
@@ -85,13 +133,17 @@ Model& Model::assign_copy(Model &&rhs)
     rhs.materials.clear();
     // Move objects, adjust the parent pointer.
     this->clear_objects();
-	this->objects = std::move(rhs.objects);
-    for (ModelObject *model_object : this->objects)
+	this->m_objects = std::move(rhs.m_objects);
+    for (ModelObjectUPtr &model_object : this->m_objects)
         model_object->set_model(this);
-    rhs.objects.clear();
+    rhs.m_objects.clear();
 
     // copy custom code per height
     this->custom_gcode_per_print_z = std::move(rhs.custom_gcode_per_print_z);
+
+    // copy extra properties
+    this->baked_transformation = rhs.baked_transformation;
+
     return *this;
 }
 
@@ -100,7 +152,7 @@ void Model::assign_new_unique_ids_recursive()
     this->set_new_unique_id();
     for (std::pair<const t_model_material_id, ModelMaterial*> &m : this->materials)
         m.second->assign_new_unique_ids_recursive();
-    for (ModelObject *model_object : this->objects)
+    for (ModelObjectUPtr &model_object : this->m_objects)
         model_object->assign_new_unique_ids_recursive();
 }
 
@@ -108,12 +160,12 @@ void Model::update_links_bottom_up_recursive()
 {
 	for (std::pair<const t_model_material_id, ModelMaterial*> &kvp : this->materials)
 		kvp.second->set_model(this);
-	for (ModelObject *model_object : this->objects) {
+	for (ModelObjectUPtr &model_object : this->m_objects) {
 		model_object->set_model(this);
 		for (ModelInstance *model_instance : model_object->instances)
-			model_instance->set_model_object(model_object);
+			model_instance->set_model_object(model_object.get());
 		for (ModelVolume *model_volume : model_object->volumes)
-			model_volume->set_model_object(model_object);
+			model_volume->set_model_object(model_object.get());
 	}
 }
 
@@ -127,18 +179,41 @@ bool Model::equals(const Model& rhs) const {
             return false;
     }
     // check objects
-    if (this->objects.size() != rhs.objects.size())
+    if (this->m_objects.size() != rhs.m_objects.size())
         return false;
-    for (int i = 0; i < rhs.objects.size(); i++) {
+    for (int i = 0; i < rhs.m_objects.size(); i++) {
         // Copy including the ID, leave ID set to invalid (zero).
-        if (rhs.objects[i]->equals(*objects[i]))
+        if (rhs.m_objects[i]->equals(*m_objects[i]))
             return false;
     }
 
     // copy custom code per height
     if (this->custom_gcode_per_print_z != rhs.custom_gcode_per_print_z)
             return false;
+
+    // copy extra properties
+    if(this->baked_transformation != rhs.baked_transformation)
+        return false;
+
     return true;
+}
+
+ModelObjectPtrs Model::object_ptrs()
+{
+    ModelObjectPtrs out;
+    out.reserve(m_objects.size());
+    for (ModelObjectUPtr &object : m_objects)
+        out.emplace_back(object.get());
+    return out;
+}
+
+ModelObjectPtrs Model::object_ptrs() const
+{
+    ModelObjectPtrs out;
+    out.reserve(m_objects.size());
+    for (const ModelObjectUPtr &object : m_objects)
+        out.emplace_back(const_cast<ModelObject*>(object.get()));
+    return out;
 }
 
 // Loading model from a file, it may be a simple geometry file as STL or OBJ, however it may be a project file as well.
@@ -167,8 +242,7 @@ Model Model::read_from_file(const std::string& input_file,
     else if (boost::algorithm::iends_with(input_file, ".amf") || boost::algorithm::iends_with(input_file, ".amf.xml"))
         result = load_amf(input_file.c_str(), config, config_substitutions, &model, options & LoadAttribute::CheckVersion);
     else if (boost::algorithm::iends_with(input_file, ".3mf") || boost::algorithm::iends_with(input_file, ".zip"))
-        //FIXME options & LoadAttribute::CheckVersion ? 
-        result = load_3mf(input_file.c_str(), *config, *config_substitutions, &model, false);
+        result = load_3mf(input_file.c_str(), *config, *config_substitutions, &model, options & LoadAttribute::CheckVersion, options & LoadAttribute::UnbakeTransformation);
     else if (boost::algorithm::iends_with(input_file, ".svg"))
         result = load_svg(input_file, model);
     else
@@ -177,10 +251,10 @@ Model Model::read_from_file(const std::string& input_file,
     if (! result)
         throw Slic3r::RuntimeError("Loading of a model file failed.");
 
-    if (model.objects.empty())
+    if (model.m_objects.empty())
         throw Slic3r::RuntimeError("The supplied file couldn't be read because it's empty");
     
-    for (ModelObject *o : model.objects)
+    for (ModelObjectUPtr &o : model.m_objects)
         o->input_file = input_file;
     
     if (options & LoadAttribute::AddDefaultInstances)
@@ -194,11 +268,14 @@ Model Model::read_from_file(const std::string& input_file,
 }
 
 // Loading model from a file (3MF or AMF), not from a simple geometry file (STL or OBJ).
+// Outputs: the returned model, the configuration (config, then handle_legacy_sla and the custom G-code per print z of the
+// model), the substitutions and, when not null, the profile sections text. An unknown extension or a failed load throws
+// a RuntimeError; an archive without objects is accepted, as it may hold only the configuration.
 Model Model::read_from_archive(const std::string& input_file,
                                DynamicPrintConfig* config,
                                ConfigSubstitutionContext* config_substitutions,
-                               LoadAttributes options
-                               )
+                               LoadAttributes options,
+                               std::string* profile_sections)
 {
     assert(config != nullptr);
     assert(config_substitutions != nullptr);
@@ -207,9 +284,9 @@ Model Model::read_from_archive(const std::string& input_file,
 
     bool result = false;
     if (boost::algorithm::iends_with(input_file, ".3mf") || boost::algorithm::iends_with(input_file, ".zip"))
-        result = load_3mf(input_file.c_str(), *config, *config_substitutions, &model, options & LoadAttribute::CheckVersion);
+        result = load_3mf(input_file.c_str(), *config, *config_substitutions, &model, options & LoadAttribute::CheckVersion, options & LoadAttribute::UnbakeTransformation, profile_sections);
     else if (boost::algorithm::iends_with(input_file, ".zip.amf"))
-        result = load_amf(input_file.c_str(), config, config_substitutions, &model, options & LoadAttribute::CheckVersion);
+        result = load_amf(input_file.c_str(), config, config_substitutions, &model, options & LoadAttribute::CheckVersion, profile_sections);
     else
         throw Slic3r::RuntimeError("Unknown file format. Input file must have .3mf or .zip.amf extension.");
 
@@ -217,10 +294,10 @@ Model Model::read_from_archive(const std::string& input_file,
         throw Slic3r::RuntimeError("Loading of a model file failed.");
 
     //it can read the config only
-    //if (model.objects.empty())
+    //if (model.m_objects.empty())
         //throw Slic3r::RuntimeError("The supplied file couldn't be read because it's empty");
 
-    for (ModelObject *o : model.objects) {
+    for (ModelObjectUPtr &o : model.m_objects) {
 //        if (boost::algorithm::iends_with(input_file, ".zip.amf"))
 //        {
 //            // we remove the .zip part of the extension to avoid it be added to filenames when exporting
@@ -241,22 +318,67 @@ Model Model::read_from_archive(const std::string& input_file,
     return model;
 }
 
+void Model::repair_imported_meshes(size_t first_object)
+{
+    for (size_t idx = first_object; idx < m_objects.size(); ++idx) {
+        ModelObject &object = *m_objects[idx];
+        for (ModelVolume *volume : object.volumes) {
+            const bool painted = volume->is_fdm_support_painted() || volume->is_mm_painted() ||
+                                 !volume->facets_annotation_keys().empty();
+            if (!painted) {
+                TriangleMesh candidate(volume->mesh());
+                if (candidate.repair()) {
+                    volume->set_mesh(std::move(candidate));
+                    volume->calculate_convex_hull();
+                    object.invalidate_bounding_box();
+                }
+            }
+            const std::string warning = mesh_validation_warning(object, *volume);
+            if (!warning.empty())
+                BOOST_LOG_TRIVIAL(warning) << warning;
+        }
+    }
+}
+
+std::vector<std::string> Model::mesh_validation_warnings() const
+{
+    std::vector<std::string> warnings;
+    for (const ModelObjectUPtr &object : m_objects)
+        for (const ModelVolume *volume : object->volumes) {
+            std::string warning = mesh_validation_warning(*object, *volume);
+            if (!warning.empty())
+                warnings.push_back(std::move(warning));
+        }
+    return warnings;
+}
+
+static std::string mesh_validation_warning(const ModelObject &object, const ModelVolume &volume)
+{
+    const MeshValidationResult validation = volume.mesh().validate();
+    if (validation.valid())
+        return {};
+    return "Mesh validation: object \"" + object.name + "\", volume \"" + volume.name +
+           "\": invalid elements=" + std::to_string(validation.invalid_elements) +
+           ", degenerate facets=" + std::to_string(validation.degenerate_facets) +
+           ", open or inconsistently oriented edges=" + std::to_string(validation.open_edges) + ".";
+}
+
 ModelObject* Model::add_object()
 {
-    this->objects.emplace_back(new ModelObject(this));
-    return this->objects.back();
+    this->m_objects.emplace_back(ModelObjectUPtr(new ModelObject(this)));
+    return this->m_objects.back().get();
 }
 
 ModelObject* Model::add_object(const char *name, const char *path, const TriangleMesh &mesh)
 {
     ModelObject* new_object = new ModelObject(this);
-    this->objects.push_back(new_object);
+    this->m_objects.emplace_back(ModelObjectUPtr(new_object));
     new_object->name = name;
     new_object->input_file = path;
     ModelVolume *new_volume = new_object->add_volume(mesh);
     new_volume->name = name;
     new_volume->source.input_file = path;
-    new_volume->source.object_idx = (int)this->objects.size() - 1;
+    new_volume->source.object_idx = (int)this->m_objects.size() - 1;
     new_volume->source.volume_idx = (int)new_object->volumes.size() - 1;
     new_object->invalidate_bounding_box();
     return new_object;
@@ -265,13 +387,13 @@ ModelObject* Model::add_object(const char *name, const char *path, const Triangl
 ModelObject* Model::add_object(const char *name, const char *path, TriangleMesh &&mesh)
 {
     ModelObject* new_object = new ModelObject(this);
-    this->objects.push_back(new_object);
+    this->m_objects.emplace_back(ModelObjectUPtr(new_object));
     new_object->name = name;
     new_object->input_file = path;
     ModelVolume *new_volume = new_object->add_volume(std::move(mesh));
     new_volume->name = name;
     new_volume->source.input_file = path;
-    new_volume->source.object_idx = (int)this->objects.size() - 1;
+    new_volume->source.object_idx = (int)this->m_objects.size() - 1;
     new_volume->source.volume_idx = (int)new_object->volumes.size() - 1;
     new_object->invalidate_bounding_box();
     return new_object;
@@ -281,25 +403,91 @@ ModelObject* Model::add_object(const ModelObject &other)
 {
 	ModelObject* new_object = ModelObject::new_clone(other);
     new_object->set_model(this);
-    this->objects.push_back(new_object);
+    this->m_objects.emplace_back(ModelObjectUPtr(new_object));
     return new_object;
+}
+
+ModelObject* Model::add_object(ModelObjectUPtr object)
+{
+    assert(object != nullptr);
+    object->set_model(this);
+    ModelObject *out = object.get();
+    this->m_objects.emplace_back(std::move(object));
+    return out;
+}
+
+ModelObject* Model::merge_objects_into_multipart(const ModelObjectPtrs &sources,
+    const std::string &name, bool full_volume_sort)
+{
+    ModelObject *merged = this->add_object();
+    merged->name = name;
+    ModelConfig &config = merged->config;
+
+    for (ModelObject *object : sources) {
+        if (merged->instances.empty()) {
+            merged->add_instance();
+            merged->instances[0]->printable = false;
+        }
+        merged->instances[0]->printable |= object->instances[0]->printable;
+
+        // Express each source volume in the new instance's coordinates so its world geometry is unchanged.
+        const Transform3d trafo = merged->instances[0]->get_matrix().inverse() * object->instances[0]->get_matrix();
+        ModelVolume *single_source_volume = nullptr;
+        for (const ModelVolume *volume : object->volumes) {
+            ModelVolume *copied_volume = merged->add_volume(*volume);
+            copied_volume->set_transformation(trafo * copied_volume->get_matrix());
+            if (object->volumes.size() == 1)
+                single_source_volume = copied_volume;
+        }
+        merged->sort_volumes(full_volume_sort);
+
+        // The first source that defines an object setting wins; volumes retain their own overrides.
+        const std::vector<std::string> merged_keys = config.keys();
+        const ModelConfig &source_config = object->config;
+        const std::vector<std::string> source_keys = source_config.keys();
+        for (const std::string &key : source_keys) {
+            if (std::find(merged_keys.begin(), merged_keys.end(), key) == merged_keys.end()) {
+                const ConfigOption *option = source_config.option(key);
+                std::unique_ptr<DynamicPrintConfig> defaults;
+                if (option == nullptr) {
+                    defaults.reset(DynamicPrintConfig::new_from_defaults_keys({key}));
+                    option = defaults->option(key);
+                }
+                config.set_key_value(key, option->clone());
+            }
+        }
+        // Sorting can move the copied volume, so keep its pointer when assigning a single-part object's tool.
+        if (single_source_volume != nullptr &&
+            std::find(source_keys.begin(), source_keys.end(), "extruder") != source_keys.end()) {
+            const ConfigOption *option = source_config.option("extruder");
+            if (option != nullptr)
+                single_source_volume->config.set_key_value("extruder", option->clone());
+        }
+
+        for (const std::pair<const t_layer_height_range, ModelConfig> &range : object->layer_config_ranges)
+            merged->layer_config_ranges.emplace(range);
+    }
+
+    // Offset the instance by the centering shift so the copied volumes stay in place on the platter.
+    merged->center_around_origin();
+    merged->translate_instances(-merged->origin_translation);
+    merged->origin_translation = Vec3d::Zero();
+    return merged;
 }
 
 void Model::delete_object(size_t idx)
 {
-    ModelObjectPtrs::iterator i = this->objects.begin() + idx;
-    delete *i;
-    this->objects.erase(i);
+    ModelObjectUPtrs::iterator i = this->m_objects.begin() + idx;
+    this->m_objects.erase(i);
 }
 
 bool Model::delete_object(ModelObject* object)
 {
     if (object != nullptr) {
         size_t idx = 0;
-        for (ModelObject *model_object : objects) {
-            if (model_object == object) {
-                delete model_object;
-                objects.erase(objects.begin() + idx);
+        for (const ModelObjectUPtr &model_object : m_objects) {
+            if (model_object.get() == object) {
+                m_objects.erase(m_objects.begin() + idx);
                 return true;
             }
             ++ idx;
@@ -312,10 +500,9 @@ bool Model::delete_object(ObjectID id)
 {
     if (id.id != 0) {
         size_t idx = 0;
-        for (ModelObject *model_object : objects) {
+        for (const ModelObjectUPtr &model_object : m_objects) {
             if (model_object->id() == id) {
-                delete model_object;
-                objects.erase(objects.begin() + idx);
+                m_objects.erase(m_objects.begin() + idx);
                 return true;
             }
             ++ idx;
@@ -326,9 +513,12 @@ bool Model::delete_object(ObjectID id)
 
 void Model::clear_objects()
 {
-    for (ModelObject *o : this->objects)
-        delete o;
-    this->objects.clear();
+    this->m_objects.clear();
+}
+
+void Model::swap_objects(size_t idx1, size_t idx2)
+{
+    std::swap(this->m_objects[idx1], this->m_objects[idx2]);
 }
 
 void Model::delete_material(t_model_material_id material_id)
@@ -373,9 +563,9 @@ ModelMaterial* Model::add_material(t_model_material_id material_id, const ModelM
 bool Model::add_default_instances()
 {
     // apply a default position to all objects not having one
-    for (ModelObject *o : this->objects)
-        if (o->instances.empty())
-            o->add_instance();
+    for (ModelObject &o : this->objects())
+        if (o.instances.empty())
+            o.add_instance();
     return true;
 }
 
@@ -383,43 +573,43 @@ bool Model::add_default_instances()
 BoundingBoxf3 Model::bounding_box_approx() const
 {
     BoundingBoxf3 bb;
-    for (ModelObject *o : this->objects)
-        bb.merge(o->bounding_box_approx());
+    for (const ModelObject &o : this->objects())
+        bb.merge(o.bounding_box_approx());
     return bb;
 }
 
 BoundingBoxf3 Model::bounding_box_exact() const
 {
     BoundingBoxf3 bb;
-    for (ModelObject *o : this->objects)
-        bb.merge(o->bounding_box_exact());
+    for (const ModelObject &o : this->objects())
+        bb.merge(o.bounding_box_exact());
     return bb;
 }
 
 double Model::max_z() const
 {
     double z = 0;
-    for (ModelObject *o : this->objects)
-        z = std::max(z, o->max_z());
+    for (const ModelObject &o : this->objects())
+        z = std::max(z, o.max_z());
     return z;
 }
 
 unsigned int Model::update_print_volume_state(const BuildVolume &build_volume)
 {
     unsigned int num_printable = 0;
-    for (ModelObject* model_object : this->objects)
-        num_printable += model_object->update_instances_print_volume_state(build_volume);
+    for (ModelObject &model_object : this->objects())
+        num_printable += model_object.update_instances_print_volume_state(build_volume);
     return num_printable;
 }
 
 bool Model::center_instances_around_point(const Vec2d &point)
 {
     BoundingBoxf3 bb;
-    for (ModelObject *o : this->objects)
-        if (o->printable) // only center around printable objects (note: seems always true right now)
-            for (size_t i = 0; i < o->instances.size(); ++ i)
-                if (o->instances[i]->printable) // only center around printable instances
-                    bb.merge(o->instance_bounding_box(i, false));
+    for (ModelObject &o : this->objects())
+        if (o.printable) // only center around printable objects (note: seems always true right now)
+            for (size_t i = 0; i < o.instances.size(); ++ i)
+                if (o.instances[i]->printable) // only center around printable instances
+                    bb.merge(o.instance_bounding_box(i, false));
 
     Vec2d shift2 = point - to_2d(bb.center());
 	if (std::abs(shift2(0)) < EPSILON && std::abs(shift2(1)) < EPSILON)
@@ -427,10 +617,10 @@ bool Model::center_instances_around_point(const Vec2d &point)
 		return false;
 
 	Vec3d shift3 = Vec3d(shift2(0), shift2(1), 0.0);
-	for (ModelObject *o : this->objects) {
-		for (ModelInstance *i : o->instances)
+	for (ModelObject &o : this->objects()) {
+		for (ModelInstance *i : o.instances)
 			i->set_offset(i->get_offset() + shift3);
-		o->invalidate_bounding_box();
+		o.invalidate_bounding_box();
 	}
 	return true;
 }
@@ -439,17 +629,17 @@ bool Model::center_instances_around_point(const Vec2d &point)
 TriangleMesh Model::mesh() const
 {
     TriangleMesh mesh;
-    for (const ModelObject *o : this->objects)
-        mesh.merge(o->mesh());
+    for (const ModelObject &o : this->objects())
+        mesh.merge(o.mesh());
     return mesh;
 }
 
 void Model::duplicate_objects_grid(size_t x, size_t y, coordf_t dist)
 {
-    if (this->objects.size() > 1) throw "Grid duplication is not supported with multiple objects";
-    if (this->objects.empty()) throw "No objects!";
+    if (this->m_objects.size() > 1) throw "Grid duplication is not supported with multiple objects";
+    if (this->m_objects.empty()) throw "No objects!";
 
-    ModelObject* object = this->objects.front();
+    ModelObject* object = this->m_objects.front().get();
     object->clear_instances();
 
     Vec3d ext_size = object->bounding_box_exact().size() + dist * Vec3d::Ones();
@@ -464,17 +654,21 @@ void Model::duplicate_objects_grid(size_t x, size_t y, coordf_t dist)
 
 bool Model::looks_like_multipart_object() const
 {
-    if (this->objects.size() <= 1)
+    if (this->m_objects.size() <= 1)
         return false;
 
     BoundingBoxf3 tbb;
 
-    for (const ModelObject *obj : this->objects) {
-        if (obj->volumes.size() > 1 || obj->config.keys().size() > 1)
+    for (const ModelObject &obj : this->objects()) {
+        if (obj.volumes.size() > 1 || obj.config.keys().size() > 1)
             return false;
 
-        BoundingBoxf3 bb_this = obj->volumes[0]->mesh().bounding_box();
-        BoundingBoxf3 tbb_this = obj->instances[0]->transform_bounding_box(bb_this);
+        BoundingBoxf3 bb_this = obj.volumes[0]->mesh().bounding_box();
+
+        // FIXME: There is sadly the case when instances are empty (AMF files). The normalization of instances in that
+        // case is performed only after this function is called. For now (shortly before the 2.7.2 release), let's
+        // just do this non-invasive check. Reordering all the functions could break it much more.
+        BoundingBoxf3 tbb_this = (! obj.instances.empty() ? obj.instances[0]->transform_bounding_box(bb_this) : bb_this);
 
         if (!tbb.defined)
             tbb = tbb_this;
@@ -496,35 +690,35 @@ static inline int auto_extruder_id(unsigned int max_extruders, unsigned int &cnt
 
 void Model::convert_multipart_object(unsigned int max_extruders)
 {
-	assert(this->objects.size() >= 2);
-    if (this->objects.size() < 2)
+	assert(this->m_objects.size() >= 2);
+    if (this->m_objects.size() < 2)
         return;
     
     ModelObject* object = new ModelObject(this);
-    object->input_file = this->objects.front()->input_file;
-    object->name = boost::filesystem::path(this->objects.front()->input_file).stem().string();
+    object->input_file = this->m_objects.front()->input_file;
+    object->name = boost::filesystem::path(this->m_objects.front()->input_file).stem().string();
     //FIXME copy the config etc?
 
     unsigned int extruder_counter = 0;
-    for (const ModelObject* o : this->objects)
-    	for (const ModelVolume* v : o->volumes) {
+    for (const ModelObject &o : this->objects())
+    	for (const ModelVolume* v : o.volumes) {
             // If there are more than one object, put all volumes together 
             // Each object may contain any number of volumes and instances
             // The volumes transformations are relative to the object containing them...
             Geometry::Transformation trafo_volume = v->get_transformation();
             // Revert the centering operation.
-            trafo_volume.set_offset(trafo_volume.get_offset() - o->origin_translation);
+            trafo_volume.set_offset(trafo_volume.get_offset() - o.origin_translation);
             int counter = 1;
-            auto copy_volume = [o, max_extruders, &counter, &extruder_counter](ModelVolume *new_v) {
+            auto copy_volume = [&o, max_extruders, &counter, &extruder_counter](ModelVolume *new_v) {
                 assert(new_v != nullptr);
-                new_v->name = (counter > 1) ? o->name + "_" + std::to_string(counter++) : o->name;
+                new_v->name = (counter > 1) ? o.name + "_" + std::to_string(counter++) : o.name;
                 new_v->config.set("extruder", auto_extruder_id(max_extruders, extruder_counter));
                 return new_v;
             };
-            if (o->instances.empty()) {
+            if (o.instances.empty()) {
             	copy_volume(object->add_volume(*v))->set_transformation(trafo_volume);
             } else {
-                for (const ModelInstance* i : o->instances)
+                for (const ModelInstance* i : o.instances)
                         // ...so, transform everything to a common reference system (world)
                     copy_volume(object->add_volume(*v))->set_transformation(i->get_transformation() * trafo_volume);                    
             }
@@ -535,25 +729,25 @@ void Model::convert_multipart_object(unsigned int max_extruders)
 //    object->instances[0]->set_offset(object->raw_mesh_bounding_box().center());
 
     this->clear_objects();
-    this->objects.push_back(object);
+    this->m_objects.emplace_back(ModelObjectUPtr(object));
 }
 
 static constexpr const double volume_threshold_inches = 9.0; // 9 = 3*3*3;
 
 bool Model::looks_like_imperial_units() const
 {
-    if (this->objects.empty())
+    if (this->m_objects.empty())
         return false;
 
-    for (ModelObject* obj : this->objects)
-        if (obj->get_object_stl_stats().volume < volume_threshold_inches) {
-            if (!obj->is_cut())
+    for (const ModelObject &obj : this->objects())
+        if (obj.get_object_stl_stats().volume < volume_threshold_inches) {
+            if (!obj.is_cut())
                 return true;
             bool all_cut_parts_look_like_imperial_units = true;
-            for (ModelObject* obj_other : this->objects) {
-                if (obj_other == obj)
+            for (const ModelObject &obj_other : this->objects()) {
+                if (&obj_other == &obj)
                     continue;
-                if (obj_other->cut_id.is_equal(obj->cut_id) && obj_other->get_object_stl_stats().volume >= volume_threshold_inches) {
+                if (obj_other.cut_id.is_equal(obj.cut_id) && obj_other.get_object_stl_stats().volume >= volume_threshold_inches) {
                     all_cut_parts_look_like_imperial_units = false;
                     break;
                 }
@@ -568,10 +762,10 @@ bool Model::looks_like_imperial_units() const
 void Model::convert_from_imperial_units(bool only_small_volumes)
 {
     static constexpr const float in_to_mm = 25.4f;
-    for (ModelObject* obj : this->objects)
-        if (! only_small_volumes || obj->get_object_stl_stats().volume < volume_threshold_inches) {
-            obj->scale_mesh_after_creation(in_to_mm);
-            for (ModelVolume* v : obj->volumes) {
+    for (ModelObject &obj : this->objects())
+        if (! only_small_volumes || obj.get_object_stl_stats().volume < volume_threshold_inches) {
+            obj.scale_mesh_after_creation(in_to_mm);
+            for (ModelVolume* v : obj.volumes) {
                 assert(! v->source.is_converted_from_meters);
                 v->source.is_converted_from_inches = true;
             }
@@ -582,11 +776,11 @@ static constexpr const double volume_threshold_meters = 0.001; // 0.001 = 0.1*0.
 
 bool Model::looks_like_saved_in_meters() const
 {
-    if (this->objects.size() == 0)
+    if (this->m_objects.size() == 0)
         return false;
 
-    for (ModelObject* obj : this->objects)
-        if (obj->get_object_stl_stats().volume < volume_threshold_meters)
+    for (const ModelObject &obj : this->objects())
+        if (obj.get_object_stl_stats().volume < volume_threshold_meters)
             return true;
 
     return false;
@@ -595,10 +789,10 @@ bool Model::looks_like_saved_in_meters() const
 void Model::convert_from_meters(bool only_small_volumes)
 {
     static constexpr const double m_to_mm = 1000;
-    for (ModelObject* obj : this->objects)
-        if (! only_small_volumes || obj->get_object_stl_stats().volume < volume_threshold_meters) {
-            obj->scale_mesh_after_creation(m_to_mm);
-            for (ModelVolume* v : obj->volumes) {
+    for (ModelObject &obj : this->objects())
+        if (! only_small_volumes || obj.get_object_stl_stats().volume < volume_threshold_meters) {
+            obj.scale_mesh_after_creation(m_to_mm);
+            for (ModelVolume* v : obj.volumes) {
                 assert(! v->source.is_converted_from_inches);
                 v->source.is_converted_from_meters = true;
             }
@@ -609,12 +803,12 @@ static constexpr const double zero_volume = 0.0000000001;
 
 int Model::removed_objects_with_zero_volume()
 {
-    if (objects.size() == 0)
+    if (m_objects.size() == 0)
         return 0;
 
     int removed = 0;
-    for (int i = int(objects.size()) - 1; i >= 0; i--)
-        if (objects[i]->get_object_stl_stats().volume < zero_volume) {
+    for (int i = int(m_objects.size()) - 1; i >= 0; i--)
+        if (m_objects[i]->get_object_stl_stats().volume < zero_volume) {
             delete_object(size_t(i));
             removed++;
         }
@@ -623,19 +817,16 @@ int Model::removed_objects_with_zero_volume()
 
 void Model::adjust_min_z()
 {
-    if (objects.empty())
+    if (m_objects.empty())
         return;
 
     if (this->bounding_box_exact().min.z() < 0.0)
     {
-        for (ModelObject* obj : objects)
+        for (ModelObject &obj : this->objects())
         {
-            if (obj != nullptr)
-            {
-                coordf_t obj_min_z = obj->min_z();
+                coordf_t obj_min_z = obj.min_z();
                 if (obj_min_z < 0.0)
-                    obj->translate_instances(Vec3d(0.0, 0.0, -obj_min_z));
-            }
+                    obj.translate_instances(Vec3d(0.0, 0.0, -obj_min_z));
         }
     }
 }
@@ -645,10 +836,10 @@ void Model::adjust_min_z()
 std::string Model::propose_export_file_name_and_path() const
 {
     std::string input_file;
-    for (const ModelObject *model_object : this->objects)
-        for (ModelInstance *model_instance : model_object->instances)
+    for (const ModelObject &model_object : this->objects())
+        for (ModelInstance *model_instance : model_object.instances)
             if (model_instance->is_printable()) {
-                input_file = model_object->get_export_filename();
+                input_file = model_object.get_export_filename();
 
                 if (!input_file.empty())
                     goto end;
@@ -666,17 +857,17 @@ std::string Model::propose_export_file_name_and_path(const std::string &new_exte
 
 bool Model::is_fdm_support_painted() const
 {
-    return std::any_of(this->objects.cbegin(), this->objects.cend(), [](const ModelObject *mo) { return mo->is_fdm_support_painted(); });
+    return std::any_of(this->objects().begin(), this->objects().end(), [](const ModelObject &mo) { return mo.is_fdm_support_painted(); });
 }
 
 bool Model::is_seam_painted() const
 {
-    return std::any_of(this->objects.cbegin(), this->objects.cend(), [](const ModelObject *mo) { return mo->is_seam_painted(); });
+    return std::any_of(this->objects().begin(), this->objects().end(), [](const ModelObject &mo) { return mo.is_seam_painted(); });
 }
 
 bool Model::is_mm_painted() const
 {
-    return std::any_of(this->objects.cbegin(), this->objects.cend(), [](const ModelObject *mo) { return mo->is_mm_painted(); });
+    return std::any_of(this->objects().begin(), this->objects().end(), [](const ModelObject &mo) { return mo.is_mm_painted(); });
 }
 
 ModelObject::~ModelObject()
@@ -806,7 +997,7 @@ bool ModelObject::equals(const ModelObject& rhs) {
 
 ModelVolume* ModelObject::add_volume(const TriangleMesh &mesh, ModelVolumeType type /*= ModelVolumeType::MODEL_PART*/, bool centered /*= true*/)
 {
-    ModelVolume* v = new ModelVolume(this, mesh);
+    ModelVolume* v = new ModelVolume(this, mesh, type);
     this->volumes.push_back(v);
     if(centered) v->center_geometry_after_creation();
     this->invalidate_bounding_box();
@@ -890,6 +1081,68 @@ bool ModelObject::is_seam_painted() const
 bool ModelObject::is_mm_painted() const
 {
     return std::any_of(this->volumes.cbegin(), this->volumes.cend(), [](const ModelVolume *mv) { return mv->is_mm_painted(); });
+}
+
+bool ModelVolume::has_facets_annotation(const std::string &key) const
+{
+    const FacetsAnnotation *annotation = this->facets_annotation(key);
+    return annotation != nullptr && !annotation->empty();
+}
+
+std::vector<std::string> ModelVolume::facets_annotation_keys() const
+{
+    std::vector<std::string> keys;
+    for (const std::pair<const std::string, FacetsAnnotation> &entry : m_generic_facets_annotations)
+        if (!entry.second.empty())
+            keys.emplace_back(entry.first);
+    return keys;
+}
+
+const FacetsAnnotation *ModelVolume::facets_annotation(const std::string &key) const
+{
+    const std::map<std::string, FacetsAnnotation>::const_iterator it = m_generic_facets_annotations.find(key);
+    return it == m_generic_facets_annotations.end() ? nullptr : &it->second;
+}
+
+FacetsAnnotation &ModelVolume::facets_annotation_mutable(const std::string &key)
+{
+    // Access through this helper is the only place that creates a generic
+    // facet annotation. A missing key means "no annotation yet"; once the GUI
+    // or a loader needs to write data, the map entry receives its own ObjectID
+    // so undo/redo can track changes independently from the ModelVolume.
+    return m_generic_facets_annotations[key];
+}
+
+void ModelVolume::reset_facets_annotation(const std::string &key)
+{
+    std::map<std::string, FacetsAnnotation>::iterator it = m_generic_facets_annotations.find(key);
+    if (it != m_generic_facets_annotations.end())
+        it->second.reset();
+}
+
+void ModelVolume::assign_generic_facets_annotations(const ModelVolume &rhs)
+{
+    // Assigning the whole map preserves the annotation ObjectIDs. This is the
+    // same rule used by the fixed support/MMU annotations: background copies
+    // and reloads must keep IDs stable when they still refer to the same mesh
+    // triangles.
+    m_generic_facets_annotations = rhs.m_generic_facets_annotations;
+}
+
+bool ModelVolume::facets_annotation_timestamp_matches(const ModelVolume &rhs, const std::string &key) const
+{
+    const FacetsAnnotation *lhs_annotation = this->facets_annotation(key);
+    const FacetsAnnotation *rhs_annotation = rhs.facets_annotation(key);
+    if (lhs_annotation != nullptr && rhs_annotation != nullptr)
+        return lhs_annotation->timestamp_matches(*rhs_annotation);
+    if (lhs_annotation == nullptr && rhs_annotation == nullptr)
+        return true;
+
+    // Missing and empty both mean "no user-visible paint". This keeps the
+    // change detector quiet when one side has never opened the generic painter
+    // while the other side only owns an empty annotation entry.
+    const FacetsAnnotation *existing_annotation = lhs_annotation != nullptr ? lhs_annotation : rhs_annotation;
+    return existing_annotation->empty();
 }
 
 bool ModelObject::is_text() const
@@ -1313,7 +1566,7 @@ void ModelObject::convert_units(ModelObjectPtrs& new_objects, ConversionType con
             vol->source.is_from_builtin_objects = volume->source.is_from_builtin_objects;
 
             vol->supported_facets.assign(volume->supported_facets);
-            vol->seam_facets.assign(volume->seam_facets);
+            vol->assign_generic_facets_annotations(*volume);
             vol->mm_segmentation_facets.assign(volume->mm_segmentation_facets);
 
             // Perform conversion only if the target "imperial" state is different from the current one.
@@ -1425,7 +1678,8 @@ bool ModelVolume::is_the_only_one_part() const
 void ModelVolume::reset_extra_facets()
 {
     this->supported_facets.reset();
-    this->seam_facets.reset();
+    for (std::pair<const std::string, FacetsAnnotation> &kvp : m_generic_facets_annotations)
+        kvp.second.reset();
     this->mm_segmentation_facets.reset();
 }
 
@@ -1899,6 +2153,14 @@ ModelVolumeType ModelVolume::type_from_string(const std::string &s)
         return ModelVolumeType::BRIM_PATCH;
     if (s == "BrimNegative")
         return ModelVolumeType::BRIM_NEGATIVE;
+    if (s == "SupportColumn")
+        return ModelVolumeType::SUPPORT_COLUMN;
+    if (s == "NoSupportZone")
+        return ModelVolumeType::NO_SUPPORT_ZONE;
+    if (s == "SupportInterfaceColumn")
+        return ModelVolumeType::SUPPORT_INTERFACE_COLUMN;
+    if (s == "NoTravel" || s == "NO_TRAVEL")
+        return ModelVolumeType::NO_TRAVEL;
     assert(s == "0");
     // Default value if invalud type string received.
 	return ModelVolumeType::MODEL_PART;
@@ -1918,6 +2180,10 @@ std::string ModelVolume::type_to_string(const ModelVolumeType t)
     case ModelVolumeType::SEAM_POSITION_INSIDE:         return "SeamPositionInside";
     case ModelVolumeType::BRIM_PATCH:         return "BrimPatch";
     case ModelVolumeType::BRIM_NEGATIVE:      return "BrimNegative";
+    case ModelVolumeType::SUPPORT_COLUMN:     return "SupportColumn";
+    case ModelVolumeType::NO_SUPPORT_ZONE:    return "NoSupportZone";
+    case ModelVolumeType::SUPPORT_INTERFACE_COLUMN: return "SupportInterfaceColumn";
+    case ModelVolumeType::NO_TRAVEL:          return "NoTravel";
     default:
         assert(false);
         return "ModelPart";
@@ -2014,8 +2280,9 @@ void ModelVolume::assign_new_unique_ids_recursive()
     ObjectBase::set_new_unique_id();
     config.set_new_unique_id();
     supported_facets.set_new_unique_id();
-    seam_facets.set_new_unique_id();
     mm_segmentation_facets.set_new_unique_id();
+    for (std::pair<const std::string, FacetsAnnotation> &kvp : m_generic_facets_annotations)
+        kvp.second.set_new_unique_id();
 }
 
 void ModelVolume::rotate(double angle, Axis axis)
@@ -2228,10 +2495,10 @@ void FacetsAnnotation::set_triangle_from_string(int triangle_id, const std::stri
 // ordered in the same order. In that case it is not necessary to kill the background processing.
 bool model_object_list_equal(const Model &model_old, const Model &model_new)
 {
-    if (model_old.objects.size() != model_new.objects.size())
+    if (model_old.objects().size() != model_new.objects().size())
         return false;
-    for (size_t i = 0; i < model_old.objects.size(); ++ i)
-        if (model_old.objects[i]->id() != model_new.objects[i]->id())
+    for (size_t i = 0; i < model_old.objects().size(); ++ i)
+        if (model_old.objects()[i].id() != model_new.objects()[i].id())
             return false;
     return true;
 }
@@ -2240,10 +2507,10 @@ bool model_object_list_equal(const Model &model_old, const Model &model_new)
 // to the end of the original list. In that case it is not necessary to kill the background processing.
 bool model_object_list_extended(const Model &model_old, const Model &model_new)
 {
-    if (model_old.objects.size() >= model_new.objects.size())
+    if (model_old.objects().size() >= model_new.objects().size())
         return false;
-    for (size_t i = 0; i < model_old.objects.size(); ++ i)
-        if (model_old.objects[i]->id() != model_new.objects[i]->id())
+    for (size_t i = 0; i < model_old.objects().size(); ++ i)
+        if (model_old.objects()[i].id() != model_new.objects()[i].id())
             return false;
     return true;
 }
@@ -2334,7 +2601,9 @@ bool model_custom_seam_data_changed(const ModelObject& mo, const ModelObject& mo
 {
     return model_property_changed(mo, mo_new, 
         [](const ModelVolumeType t) { return t == ModelVolumeType::MODEL_PART; }, 
-        [](const ModelVolume &mv_old, const ModelVolume &mv_new){ return mv_old.seam_facets.timestamp_matches(mv_new.seam_facets); });
+        [](const ModelVolume &mv_old, const ModelVolume &mv_new) {
+            return mv_old.facets_annotation_timestamp_matches(mv_new, "builtin:seam");
+        });
 }
 
 bool model_mmu_segmentation_data_changed(const ModelObject& mo, const ModelObject& mo_new)
@@ -2346,8 +2615,8 @@ bool model_mmu_segmentation_data_changed(const ModelObject& mo, const ModelObjec
 
 bool model_has_parameter_modifiers_in_objects(const Model &model)
 {
-    for (const auto& model_object : model.objects)
-        for (const auto& volume : model_object->volumes)
+    for (const ModelObject &model_object : model.objects())
+        for (const auto& volume : model_object.volumes)
             if (volume->is_modifier())
                 return true;
     return false;
@@ -2355,8 +2624,8 @@ bool model_has_parameter_modifiers_in_objects(const Model &model)
 
 bool model_has_multi_part_objects(const Model &model)
 {
-    for (const ModelObject *model_object : model.objects)
-    	if (model_object->volumes.size() != 1 || ! model_object->volumes.front()->is_model_part())
+    for (const ModelObject &model_object : model.objects())
+    	if (model_object.volumes.size() != 1 || ! model_object.volumes.front()->is_model_part())
     		return true;
     return false;
 }
@@ -2366,12 +2635,12 @@ bool model_has_advanced_features(const Model &model)
 	auto config_is_advanced = [](const ModelConfig &config) {
         return ! (config.empty() || (config.size() == 1 && config.cbegin()->first == "extruder"));
 	};
-    for (const ModelObject *model_object : model.objects) {
+    for (const ModelObject &model_object : model.objects()) {
         // Is there more than one instance or advanced config data?
-        if (model_object->instances.size() > 1 || config_is_advanced(model_object->config))
+        if (model_object.instances.size() > 1 || config_is_advanced(model_object.config))
         	return true;
         // Is there any modifier or advanced config data?
-        for (const ModelVolume* model_volume : model_object->volumes)
+        for (const ModelVolume* model_volume : model_object.volumes)
             if (! model_volume->is_model_part() || config_is_advanced(model_volume->config))
             	return true;
     }
@@ -2388,14 +2657,14 @@ void check_model_ids_validity(const Model &model)
         assert(ids.find(id) == ids.end());
         ids.insert(id);
     };
-    for (const ModelObject *model_object : model.objects) {
-        check(model_object->id());
-        check(model_object->config.id());
-        for (const ModelVolume *model_volume : model_object->volumes) {
+    for (const ModelObject &model_object : model.objects()) {
+        check(model_object.id());
+        check(model_object.config.id());
+        for (const ModelVolume *model_volume : model_object.volumes) {
             check(model_volume->id());
 	        check(model_volume->config.id());
         }
-        for (const ModelInstance *model_instance : model_object->instances)
+        for (const ModelInstance *model_instance : model_object.instances)
             check(model_instance->id());
     }
     for (const auto &mm : model.materials) {
@@ -2407,10 +2676,10 @@ void check_model_ids_validity(const Model &model)
 void check_model_ids_equal(const Model &model1, const Model &model2)
 {
     // Verify whether the IDs of model1 and model match.
-    assert(model1.objects.size() == model2.objects.size());
-    for (size_t idx_model = 0; idx_model < model2.objects.size(); ++ idx_model) {
-        const ModelObject &model_object1 = *model1.objects[idx_model];
-        const ModelObject &model_object2 = *  model2.objects[idx_model];
+    assert(model1.objects().size() == model2.objects().size());
+    for (size_t idx_model = 0; idx_model < model2.objects().size(); ++ idx_model) {
+        const ModelObject &model_object1 = model1.objects()[idx_model];
+        const ModelObject &model_object2 = model2.objects()[idx_model];
         assert(model_object1.id() == model_object2.id());
         assert(model_object1.config.id() == model_object2.config.id());
         assert(model_object1.volumes.size() == model_object2.volumes.size());

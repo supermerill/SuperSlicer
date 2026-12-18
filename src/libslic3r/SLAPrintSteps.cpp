@@ -1,12 +1,19 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2019 - 2023 Tomáš Mészáros @tamasmeszaros, Oleksandra Iushchenko @YuSanka, Pavel Mikuš @Godrak, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+#include "SLAPrintSteps.hpp"
+
+#include <algorithm>
+#include <array>
+#include <set>
 #include <unordered_set>
 
 #include <libslic3r/Exception.hpp>
-#include <libslic3r/SLAPrintSteps.hpp>
 #include <libslic3r/MeshBoolean.hpp>
+#include <libslic3r/SLAPrintSteps.hpp>
 #include <libslic3r/TriangleMeshSlicer.hpp>
 
 // Need the cylinder method for the the drainholes in hollowing step
@@ -28,6 +35,7 @@
 #include <libslic3r/QuadricEdgeCollapse.hpp>
 
 #include <libslic3r/ClipperUtils.hpp>
+#include <libslic3r/PointUtils.hpp>
 //#include <libslic3r/ShortEdgeCollapse.hpp>
 
 #include <boost/log/trivial.hpp>
@@ -51,6 +59,58 @@ const std::array<unsigned, slaposCount> OBJ_STEP_LEVELS = {
     11, // slaposPad,
     11, // slaposSliceSupports,
 };
+
+using CSGPartForStepRange = Range<std::multiset<CSGPartForStep>::const_iterator>;
+
+double csgmesh_positive_maxvolume(const CSGPartForStepRange &csgparts)
+{
+    double mesh_vol = 0;
+
+    bool skip = false;
+    for (const CSGPartForStep &m : csgparts) {
+        csg::CSGType op = csg::get_operation(m);
+        csg::CSGStackOp stackop = csg::get_stack_operation(m);
+        if (stackop == csg::CSGStackOp::Push && op != csg::CSGType::Union)
+            skip = true;
+
+        if (!skip && csg::get_mesh(m) && op == csg::CSGType::Union)
+            mesh_vol = std::max(mesh_vol,
+                                double(its_volume(*(csg::get_mesh(m)))));
+
+        if (stackop == csg::CSGStackOp::Pop)
+            skip = false;
+    }
+
+    return mesh_vol;
+}
+
+sla::InteriorPtr generate_interior(const CSGPartForStepRange &csgparts,
+                                   const sla::HollowingConfig &hc = {},
+                                   const sla::JobController &ctl = {})
+{
+    double mesh_vol = csgmesh_positive_maxvolume(csgparts);
+    double voxsc    = sla::get_voxel_scale(mesh_vol, hc);
+
+    csg::VoxelizeParams params = csg::VoxelizeParams{}
+                                     .voxel_scale(voxsc)
+                                     .exterior_bandwidth(3.f)
+                                     .interior_bandwidth(3.f)
+                                     .statusfn([&ctl](int) {
+                                         return ctl.stopcondition && ctl.stopcondition();
+                                     });
+
+    VoxelGridPtr ptr = csg::voxelize_csgmesh(csgparts, params);
+
+    if (!ptr || (ctl.stopcondition && ctl.stopcondition()))
+        return {};
+
+    // TODO: figure out issues without the redistance
+//    if (csgparts.size() > 1 || its_is_splittable(*csg::get_mesh(*csgparts.begin())))
+
+    ptr = redistance_grid(*ptr, 0.0f, 3.f, 3.f);
+
+    return ptr ? sla::generate_interior(*ptr, hc, ctl) : sla::InteriorPtr{};
+}
 
 std::string OBJ_STEP_LABELS(size_t idx)
 {
@@ -92,7 +152,7 @@ SLAPrint::Steps::Steps(SLAPrint *print)
     , objcount{m_print->m_objects.size()}
     , ilhd{m_print->m_material_config.initial_layer_height.get_float()}
     , ilh{float(ilhd)}
-    , ilhs{scaled(ilhd)}
+    , ilhs{scale_i(ilhd)}
     , objectstep_scale{(max_objstatus - min_objstatus) / (objcount * 100.0)}
 {}
 
@@ -102,10 +162,10 @@ void SLAPrint::Steps::apply_printer_corrections(SLAPrintObject &po, SliceOrigin 
 
     auto faded_lyrs = size_t(po.m_config.faded_layers.get_int());
     double min_w = m_print->m_printer_config.elephant_foot_min_width.get_float() / 2.;
-    double start_efc = m_print->m_printer_config.first_layer_size_compensation.get_float();
+    double start_efc = m_print->m_printer_config.sla_first_layer_size_compensation.get_float();
 
     double doffs = m_print->m_printer_config.absolute_correction.get_float();
-    coord_t clpr_offs = scaled(doffs);
+    coord_t clpr_offs = scale_i(doffs);
 
     faded_lyrs = std::min(po.m_slice_index.size(), faded_lyrs);
     size_t faded_lyrs_efc = std::max(size_t(1), faded_lyrs - 1);
@@ -461,12 +521,12 @@ void SLAPrint::Steps::slice_model(SLAPrintObject &po)
 
     double  lhd  = m_print->m_objects.front()->m_config.layer_height.get_float();
     float   lh   = float(lhd);
-    coord_t lhs  = scaled(lhd);
+    coord_t lhs  = scale_i(lhd);
     double  minZ = bb3d.min(Z) - po.get_elevation();
     double  maxZ = bb3d.max(Z);
     auto    minZf = float(minZ);
-    coord_t minZs = scaled(minZ);
-    coord_t maxZs = scaled(maxZ);
+    coord_t minZs = scale_i(minZ);
+    coord_t maxZs = scale_i(maxZ);
 
     po.m_slice_index.clear();
 
@@ -476,7 +536,7 @@ void SLAPrint::Steps::slice_model(SLAPrintObject &po)
     po.m_slice_index.emplace_back(minZs + ilhs, minZf + ilh / 2.f, ilh);
 
     for(coord_t h = minZs + ilhs + lhs; h <= maxZs; h += lhs)
-        po.m_slice_index.emplace_back(h, unscaled<float>(h) - lh / 2.f, lh);
+        po.m_slice_index.emplace_back(h, float(unscaled(h)) - lh / 2.f, lh);
 
     // Just get the first record that is from the model:
     auto slindex_it =
@@ -537,7 +597,7 @@ static void filter_support_points_by_modifiers(sla::SupportPoints &pts,
 
     for (size_t i = 0; i < pts.size(); ++i) {
         const sla::SupportPoint &sp = pts[i];
-        Point sp2d = scaled(to_2d(sp.pos));
+        Point sp2d = scale_p(to_2d(sp.pos));
 
         auto it = std::lower_bound(slice_grid.begin(), slice_grid.end(), sp.pos.z());
         if (it != slice_grid.end()) {
@@ -935,8 +995,8 @@ void SLAPrint::Steps::merge_slices_and_eval_stats() {
 
     const int fade_layers_cnt = m_print->m_default_object_config.faded_layers.get_int();// 10 // [3;20]
 
-    const auto width          = scaled<double>(printer_config.display_width.get_float());
-    const auto height         = scaled<double>(printer_config.display_height.get_float());
+    const auto width          = scale_d(printer_config.display_width.get_float());
+    const auto height         = scale_d(printer_config.display_height.get_float());
     const double display_area = width*height;
 
     double supports_volume(0.0);

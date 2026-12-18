@@ -1,13 +1,16 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2023 Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_SupportParameters_hpp_
 #define slic3r_SupportParameters_hpp_
 
-#include "../libslic3r.h"
-#include "../Flow.hpp"
-#include "../PrintConfig.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Config/FFFPrintConfig.hpp"
 
 namespace Slic3r {
 
@@ -55,6 +58,7 @@ struct SupportParameters {
 	Flow 					support_material_interface_flow;
 	// Flow at the bottom interfaces and contacts.
 	Flow 					support_material_bottom_interface_flow;
+	FloatOrPercent			bottom_interface_expansion;
 	// Flow at raft layers.
 	Flow    				raft_flow;
 	// Flow at raft inteface & contact layers.
@@ -64,10 +68,10 @@ struct SupportParameters {
 	// Is merging of regions allowed? Could the interface & base support regions be printed with the same extruder?
 	bool 					can_merge_support_regions;
 
-    double                  support_layer_height_min; //unscaled
-//	coordf_t				support_layer_height_max;
+    coord_t                 _support_layer_height_min;
+    // double                  support_layer_height_max;
 
-	coordf_t				gap_xy;
+    coord_t                 _gap_xy;
 
     //scaled, resolution for supports
     coord_t                 resolution = SCALED_EPSILON;
@@ -78,11 +82,11 @@ struct SupportParameters {
     float                   interface_angle_incr;
 
     // Density of the top / bottom interface and contact layers.
-    coordf_t 				interface_density;
+    double                  interface_density;
     // Density of the raft interface and contact layers.
-    coordf_t 				raft_interface_density;
+    double                  raft_interface_density;
     // Density of the base support layers.
-    coordf_t 				support_density;
+    double                  support_density;
 
     // Pattern of the sparse infill including sparse raft layers.
     InfillPattern           base_fill_pattern;
@@ -102,7 +106,7 @@ struct SupportParameters {
     float 					raft_angle_base;
     float 					raft_angle_interface;
 
-    // Produce a raft interface angle for a given SupportLayer::interface_id()
+    // Produce a raft interface angle for a support auxiliary layer interface id.
     float 					raft_interface_angle(size_t interface_id) const 
     	{ return this->raft_angle_interface + ((interface_id & 1) ? float(- M_PI / 4.) : float(+ M_PI / 4.)); }
 };

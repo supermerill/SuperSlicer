@@ -2,27 +2,38 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Brim.hpp"
 
-#include "clipper/clipper_z.hpp"
-#include "ClipperUtils.hpp"
-#include "EdgeGrid.hpp"
-#include "ExtrusionEntityCollection.hpp"
-#include "Flow.hpp"
-#include "Layer.hpp"
-#include "Print.hpp"
-#include "PrintConfig.hpp"
-#include "ShortestPath.hpp"
-#include "libslic3r.h"
+/* Brim geometry surrounds first-layer object outlines with adhesion paths.
+   extrude_brim_from_tree clips nested offset contours against occupied areas,
+   then emits open paths or closed loop parents. Those closed parents carry the
+   SKIRT marker and a copy of their path's complete attributes; each leaf retains
+   its own flow. */
 
-#include <algorithm>
+#include <mutex>
 #include <numeric>
 #include <unordered_set>
-#include <mutex>
+
+#include <boost/thread/lock_guard.hpp>
 
 #include <oneapi/tbb/parallel_for.h>
-#include <boost/thread/lock_guard.hpp>
+
+#include <algorithm>
+#include <clipper/clipper_z.hpp>
+#include "ClipperUtils.hpp"
+#include "EdgeGrid.hpp"
+#include "ExtrusionEntity.hpp"
+#include "ExtrusionEntityVisitors.hpp"
+#include "Flow.hpp"
+#include "Layer.hpp"
+#include "libslic3r.h"
+#include "Print.hpp"
+#include "PrintObject.hpp"
+#include "Fill/FillBase.hpp"
+#include "Config/PrintConfig.hpp"
+#include "ShortestPath.hpp"
 
 #ifndef NDEBUG
     // #define BRIM_DEBUG_TO_SVG
@@ -32,7 +43,49 @@
     #include "SVG.hpp"
 #endif
 
+/* Build outer, interior, ear and model-patch brim geometry for the adhesion
+   generator. First-layer slices and the shared occupied area define where new
+   contours may be printed. Nested contours are clipped before extrusion so an
+   enclosing contour precedes its descendants, without ordering independent
+   islands. Generated generic nodes own their geometry and properties; closed
+   brim parents carry the same complete attributes as their leaf paths.
+   Callers exclusively own the output and occupied area. Cancellation and
+   allocation errors propagate and can leave partial output.
+
+       make_brim() / make_brim_interior() / make_brim_patch()
+           |-- derive and offset printable areas; retain occupied regions
+           `-- extrude_brim_from_tree(): clip and emit nested owned contours
+               `-- make_brim_path(): build a leaf and optional closed parent
+       make_brim_ears()
+           |-- derive ear areas and choose their fill pattern
+           |-- reorder_brim_polyline(): connect nearby nonconcentric lines
+           `-- emit owned paths or fill concentric ear areas
+*/
+
 namespace Slic3r {
+
+// Clip nested brim contours in place and append owned geometry to an exclusively borrowed Children destination.
+// Closed parents carry SKIRT and complete leaf attributes; cancellation and allocation failures can leave partial changes.
+void extrude_brim_from_tree(const Print &print, std::vector<std::vector<BrimLoop>> &loops,
+                            const Polygons &frontiers, const Flow &flow,
+                            ExtrusionEntity &out, bool reversed);
+
+// Return the input polylines reordered, with nearby ends reversed and joined; out is neither read nor changed.
+Polylines reorder_brim_polyline(Polylines lines, ExtrusionEntity &out, const Flow &flow);
+
+// Copy one brim path into a generic leaf, wrapping closed paths in a fixed rotatable parent.
+// Marked parents copy the complete attributes; unmarked ears keep attributes only on their leaf.
+static ExtrusionEntityUPtr make_brim_path(const Polyline &polyline, const ExtrusionAttributes &attributes,
+                                        bool can_reverse, bool mark_skirt);
+
+// Read the optional brim separation offset; an absent plugin-owned setting
+// reads as zero.
+static double brim_separation_value(const ConfigBase &config)
+{
+    const ConfigOptionFloat *option = config.option<ConfigOptionFloat>("brim_separation");
+    return option != nullptr ? option->value : 0.;
+}
+
 
 // prusaslicer
 #if 0 
@@ -63,8 +116,8 @@ static float max_brim_width(const SpanOfConstPtrs<PrintObject> &objects)
 static ExPolygons get_print_object_bottom_layer_expolygons(const PrintObject &print_object)
 {
     ExPolygons ex_polygons;
-    for (LayerRegion *region : print_object.layers().front()->regions())
-        Slic3r::append(ex_polygons, closing_ex(region->slices().surfaces, float(SCALED_EPSILON)));
+    for (const LayerRegion &region : print_object.layers().front().regions())
+        Slic3r::append(ex_polygons, closing_ex(region.slices().surfaces, float(SCALED_EPSILON)));
     return ex_polygons;
 }
 
@@ -73,8 +126,8 @@ static std::vector<ExPolygons> get_print_bottom_layers_expolygons(const Print &p
 {
     std::vector<ExPolygons> bottom_layers_expolygons;
     bottom_layers_expolygons.reserve(print.objects().size());
-    for (const PrintObject *object : print.objects())
-        bottom_layers_expolygons.emplace_back(get_print_object_bottom_layer_expolygons(*object));
+    for (const PrintObject &object : print.objects())
+        bottom_layers_expolygons.emplace_back(get_print_object_bottom_layer_expolygons(object));
 
     return bottom_layers_expolygons;
 }
@@ -85,7 +138,7 @@ static ConstPrintObjectPtrs get_top_level_objects_with_brim(const Print &print, 
     Polygons             islands;
     ConstPrintObjectPtrs island_to_object;
     for(size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx) {
-        const PrintObject *object = print.objects()[print_object_idx];
+        const PrintObject *object = &print.objects()[print_object_idx];
         Polygons islands_object;
         islands_object.reserve(bottom_layers_expolygons[print_object_idx].size());
         for (const ExPolygon &ex_poly : bottom_layers_expolygons[print_object_idx])
@@ -148,7 +201,7 @@ static Polygons top_level_outer_brim_islands(const ConstPrintObjectPtrs &top_lev
             continue;
 
         //FIXME how about the brim type?
-        auto     brim_separation = float(scale_(object->config().brim_separation.value));
+        auto     brim_separation = float(scale_(brim_separation_value(object->config())));
         Polygons islands_object;
         for (const ExPolygon &ex_poly : get_print_object_bottom_layer_expolygons(*object)) {
             Polygons contour_offset = offset(ex_poly.contour, brim_separation, ClipperLib::jtSquare);
@@ -178,9 +231,9 @@ static ExPolygons top_level_outer_brim_area(const Print                   &print
     ExPolygons brim_area;
     ExPolygons no_brim_area;
     for(size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx) {
-        const PrintObject *object            = print.objects()[print_object_idx];
+        const PrintObject *object            = &print.objects()[print_object_idx];
         const BrimType     brim_type         = object->config().brim_type.value;
-        const float        brim_separation   = scale_(object->config().brim_separation.value);
+        const float        brim_separation   = scale_(brim_separation_value(object->config()));
         const float        brim_width        = scale_(object->config().brim_width.value);
         const bool         is_top_outer_brim = top_level_objects_idx.find(object->id().id) != top_level_objects_idx.end();
 
@@ -221,7 +274,7 @@ static std::vector<bool> has_polygons_nothing_inside(const Print &print, const s
     assert(print.objects().size() == bottom_layers_expolygons.size());
     Polygons islands;
     for(size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx) {
-        const PrintObject *object         = print.objects()[print_object_idx];
+        const PrintObject *object         = &print.objects()[print_object_idx];
         const Polygons     islands_object = to_polygons(bottom_layers_expolygons[print_object_idx]);
 
         islands.reserve(islands.size() + object->instances().size() * islands_object.size());
@@ -303,9 +356,9 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print             
     // polygon_idx must correspond to idx generated inside has_polygons_nothing_inside()
     size_t polygon_idx = 0;
     for(size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx) {
-        const PrintObject *object          = print.objects()[print_object_idx];
+        const PrintObject *object          = &print.objects()[print_object_idx];
         const BrimType     brim_type       = object->config().brim_type.value;
-        const float        brim_separation = scale_(object->config().brim_separation.value);
+        const float        brim_separation = scale_(brim_separation_value(object->config()));
         const float        brim_width      = scale_(object->config().brim_width.value);
         const bool         top_outer_brim  = top_level_objects_idx.find(object->id().id) != top_level_objects_idx.end();
 
@@ -362,7 +415,7 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print             
     // Append all innermost brim areas.
     std::vector<InnerBrimExPolygons> brim_area_out;
     for (size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx)
-        if (const double brim_width = print.objects()[print_object_idx]->config().brim_width.value; !brim_area_innermost[print_object_idx].empty()) {
+        if (const double brim_width = print.objects()[print_object_idx].config().brim_width.value; !brim_area_innermost[print_object_idx].empty()) {
             append(brim_area_innermost_merged, brim_area_innermost[print_object_idx]);
             brim_area_out.push_back({std::move(brim_area_innermost[print_object_idx]), InnerBrimType::INNERMOST, brim_width});
         }
@@ -476,7 +529,7 @@ static void make_inner_brim(const Print                   &print,
                             ExtrusionEntityCollection     &brim)
 {
     assert(print.objects().size() == bottom_layers_expolygons.size());
-    const auto                       scaled_resolution = scaled<double>(print.config().resolution_internal.value);
+    const auto                       scaled_resolution = scale_d(print.config().resolution_internal.value);
     Flow                             flow              = print.brim_flow();
     std::vector<InnerBrimExPolygons> inner_brims_ex    = inner_brim_area(print, top_level_objects_with_brim, bottom_layers_expolygons, float(flow.scaled_spacing()));
     Polygons                         loops;
@@ -511,7 +564,7 @@ static void make_inner_brim(const Print                   &print,
 // Collect islands_area to be merged into the final 1st layer convex hull.
 ExtrusionEntityCollection make_brim(const Print &print, PrintTryCancel try_cancel, Polygons &islands_area)
 {
-    const auto              scaled_resolution           = scaled<double>(print.config().resolution_internal.value);
+    const auto              scaled_resolution           = scale_d(print.config().resolution_internal.value);
     Flow                    flow                        = print.brim_flow();
     std::vector<ExPolygons> bottom_layers_expolygons    = get_print_bottom_layers_expolygons(print);
     ConstPrintObjectPtrs    top_level_objects_with_brim = get_top_level_objects_with_brim(print, bottom_layers_expolygons);
@@ -685,10 +738,10 @@ ExtrusionEntityCollection make_brim(const Print &print, PrintTryCancel try_cance
 				if (i + 1 == j && first_path.size() > 3 && first_path.front().x() == first_path.back().x() && first_path.front().y() == first_path.back().y()) {
 					auto *loop = new ExtrusionLoop();
                     brim.entities.emplace_back(loop);
-                    loop->paths.emplace_back(ExtrusionAttributes{
+                    loop->paths().emplace_back(ExtrusionAttributes{
                         ExtrusionRole::Skirt, 
                         ExtrusionFlow{ float(flow.mm3_per_mm()), float(flow.width()), float(print.skirt_first_layer_height()) } });
-		            Points &points = loop->paths.front().polyline.points;
+		            Points &points = loop->paths().front().polyline().points;
 		            points.reserve(first_path.size());
 		            for (const ClipperLib_Z::IntPoint &pt : first_path)
 		            	points.emplace_back(coord_t(pt.x()), coord_t(pt.y()));
@@ -700,9 +753,9 @@ ExtrusionEntityCollection make_brim(const Print &print, PrintTryCancel try_cance
 			    	for (; i < j; ++ i) {
                         this_loop_trimmed.entities.emplace_back(new ExtrusionPath({
                             ExtrusionRole::Skirt,
-                            ExtrusionFlow{ float(flow.mm3_per_mm()), float(flow.width()), float(print.skirt_first_layer_height()) } }));
+                            ExtrusionFlow{ float(flow.mm3_per_mm()), float(flow.width()), float(print.skirt_first_layer_height()) } }, nullptr));
 						const ClipperLib_Z::Path &path = *loops_trimmed_order[i].first;
-			            Points &points = dynamic_cast<ExtrusionPath*>(this_loop_trimmed.entities.back())->polyline.points;
+			            Points &points = dynamic_cast<ExtrusionPath*>(this_loop_trimmed.entities.back())->polyline().points;
 			            points.reserve(path.size());
 			            for (const ClipperLib_Z::IntPoint &pt : path)
 			            	points.emplace_back(coord_t(pt.x()), coord_t(pt.y()));
@@ -728,7 +781,25 @@ ExtrusionEntityCollection make_brim(const Print &print, PrintTryCancel try_cance
 
 //superslicer
 
-void extrude_brim_from_tree(const Print& print, std::vector<std::vector<BrimLoop>>& loops, const Polygons& frontiers, const Flow& flow, ExtrusionEntityCollection& out, bool reversed/*= false*/) {
+static ExtrusionEntityUPtr make_brim_path(const Polyline &polyline, const ExtrusionAttributes &attributes,
+                                        bool can_reverse, bool mark_skirt)
+{
+    ExtrusionEntityUPtr path = std::make_unique<ExtrusionEntity>(can_reverse, ArcPolyline(polyline));
+    path->add_property(attributes);
+    if (polyline.front() != polyline.back())
+        return path;
+
+    ExtrusionEntity::Children children;
+    children.emplace_back(std::move(path));
+    ExtrusionEntityUPtr loop = std::make_unique<ExtrusionEntity>(std::move(children), false, false, true);
+    if (mark_skirt) {
+        loop->add_property(ExtrusionPropertyLoopRole(elrSkirt));
+        loop->add_property(attributes);
+    }
+    return loop;
+}
+
+void extrude_brim_from_tree(const Print& print, std::vector<std::vector<BrimLoop>>& loops, const Polygons& frontiers, const Flow& flow, ExtrusionEntity& out, bool reversed/*= false*/) {
     if (loops.empty())
         return;
 
@@ -827,102 +898,74 @@ void extrude_brim_from_tree(const Print& print, std::vector<std::vector<BrimLoop
     //def: push into extrusions, in the right order
     float mm3_per_mm = float(flow.mm3_per_mm());
     float width = float(flow.width());
-    float height = float(print.get_min_first_layer_height());
-    int nextIdx = 0;
-    std::function<void(BrimLoop&, ExtrusionEntityCollection*)>* extrude_ptr;
-    std::function<void(BrimLoop&, ExtrusionEntityCollection*) > extrude = [&mm3_per_mm, &width, &height, &extrude_ptr, &nextIdx, extrude_cw](BrimLoop& to_cut, ExtrusionEntityCollection* parent) {
-        DEBUG_VISIT(*parent, LoopAssertVisitor())
-        int idx = nextIdx++;
+    float height = float(unscaled(print.get_min_first_layer_height()));
+    std::function<void(BrimLoop&, ExtrusionEntity&)> extrude;
+    // Append owned geometry in nesting order; closed parents copy complete path
+    // attributes while leaves retain their own role, width, height and flow.
+    extrude = [&mm3_per_mm, &width, &height, &extrude, extrude_cw](BrimLoop& to_cut, ExtrusionEntity& parent) {
+        DEBUG_TREE_VISIT(parent, LoopAssertVisitor())
         //bool i_have_line = !to_cut.line.points.empty() && to_cut.line.is_valid();
         bool i_have_line = to_cut.lines.size() > 0 && to_cut.lines.front().size() > 0 && to_cut.lines.front().is_valid();
         if (!i_have_line && to_cut.children.empty()) {
             //nothing
         } else if (i_have_line && to_cut.children.empty()) {
-            ExtrusionEntitiesPtr to_add;
             for (Polyline& pline : to_cut.lines) {
                 pline.assert_valid();
                 assert(pline.size() > 0);
                 if (extrude_cw) {
                     pline.reverse();
                 }
-                if (pline.back() == pline.front()) {
-                    ExtrusionPath path({ExtrusionRole::Skirt, {mm3_per_mm, width, height}}, false);
-                    path.polyline = pline;
-                    to_add.push_back(new ExtrusionLoop(std::move(path), elrSkirt));
-                } else {
-                    ExtrusionPath *extrusion_path = new ExtrusionPath({ExtrusionRole::Skirt, {mm3_per_mm, width, height}}, false);
-                    extrusion_path->polyline = pline;
-                    to_add.push_back(extrusion_path);
-                }
-                DEBUG_VISIT(*to_add.back(), LoopAssertVisitor())
+                parent.append_child(make_brim_path(pline, {ExtrusionRole::Skirt, {mm3_per_mm, width, height}}, false, true));
+                DEBUG_TREE_VISIT(*parent.children().back(), LoopAssertVisitor())
             }
-            parent->append(std::move(to_add));
         } else if (!i_have_line && !to_cut.children.empty()) {
             if (to_cut.children.size() == 1) {
-                (*extrude_ptr)(to_cut.children[0], parent);
+                extrude(to_cut.children[0], parent);
             } else {
-                ExtrusionEntityCollection* mycoll = new ExtrusionEntityCollection();
+                ExtrusionEntityUPtr mycoll = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false);
                 //mycoll->no_sort = true;
                 for (BrimLoop& child : to_cut.children)
-                    (*extrude_ptr)(child, mycoll);
+                    extrude(child, *mycoll);
                 //remove un-needed collection if possible
-                if (mycoll->entities().size() == 1) {
-                    parent->append(*mycoll->entities().front()); //add clone
-                    DEBUG_VISIT(*parent->entities().back(), LoopAssertVisitor())
-                    delete mycoll; // remove coll & content
-                } else if (mycoll->entities().size() == 0) {
-                    delete mycoll;// remove coll & content
-                } else {
-                    parent->append(ExtrusionEntitiesPtr{ mycoll });
-                    DEBUG_VISIT(*parent->entities().back(), LoopAssertVisitor())
+                if (mycoll->child_count() == 1) {
+                    parent.append_child(std::move(mycoll->children().front()));
+                    DEBUG_TREE_VISIT(*parent.children().back(), LoopAssertVisitor())
+                } else if (mycoll->child_count() != 0) {
+                    parent.append_child(std::move(mycoll));
+                    DEBUG_TREE_VISIT(*parent.children().back(), LoopAssertVisitor())
                 }
             }
         } else {
-            ExtrusionEntityCollection* print_me_first = new ExtrusionEntityCollection();
-            print_me_first->set_can_sort_reverse(false, false);
-            parent->append(ExtrusionEntitiesPtr{ print_me_first });
-            ExtrusionEntitiesPtr to_add;
+            ExtrusionEntity &print_me_first = parent.append_child(
+                std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, false, false, false));
             for (Polyline& pline : to_cut.lines) {
                 assert(pline.size() > 0);
                 pline.assert_valid();
                 if (extrude_cw) {
                     pline.reverse();
                 }
-                if (pline.back() == pline.front()) {
-                    ExtrusionPath path({ExtrusionRole::Skirt, {mm3_per_mm, width, height}}, false);
-                    path.polyline = pline;
-                    to_add.push_back(new ExtrusionLoop(std::move(path), elrSkirt));
-                } else {
-                    ExtrusionPath *extrusion_path = new ExtrusionPath({ExtrusionRole::Skirt, {mm3_per_mm, width, height}}, false);
-                    extrusion_path->polyline = pline;
-                    to_add.push_back(extrusion_path);
-                }
-                DEBUG_VISIT(*to_add.back(), LoopAssertVisitor())
+                print_me_first.append_child(make_brim_path(pline, {ExtrusionRole::Skirt, {mm3_per_mm, width, height}}, false, true));
+                DEBUG_TREE_VISIT(*print_me_first.children().back(), LoopAssertVisitor())
             }
-            print_me_first->append(std::move(to_add));
             if (to_cut.children.size() == 1) {
-                (*extrude_ptr)(to_cut.children[0], print_me_first);
+                extrude(to_cut.children[0], print_me_first);
             } else {
-                ExtrusionEntityCollection* children = new ExtrusionEntityCollection();
+                ExtrusionEntityUPtr children = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false);
                 //children->no_sort = true;
                 for (BrimLoop& child : to_cut.children)
-                    (*extrude_ptr)(child, children);
-                DEBUG_VISIT(*children, LoopAssertVisitor())
+                    extrude(child, *children);
+                DEBUG_TREE_VISIT(*children, LoopAssertVisitor())
                 //remove un-needed collection if possible
-                if (children->entities().size() == 1) {
-                    print_me_first->append(*children->entities().front());
-                    delete children;
-                } else if (children->entities().size() == 0) {
-                    delete children;
-                } else {
-                    print_me_first->append(ExtrusionEntitiesPtr{ children });
+                if (children->child_count() == 1) {
+                    print_me_first.append_child(std::move(children->children().front()));
+                } else if (children->child_count() != 0) {
+                    print_me_first.append_child(std::move(children));
                 }
             }
-            assert(print_me_first->entities().size() > 0);
+            assert(print_me_first.child_count() > 0);
         }
-        DEBUG_VISIT(*parent, LoopAssertVisitor())
+        DEBUG_TREE_VISIT(parent, LoopAssertVisitor())
     };
-    extrude_ptr = &extrude;
 
     if (loops.empty()) {
         BOOST_LOG_TRIVIAL(error) << "Failed to extrude brim: no loops to extrude, are you sure your settings are ok?";
@@ -931,96 +974,23 @@ void extrude_brim_from_tree(const Print& print, std::vector<std::vector<BrimLoop
 
     //launch extrude
     for (BrimLoop& loop : loops[0]) {
-        extrude(loop, &out);
+        extrude(loop, out);
     }
-}
-
-/// reorder & join polyline if their ending are near enough, then extrude the brim from the polyline into 'out'.
-Polylines reorder_brim_polyline(Polylines lines, ExtrusionEntityCollection& out, const Flow& flow) {
-    //reorder them
-    std::sort(lines.begin(), lines.end(), [](const Polyline& a, const Polyline& b)->bool { return a.closest_point(Point(0, 0))->y() < b.closest_point(Point(0, 0))->y(); });
-    Polylines lines_sorted;
-    Polyline* previous = NULL;
-    Polyline* best = NULL;
-    double best_dist = -1;
-    size_t best_idx = 0;
-    while (lines.size() > 0) {
-        if (previous == NULL) {
-            lines_sorted.push_back(lines.back());
-            previous = &lines_sorted.back();
-            lines.erase(lines.end() - 1);
-        } else {
-            best = NULL;
-            best_dist = -1;
-            best_idx = 0;
-            for (size_t i = 0; i < lines.size(); ++i) {
-                Polyline& viewed_line = lines[i];
-                double dist = viewed_line.points.front().distance_to(previous->points.front());
-                dist = std::min(dist, viewed_line.points.front().distance_to(previous->points.back()));
-                dist = std::min(dist, viewed_line.points.back().distance_to(previous->points.front()));
-                dist = std::min(dist, viewed_line.points.back().distance_to(previous->points.back()));
-                if (dist < best_dist || best == NULL) {
-                    best = &viewed_line;
-                    best_dist = dist;
-                    best_idx = i;
-                }
-            }
-            if (best != NULL) {
-                //copy new line inside the sorted array.
-                lines_sorted.push_back(lines[best_idx]);
-                lines.erase(lines.begin() + best_idx);
-
-                //connect if near enough
-                if (lines_sorted.size() > 1) {
-                    size_t idx = lines_sorted.size() - 2;
-                    bool connect = false;
-                    if (lines_sorted[idx].points.back().distance_to(lines_sorted[idx + 1].points.front()) < flow.scaled_spacing() * 2) {
-                        connect = true;
-                    } else if (lines_sorted[idx].points.back().distance_to(lines_sorted[idx + 1].points.back()) < flow.scaled_spacing() * 2) {
-                        lines_sorted[idx + 1].reverse();
-                        connect = true;
-                    } else if (lines_sorted[idx].points.front().distance_to(lines_sorted[idx + 1].points.front()) < flow.scaled_spacing() * 2) {
-                        lines_sorted[idx].reverse();
-                        connect = true;
-                    } else if (lines_sorted[idx].points.front().distance_to(lines_sorted[idx + 1].points.back()) < flow.scaled_spacing() * 2) {
-                        lines_sorted[idx].reverse();
-                        lines_sorted[idx + 1].reverse();
-                        connect = true;
-                    }
-
-                    if (connect) {
-                        //connect them
-                        lines_sorted[idx].points.insert(
-                            lines_sorted[idx].points.end(),
-                            lines_sorted[idx + 1].points.begin(),
-                            lines_sorted[idx + 1].points.end());
-                        lines_sorted.erase(lines_sorted.begin() + idx + 1);
-                        idx--;
-                    }
-                }
-
-                //update last position
-                previous = &lines_sorted.back();
-            }
-        }
-    }
-
-    return lines_sorted;
 }
 
 //note: unbrimmable must keep its ordering. don't union_ex it.
 
 //TODO: test if no regression vs old _make_brim.
 // this new one can extrude brim for an object inside an other object.
-void make_brim(const Print& print, const Flow& flow, const PrintObjectPtrs& objects, ExPolygons& unbrimmable, ExtrusionEntityCollection& out) {
+void make_brim(const Print& print, const Flow& flow, const PrintObjectPtrs& objects, const BrimGenerationParameters &parameters, ExPolygons& unbrimmable, ExtrusionEntity& out) {
     const coord_t scaled_spacing = flow.scaled_spacing();
     const PrintObjectConfig& brim_config = objects.front()->config();
-    coord_t brim_offset = scale_t(brim_config.brim_separation.value);
+    coord_t brim_offset = scale_i(brim_separation_value(brim_config));
     ExPolygons    islands;
     for (PrintObject* object : objects) {
         ExPolygons object_islands;
-        for (const ExPolygon &expoly : object->layers().front()->lslices()) {
-            if (brim_config.brim_inside_holes && brim_config.brim_width_interior == 0) {
+        for (const ExPolygon &expoly : object->layers().front().lslices()) {
+            if (parameters.fill_enclosed_holes && brim_config.brim_width_interior == 0) {
                 if (brim_offset == 0) {
                     object_islands.push_back(expoly);
                 } else {
@@ -1038,8 +1008,27 @@ void make_brim(const Print& print, const Flow& flow, const PrintObjectPtrs& obje
                 }
             }
         }
-        if (!object->support_layers().empty()) {
-            ExPolygons polys = union_ex(object->support_layers().front()->support_fills.polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+        for (const Layer &support_layer : object->auxiliary_layers()) {
+            if (support_layer.get_property<LayerSupportProperty>() == nullptr)
+                continue;
+            // The widened support paths form contours and, between crossing or looping paths, clockwise holes:
+            // collect them as polygons and let the union rebuild the holes.
+            Polygons covered;
+            for (const LayerSliceIsland &island : support_layer.islands()) {
+                for (const LayerRegionIsland &region_island : island.regions_islands()) {
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                        polygons_append(covered,
+                               region_island.extrusion(LayerRegionIsland::SUPPORT)
+                                   .polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+                    }
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                        polygons_append(covered,
+                               region_island.extrusion(LayerRegionIsland::SUPPORT_INTERFACE)
+                                   .polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+                    }
+                }
+            }
+            ExPolygons polys = union_ex(covered);
             for (ExPolygon& poly : polys) {
                 if (brim_offset == 0) {
                     object_islands.push_back(std::move(poly));
@@ -1047,6 +1036,7 @@ void make_brim(const Print& print, const Flow& flow, const PrintObjectPtrs& obje
                     append(object_islands, offset_ex(ExPolygons{ poly }, brim_offset));
                 }
             }
+            break;
         }
         islands.reserve(islands.size() + object_islands.size() * object->instances().size());
         for (const PrintInstance& pt : object->instances()) {
@@ -1084,7 +1074,7 @@ void make_brim(const Print& print, const Flow& flow, const PrintObjectPtrs& obje
 
 
     //get the brimmable area
-    const size_t num_loops = size_t(floor(std::max(0., (brim_config.brim_width.value - brim_config.brim_separation.value)) / flow.spacing()));
+    const size_t num_loops = size_t(floor(std::max(0., (brim_config.brim_width.value - brim_separation_value(brim_config))) / flow.spacing()));
     ExPolygons brimmable_areas;
     for (ExPolygon& expoly : islands) {
         expoly.contour.assert_valid();
@@ -1178,22 +1168,22 @@ void make_brim(const Print& print, const Flow& flow, const PrintObjectPtrs& obje
     frontiers.insert(frontiers.begin(), unbrimmable_polygons.begin(), unbrimmable_polygons.end());
 
     extrude_brim_from_tree(print, loops, frontiers, flow, out, false);
-    DEBUG_VISIT(out, LoopAssertVisitor())
+    DEBUG_TREE_VISIT(out, LoopAssertVisitor())
 
     unbrimmable.insert(unbrimmable.end(), brimmable_areas.begin(), brimmable_areas.end());
 }
 
-void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs& objects, ExPolygons& unbrimmable, ExtrusionEntityCollection& out) {
+void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs& objects, const BrimGenerationParameters &parameters, ExPolygons& unbrimmable, ExtrusionEntity& out) {
     const PrintObjectConfig& brim_config = objects.front()->config();
     Points pt_ears;
-    coord_t brim_offset = scale_t(brim_config.brim_separation.value);
+    coord_t brim_offset = scale_i(brim_separation_value(brim_config));
     ExPolygons islands;
     ExPolygons unbrimmable_with_support = unbrimmable;
     for (PrintObject* object : objects) {
         ExPolygons object_islands;
         ExPolygons support_island;
-        for (const ExPolygon& expoly : object->layers().front()->lslices()) {
-            if (brim_config.brim_inside_holes && brim_config.brim_width_interior == 0) {
+        for (const ExPolygon& expoly : object->layers().front().lslices()) {
+            if (parameters.fill_enclosed_holes && brim_config.brim_width_interior == 0) {
                 if (brim_offset == 0) {
                     object_islands.push_back(expoly);
                 } else {
@@ -1212,10 +1202,29 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
             }
         }
 
-        if (!object->support_layers().empty()) {
-            ExPolygons polys = union_ex(object->support_layers().front()->support_fills.polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+        for (const Layer &support_layer : object->auxiliary_layers()) {
+            if (support_layer.get_property<LayerSupportProperty>() == nullptr)
+                continue;
+            // The widened support paths form contours and, between crossing or looping paths, clockwise holes:
+            // collect them as polygons and let the union rebuild the holes.
+            Polygons covered;
+            for (const LayerSliceIsland &island : support_layer.islands()) {
+                for (const LayerRegionIsland &region_island : island.regions_islands()) {
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                        polygons_append(covered,
+                               region_island.extrusion(LayerRegionIsland::SUPPORT)
+                                   .polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+                    }
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                        polygons_append(covered,
+                               region_island.extrusion(LayerRegionIsland::SUPPORT_INTERFACE)
+                                   .polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+                    }
+                }
+            }
+            ExPolygons polys = union_ex(covered);
             //put ears over supports unless it's more than 30% fill
-            if (object->config().raft_first_layer_density.get_abs_value(1.) > 0.3) {
+            if (object->config().raft_first_layer_density.get_effective_value(1.) > 0.3) {
                 for (ExPolygon& poly : polys) {
                     if (brim_offset == 0) {
                         object_islands.push_back(std::move(poly));
@@ -1227,9 +1236,10 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
                 // offset2+- to avoid bits of brim inside the raft
                 append(support_island, closing_ex(polys, flow.scaled_width() * 2));
             }
+            break;
         }
         islands.reserve(islands.size() + object_islands.size() * object->instances().size());
-        coord_t ear_detection_length = std::max(scale_t(object->config().brim_ears_detection_length.value), SCALED_EPSILON);
+        coord_t ear_detection_length = std::max(scale_i(parameters.ear_detection_length_mm), SCALED_EPSILON);
         // duplicate & translate for each instance
         for (const PrintInstance& copy_pt : object->instances()) {
             for (const ExPolygon& poly : object_islands) {
@@ -1249,7 +1259,7 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
                         decimated_polygon.points = MultiPoint::douglas_peucker(poly.contour.points, SCALED_EPSILON);
                     }
                 }
-                Points pts = decimated_polygon.convex_points(0, brim_config.brim_ears_max_angle.value * PI / 180.0);
+                Points pts = decimated_polygon.convex_points(0, parameters.ear_max_angle_degrees * PI / 180.0);
                 for (const Point& p : pts) {
                     pt_ears.push_back(p);
                     pt_ears.back() += (copy_pt.shift);
@@ -1266,7 +1276,7 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
     islands = union_safety_offset_ex(islands);
 
     //get the brimmable area (for the return value only)
-    const size_t num_loops = size_t(floor((brim_config.brim_width.value - brim_config.brim_separation.value) / flow.spacing()));
+    const size_t num_loops = size_t(floor((brim_config.brim_width.value - brim_separation_value(brim_config)) / flow.spacing()));
     ExPolygons brimmable_areas;
     Polygons contours;
     Polygons holes;
@@ -1284,7 +1294,7 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
     //get brim resolution (low resolution if no arc fitting)
     coordf_t scaled_resolution_brim = (print.config().arc_fitting.value != ArcFittingType::Disabled) ? scale_d(print.config().resolution) : scale_d(print.config().resolution_internal) / 10;
     scaled_resolution_brim = std::max(scaled_resolution_brim, coordf_t(SCALED_EPSILON * 10));
-    if (brim_config.brim_ears_pattern.value == InfillPattern::ipConcentric) {
+    if (parameters.ear_pattern == BrimEarPattern::Concentric) {
 
         //create loops (same as standard brim)
         Polygons loops;
@@ -1305,7 +1315,7 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
         loops = union_pt_chained_outside_in(loops);
 
         //create ear pattern
-        coord_t size_ear = (scale_t((brim_config.brim_width.value - brim_config.brim_separation.value)) - flow.scaled_spacing());
+        coord_t size_ear = (scale_i((brim_config.brim_width.value - brim_separation_value(brim_config))) - flow.scaled_spacing());
         Polygon point_round;
         for (size_t i = 0; i < POLY_SIDES; i++) {
             double angle = (2.0 * PI * i) / POLY_SIDES;
@@ -1326,21 +1336,19 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
         print.throw_if_canceled();
 
         //push into extrusions
-        extrusion_entities_append_paths(
-            out,
-            //reorder & extrude them;
-            reorder_brim_polyline(lines, out, flow),
-            ExtrusionAttributes{ExtrusionRole::Skirt,
-                                {float(flow.mm3_per_mm()), float(flow.width()),
-                                    float(print.get_min_first_layer_height())}}
-        );
+        Polylines ear_lines = reorder_brim_polyline(lines, out, flow);
+        const ExtrusionAttributes attributes{ExtrusionRole::Skirt,
+            {float(flow.mm3_per_mm()), float(flow.width()), float(print.get_min_first_layer_height())}};
+        for (const Polyline &line : ear_lines)
+            if (line.is_valid())
+                out.append_child(make_brim_path(line, attributes, true, false));
 
         append(unbrimmable, offset_ex(mouse_ears_ex, flow.scaled_spacing() / 2));
 
-    } else /* brim_config.brim_ears_pattern.value == InfillPattern::ipRectilinear */ {
+    } else /* parameters.ear_pattern == BrimEarPattern::Rectilinear */ {
 
         //create ear pattern
-        coord_t size_ear = (scale_t((brim_config.brim_width.value - brim_config.brim_separation.value)) - flow.scaled_spacing());
+        coord_t size_ear = (scale_i((brim_config.brim_width.value - brim_separation_value(brim_config))) - flow.scaled_spacing());
         Polygon point_round;
         for (size_t i = 0; i < POLY_SIDES; i++) {
             double angle = (2.0 * PI * i) / POLY_SIDES;
@@ -1368,7 +1376,7 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
         filler->init_spacing(flow.spacing(), fill_params);
         for (const ExPolygon& expoly : new_brim_area) {
             Surface surface(stPosInternal | stDensSparse, expoly);
-            filler->fill_surface_extrusion(&surface, fill_params, out.set_entities());
+            filler->fill_surface_extrusion(&surface, fill_params, out);
         }
 
         unbrimmable.insert(unbrimmable.end(), new_brim_area.begin(), new_brim_area.end());
@@ -1376,11 +1384,83 @@ void make_brim_ears(const Print& print, const Flow& flow, const PrintObjectPtrs&
 
 }
 
+Polylines reorder_brim_polyline(Polylines lines, ExtrusionEntity& out, const Flow& flow) {
+    //reorder them
+    std::sort(lines.begin(), lines.end(), [](const Polyline& a, const Polyline& b)->bool { return a.closest_point(Point(0, 0))->y() < b.closest_point(Point(0, 0))->y(); });
+    Polylines lines_sorted;
+    Polyline* previous = NULL;
+    Polyline* best = NULL;
+    double best_dist = -1;
+    size_t best_idx = 0;
+    while (lines.size() > 0) {
+        if (previous == NULL) {
+            lines_sorted.push_back(lines.back());
+            previous = &lines_sorted.back();
+            lines.erase(lines.end() - 1);
+        } else {
+            best = NULL;
+            best_dist = -1;
+            best_idx = 0;
+            for (size_t i = 0; i < lines.size(); ++i) {
+                Polyline& viewed_line = lines[i];
+                double dist = viewed_line.points.front().distance_to(previous->points.front());
+                dist = std::min(dist, viewed_line.points.front().distance_to(previous->points.back()));
+                dist = std::min(dist, viewed_line.points.back().distance_to(previous->points.front()));
+                dist = std::min(dist, viewed_line.points.back().distance_to(previous->points.back()));
+                if (dist < best_dist || best == NULL) {
+                    best = &viewed_line;
+                    best_dist = dist;
+                    best_idx = i;
+                }
+            }
+            if (best != NULL) {
+                //copy new line inside the sorted array.
+                lines_sorted.push_back(lines[best_idx]);
+                lines.erase(lines.begin() + best_idx);
+
+                //connect if near enough
+                if (lines_sorted.size() > 1) {
+                    size_t idx = lines_sorted.size() - 2;
+                    bool connect = false;
+                    if (lines_sorted[idx].points.back().distance_to(lines_sorted[idx + 1].points.front()) < flow.scaled_spacing() * 2) {
+                        connect = true;
+                    } else if (lines_sorted[idx].points.back().distance_to(lines_sorted[idx + 1].points.back()) < flow.scaled_spacing() * 2) {
+                        lines_sorted[idx + 1].reverse();
+                        connect = true;
+                    } else if (lines_sorted[idx].points.front().distance_to(lines_sorted[idx + 1].points.front()) < flow.scaled_spacing() * 2) {
+                        lines_sorted[idx].reverse();
+                        connect = true;
+                    } else if (lines_sorted[idx].points.front().distance_to(lines_sorted[idx + 1].points.back()) < flow.scaled_spacing() * 2) {
+                        lines_sorted[idx].reverse();
+                        lines_sorted[idx + 1].reverse();
+                        connect = true;
+                    }
+
+                    if (connect) {
+                        //connect them
+                        lines_sorted[idx].points.insert(
+                            lines_sorted[idx].points.end(),
+                            lines_sorted[idx + 1].points.begin(),
+                            lines_sorted[idx + 1].points.end());
+                        lines_sorted.erase(lines_sorted.begin() + idx + 1);
+                        idx--;
+                    }
+                }
+
+                //update last position
+                previous = &lines_sorted.back();
+            }
+        }
+    }
+
+    return lines_sorted;
+}
+
 void make_brim_patch(const Print &print,
                      const Flow &flow,
                      const Polygons &patches,
                      ExPolygons &unbrimmable_areas,
-                     ExtrusionEntityCollection &out)
+                     ExtrusionEntity &out)
 {
     coordf_t scaled_resolution_brim = (print.config().arc_fitting.value != ArcFittingType::Disabled) ? scale_d(print.config().resolution) : scale_d(print.config().resolution_internal) / 10;
     scaled_resolution_brim = std::max(scaled_resolution_brim, coordf_t(SCALED_EPSILON * 10));
@@ -1417,16 +1497,16 @@ void make_brim_patch(const Print &print,
     }
 }
 
-void make_brim_interior(const Print& print, const Flow& flow, const PrintObjectPtrs& objects, ExPolygons& unbrimmable_areas, ExtrusionEntityCollection& out) {
+void make_brim_interior(const Print& print, const Flow& flow, const PrintObjectPtrs& objects, ExPolygons& unbrimmable_areas, ExtrusionEntity& out) {
     // Brim is only printed on first layer and uses perimeter extruder.
 
     const PrintObjectConfig& brim_config = objects.front()->config();
-    coord_t brim_offset = scale_t(brim_config.brim_separation.value);
+    coord_t brim_offset = scale_i(brim_separation_value(brim_config));
     ExPolygons    islands;
     coordf_t spacing;
     for (PrintObject* object : objects) {
         ExPolygons object_islands;
-        for (const ExPolygon& expoly : object->layers().front()->lslices()){
+        for (const ExPolygon& expoly : object->layers().front().lslices()){
             if (brim_offset == 0) {
                 object_islands.push_back(expoly);
             } else {
@@ -1435,11 +1515,28 @@ void make_brim_interior(const Print& print, const Flow& flow, const PrintObjectP
                 }
             }
         }
-        if (!object->support_layers().empty()) {
-            spacing = scaled(object->config().support_material_interface_spacing.value) + support_material_flow(object, float(print.get_min_first_layer_height())).scaled_width() * 1.5;
-            ExPolygons polys = closing_ex(
-                union_ex(object->support_layers().front()->support_fills.polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)))
-                , spacing);
+        for (const Layer &support_layer : object->auxiliary_layers()) {
+            if (support_layer.get_property<LayerSupportProperty>() == nullptr)
+                continue;
+            spacing = scale_d(object->config().support_material_interface_spacing.value) + support_material_flow(object, float(print.get_min_first_layer_height())).scaled_width() * 1.5;
+            // The widened support paths form contours and, between crossing or looping paths, clockwise holes:
+            // collect them as polygons and let the union rebuild the holes.
+            Polygons covered;
+            for (const LayerSliceIsland &island : support_layer.islands()) {
+                for (const LayerRegionIsland &region_island : island.regions_islands()) {
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                        polygons_append(covered,
+                               region_island.extrusion(LayerRegionIsland::SUPPORT)
+                                   .polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+                    }
+                    if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                        polygons_append(covered,
+                               region_island.extrusion(LayerRegionIsland::SUPPORT_INTERFACE)
+                                   .polygons_covered_by_spacing(flow.spacing_ratio(), float(SCALED_EPSILON)));
+                    }
+                }
+            }
+            ExPolygons polys = closing_ex(union_ex(covered), spacing);
             for (ExPolygon& poly : polys) {
                 if (brim_offset == 0) {
                     object_islands.push_back(std::move(poly));
@@ -1447,6 +1544,7 @@ void make_brim_interior(const Print& print, const Flow& flow, const PrintObjectP
                     append(object_islands, offset_ex(ExPolygons{ poly }, brim_offset));
                 }
             }
+            break;
         }
         islands.reserve(islands.size() + object_islands.size() * object->instances().size());
         for (const PrintInstance& instance : object->instances())
@@ -1459,7 +1557,7 @@ void make_brim_interior(const Print& print, const Flow& flow, const PrintObjectP
     islands = union_ex(islands);
 
     //to have the brimmable areas, get all holes, use them as contour , add smaller hole inside and make a diff with unbrimmable
-    const size_t num_loops = size_t(floor((brim_config.brim_width_interior.value - brim_config.brim_separation.value) / flow.spacing()));
+    const size_t num_loops = size_t(floor((brim_config.brim_width_interior.value - brim_separation_value(brim_config)) / flow.spacing()));
     ExPolygons brimmable_areas;
     Polygons islands_to_loops;
     for (const ExPolygon& expoly : islands) {

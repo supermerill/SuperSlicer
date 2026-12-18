@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Lukáš Hejl @hejllukas, Lukáš Matěna @lukasmatena
 ///|/ Copyright (c) 2017 Eyal Soha
 ///|/
@@ -6,9 +7,13 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
+#include "FillRectilinear.hpp"
+
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -17,20 +22,19 @@
 
 #include <boost/container/small_vector.hpp>
 #include <boost/log/trivial.hpp>
-#include <boost/static_assert.hpp>
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_int_distribution.hpp>
 #include <boost/random/uniform_real_distribution.hpp>
+#include <boost/static_assert.hpp>
 
-#include "../ExtrusionEntityCollection.hpp"
-#include "../ClipperUtils.hpp"
-#include "../ExPolygon.hpp"
-#include "../Geometry.hpp"
-#include "../ShortestPath.hpp"
-#include "../Surface.hpp"
-#include "../Thread.hpp"
-
-#include "FillRectilinear.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/PointUtils.hpp"
+#include "libslic3r/ShortestPath.hpp"
+#include "libslic3r/Surface.hpp"
+#include "libslic3r/Thread.hpp"
 
 // #define SLIC3R_DEBUG
 // #define INFILL_DEBUG_OUTPUT
@@ -38,19 +42,36 @@
 // Make assert active if SLIC3R_DEBUG
 #ifdef SLIC3R_DEBUG
     #undef NDEBUG
-    #include "SVG.hpp"
 #endif
 
 #if defined(SLIC3R_DEBUG) || defined(INFILL_DEBUG_OUTPUT)
     #include "SVG.hpp"
 #endif
 
-#include <cassert>
-
 // We want our version of assert.
-#include "../libslic3r.h"
+#include "libslic3r/libslic3r.h"
+
+/* Generate rectilinear pattern centerlines by intersecting scan lines with a
+   surface and connecting them according to the selected pattern's ordering.
+   Borrowed boundary views are used only while the owned clipping data is alive.
+   The Sawtooth extrusion pass turns those centerlines into fixed continuous
+   sequences: deposition, vertical lift, clearance move and return each retain
+   their own flow and explicit Z samples. Output geometry is owned by the caller.
+
+       FillRectilinear::fill_surface(): scan and connect a surface
+       FillRectilinearSawtooth::fill_surface_extrusion()
+           |-- fill_surface(): obtain rectilinear centerlines
+           |-- append_sawtooth_path(): add a leaf with local flow
+           |-- append_sawtooth_point(): preserve XY and each Z sample
+           `-- release nonempty owned sequences in source order
+*/
 
 namespace Slic3r {
+
+// Append an empty fixed leaf with local flow to the current Sawtooth sequence.
+static ExtrusionEntity &append_sawtooth_path(ExtrusionEntity &sequence, const ExtrusionAttributes &attributes);
+// Append one XY point and its explicit Z sample, including repeated XY positions on vertical moves.
+static void append_sawtooth_point(ExtrusionEntity &path, const Point &point, coord_t z_offset);
 
 // Having a segment of a closed polygon, calculate its Euclidian length.
 // The segment indices seg1 and seg2 signify an end point of an edge in the forward direction of the loop,
@@ -1860,12 +1881,12 @@ public:
                 int i_right = vline_from.intersections[i_from].right_horizontal();
                 if (i_right == i_to && vline_from.intersections[i_from].next_on_contour_quality == SegmentIntersection::LinkQuality::Valid) {
                     // Measure length along the contour.
-                    path.length = unscale<float>(measure_perimeter_horizontal_segment_length(m_poly_with_offset, m_segs, region_from.right.vline, i_from, i_to));
+                    path.length = (float)unscaled(measure_perimeter_horizontal_segment_length(m_poly_with_offset, m_segs, region_from.right.vline, i_from, i_to));
                 }
             }
             if (path.length == -1.) {
                 // Just apply the Eucledian distance of the end points.
-                path.length = unscale<float>(Vec2f(vline_to.pos - vline_from.pos, vline_to.intersections[i_to].pos() - vline_from.intersections[i_from].pos()).norm());
+                path.length = (float)unscaled(Vec2f(vline_to.pos - vline_from.pos, vline_to.intersections[i_to].pos() - vline_from.intersections[i_from].pos()).norm());
             }
             path.visibility = 1.f / (path.length + float(EPSILON));
         }
@@ -2263,7 +2284,7 @@ static float montonous_region_path_length(const MonotonicRegion& region, bool di
         ++i_vline;
     }
 
-    return unscale<float>(total_length);
+    return (float)unscaled(total_length);
 }
 
 static void connect_monotonic_regions(std::vector<MonotonicRegion> &regions, const ExPolygonWithOffset &poly_with_offset, std::vector<SegmentedIntersectionLine> &segs)
@@ -2950,10 +2971,10 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     ExPolygonWithOffset poly_with_offset(
         surface->expolygon, 
         - rotate_vector.first, 
-        (scale_t(0 /*this->overlap*/ - /*(0.5 - INFILL_OVERLAP_OVER_SPACING)*/ 0.05 * this->get_spacing())), // outer offset, have to be > to the inner one (less negative)
+        (scale_i(0 /*this->overlap*/ - /*(0.5 - INFILL_OVERLAP_OVER_SPACING)*/ 0.05 * this->get_spacing())), // outer offset, have to be > to the inner one (less negative)
         // inner offset (don't put 0.5, as it will cut full-filled area when it's exactly at the right place)
         // Note: this will put the fill 2% too far into the perimeter.
-        (scale_t(0 /*this->overlap*/ - 0.48f * this->get_spacing())));
+        (scale_i(0 /*this->overlap*/ - 0.48f * this->get_spacing())));
     if (poly_with_offset.n_contours_inner == 0) {
         // Not a single infill line fits.
         //Prusa: maybe one shall trigger the gap fill here?
@@ -2966,13 +2987,13 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     // define flow spacing according to requested density
     if ((params.full_infill() && !params.dont_adjust) || line_spacing == 0 ) {
         //it's == this->_adjust_solid_spacing(bounding_box.size()(0), line_spacing) because of the init_spacing
-        line_spacing = scale_(this->get_spacing());
+        line_spacing = scale_i(this->get_spacing());
     } else if (!params.full_infill()) {
         // extend bounding box so that our pattern will be aligned with other layers
         // Transform the reference point to the rotated coordinate system.
         Point refpt = rotate_vector.second.rotated(- rotate_vector.first);
         // align_to_grid will not work correctly with positive pattern_shift.
-        coord_t pattern_shift_scaled = scale_t(pattern_shift) % line_spacing;
+        coord_t pattern_shift_scaled = scale_i(pattern_shift) % line_spacing;
         refpt.x() -= (pattern_shift_scaled >= 0) ? pattern_shift_scaled : (line_spacing + pattern_shift_scaled);
         bounding_box.merge(align_to_grid(
             bounding_box.min, 
@@ -3163,13 +3184,13 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
     params.density /= float(sweep_params.size());
     assert(params.density > 0.0001f && params.density <= 1.f);
 
-    ExPolygonWithOffset poly_with_offset_base(surface->expolygon, 0, scale_t(this->overlap - 0.5 * this->get_spacing()));
+    ExPolygonWithOffset poly_with_offset_base(surface->expolygon, 0, scale_i(this->overlap - 0.5 * this->get_spacing()));
     if (poly_with_offset_base.n_contours == 0)
         // Not a single infill line fits.
         return true;
 
     Polylines fill_lines;
-    coord_t line_width = scale_t(this->get_spacing());
+    coord_t line_width = scale_i(this->get_spacing());
     coord_t line_spacing = _line_spacing_for_density(params);
     std::pair<float, Point> rotate_vector = this->_infill_direction(surface);
     for (const SweepParams& sweep : sweep_params) {
@@ -3181,7 +3202,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
             angle, 
             line_width + coord_t(SCALED_EPSILON), 
             line_spacing, 
-            scale_t(sweep.pattern_shift), 
+            scale_i(sweep.pattern_shift), 
             fill_lines,
             params);
     }
@@ -3194,7 +3215,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
             fill_lines = chain_polylines(std::move(fill_lines));
         append(polylines_out, std::move(fill_lines));
     } else
-        connect_infill(std::move(fill_lines), surface->expolygon, poly_with_offset_base.polygons_outer, polylines_out, scale_t(this->get_spacing()), params);
+        connect_infill(std::move(fill_lines), surface->expolygon, poly_with_offset_base.polygons_outer, polylines_out, scale_i(this->get_spacing()), params);
 
     ensure_valid(polylines_out, params.fill_resolution);
     assert_valid(polylines_out);
@@ -3216,17 +3237,6 @@ Polylines FillMonotonic::fill_surface(const Surface *surface, const FillParams &
     Polylines polylines_out;
     if (!fill_surface_by_lines(surface, params2, 0.f, 0.f, polylines_out))
         BOOST_LOG_TRIVIAL(error) << "FillMonotonic::fill_surface() failed to fill a region.";
-    return polylines_out;
-}
-
-Polylines FillMonotonicLines::fill_surface(const Surface *surface, const FillParams &params) const
-{
-    FillParams params2 = params;
-    params2.monotonic = true;
-    params2.anchor_length_max = 0.0f;
-    Polylines polylines_out;
-    if (! fill_surface_by_lines(surface, params2, 0.f, 0.f, polylines_out))
-        BOOST_LOG_TRIVIAL(error) << "FillMonotonicLines::fill_surface() failed to fill a region.";
     return polylines_out;
 }
 
@@ -3281,7 +3291,7 @@ Polylines FillSupportBase::fill_surface(const Surface *surface, const FillParams
 
     Polylines polylines_out;
     std::pair<float, Point> rotate_vector = this->_infill_direction(surface);
-    ExPolygonWithOffset poly_with_offset(surface->expolygon, - rotate_vector.first, scale_t(this->overlap - 0.5 * this->get_spacing()));
+    ExPolygonWithOffset poly_with_offset(surface->expolygon, - rotate_vector.first, scale_i(this->overlap - 0.5 * this->get_spacing()));
     if (poly_with_offset.n_contours > 0) {
         Polylines fill_lines;
         coord_t line_spacing = _line_spacing_for_density(params);
@@ -3328,8 +3338,8 @@ coord_t FillScatteredRectilinear::_line_spacing_for_density(const FillParams& pa
      * later to achieve the target density
      */
     if(params.max_sparse_infill_spacing > 0)
-        return scale_t(params.max_sparse_infill_spacing);
-    return scale_t(this->get_spacing());
+        return scale_i(params.max_sparse_infill_spacing);
+    return scale_i(this->get_spacing());
 }
 
 Polylines FillScatteredRectilinear::fill_surface(const Surface *surface, const FillParams &params) const
@@ -3367,9 +3377,24 @@ std::vector<SegmentedIntersectionLine> FillScatteredRectilinear::_vert_lines_for
 }
 
 
+static ExtrusionEntity &append_sawtooth_path(ExtrusionEntity &sequence, const ExtrusionAttributes &attributes)
+{
+    ExtrusionEntityUPtr path = std::make_unique<ExtrusionEntity>(false, ArcPolyline{});
+    path->add_property(attributes);
+    return sequence.append_child(std::move(path));
+}
+
+static void append_sawtooth_point(ExtrusionEntity &path, const Point &point, coord_t z_offset)
+{
+    ArcPolyline &polyline = path.polyline_ref();
+    assert(!polyline.has_arc());
+    polyline.append(point);
+    polyline.set_z_offset(polyline.size() - 1, z_offset);
+}
+
 void
 FillRectilinearSawtooth::fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) const {
-    const coord_t scaled_nozzle_diam = scale_(params.flow.nozzle_diameter());
+    const coord_t scaled_nozzle_diam = scale_i(params.flow.nozzle_diameter());
     const coord_t clearance = scaled_nozzle_diam * 2.5;
     const coord_t tooth_spacing_min = scaled_nozzle_diam;
     const coord_t tooth_spacing_max = scaled_nozzle_diam * 3;
@@ -3382,26 +3407,24 @@ FillRectilinearSawtooth::fill_surface_extrusion(const Surface *surface, const Fi
         BOOST_LOG_TRIVIAL(info) << "Sawtooth infill can't \"fill exactly\", setting ignored.";
     }
     if (!polylines_out.empty()) {
-        ExtrusionEntityCollection *eec = new ExtrusionEntityCollection();
-        /// pass the no_sort attribute to the extrusion path
-        eec->set_can_sort_reverse(!this->no_sort(), !this->no_sort());
+        ExtrusionEntityUPtr eec = std::make_unique<ExtrusionEntity>(
+            ExtrusionEntity::Children{}, !this->no_sort(), !this->no_sort(), false);
 
         ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
 
         for (const Polyline &poly : polylines_out) {
             if (!poly.is_valid()) continue;
 
-            ExtrusionMultiPath3D *extrusions = new ExtrusionMultiPath3D();
-            extrusions->paths.push_back(ExtrusionPath3D(ExtrusionAttributes{good_role,
-                                                                            {params.flow.mm3_per_mm() * params.flow_mult,
-                                                                             params.flow.width() * params.flow_mult, params.flow.height()}},
-                                                        false));
-            ExtrusionPath3D *current_extrusion = &(extrusions->paths.back());
+            ExtrusionEntityUPtr extrusions = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, false, false, true);
+            extrusions->set_can_rotate(false);
+            ExtrusionEntity *current_extrusion = &append_sawtooth_path(*extrusions, {good_role,
+                {params.flow.mm3_per_mm() * params.flow_mult,
+                 params.flow.width() * params.flow_mult, params.flow.height()}});
             const Points &pts = poly.points;
-            coord_t next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand() / (float)RAND_MAX) * (tooth_spacing_max - tooth_spacing_min));
+            coord_t next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand(INT32_MAX) / float(INT32_MAX)) * (tooth_spacing_max - tooth_spacing_min));
             size_t idx = 1;
 
-            current_extrusion->push_back(pts[0], 0);
+            append_sawtooth_point(*current_extrusion, pts[0], 0);
             Point last = pts[0];
             coord_t line_length = (coord_t)pts[idx - 1].distance_to(pts[idx]);
             coord_t maxLength = poly.length();
@@ -3419,7 +3442,7 @@ FillRectilinearSawtooth::fill_surface_extrusion(const Surface *surface, const Fi
                     //update maxlength
                     maxLength -= line_length;
                     //add the point
-                    current_extrusion->push_back(pts[idx], 0);
+                    append_sawtooth_point(*current_extrusion, pts[idx], 0);
                     //new point & recompute length to the new point
                     last = pts[idx];
                     idx++;
@@ -3433,216 +3456,67 @@ FillRectilinearSawtooth::fill_surface_extrusion(const Surface *surface, const Fi
                     last = last.interpolate(next_zhop / (double)line_length, pts[idx]);
                     //Create point at pos
                     if (last != pts[idx - 1]) {
-                        current_extrusion->push_back(last, 0);
+                        append_sawtooth_point(*current_extrusion, last, 0);
                     }
 
                     //add new extrusion that go up with nozzle_flow
-                    extrusions->paths.push_back(
-                        ExtrusionPath3D(ExtrusionAttributes{good_role,
-                                                            {params.flow.nozzle_diameter() * params.flow.nozzle_diameter() * PI / 4,
-                                                             params.flow.nozzle_diameter(), params.flow.nozzle_diameter()}},
-                                        false));
-                    current_extrusion = &(extrusions->paths.back());
-                    current_extrusion->push_back(last, 0);
-                    current_extrusion->push_back(last, tooth_zhop);
+                    current_extrusion = &append_sawtooth_path(*extrusions, {good_role,
+                        {params.flow.nozzle_diameter() * params.flow.nozzle_diameter() * PI / 4,
+                         params.flow.nozzle_diameter(), params.flow.nozzle_diameter()}});
+                    append_sawtooth_point(*current_extrusion, last, 0);
+                    append_sawtooth_point(*current_extrusion, last, tooth_zhop);
 
                     //add new extrusion that move a bit to let the place for the nozzle tip
-                    extrusions->paths.push_back(
-                        ExtrusionPath3D(ExtrusionAttributes{good_role,
-                                                            {0, params.flow.nozzle_diameter() / 10, params.flow.nozzle_diameter() / 10}},
-                                        false));
-                    current_extrusion = &(extrusions->paths.back());
+                    current_extrusion = &append_sawtooth_path(*extrusions, {good_role,
+                        {0, params.flow.nozzle_diameter() / 10, params.flow.nozzle_diameter() / 10}});
                     //add first point
-                    current_extrusion->push_back(last, tooth_zhop);
+                    append_sawtooth_point(*current_extrusion, last, tooth_zhop);
                     //add next point at scaled_nozzle_diam distance
                     line_length = (coord_t)last.distance_to(pts[idx]);
                     last = last.interpolate(scaled_nozzle_diam / (double)line_length, pts[idx]);
-                    current_extrusion->push_back(last, tooth_zhop);
+                    append_sawtooth_point(*current_extrusion, last, tooth_zhop);
 
                     // add new extrusion that go down with no nozzle_flow / sqrt(2)
-                    extrusions->paths.push_back(
-                        ExtrusionPath3D(ExtrusionAttributes{good_role,
-                                                            {params.flow.mm3_per_mm() / std::sqrt(2),
-                                                             float(params.flow.width() / std::sqrt(2)), params.flow.height()}},
-                                        false));
-                    current_extrusion = &(extrusions->paths.back());
-                    current_extrusion->push_back(last, tooth_zhop);
+                    current_extrusion = &append_sawtooth_path(*extrusions, {good_role,
+                        {params.flow.mm3_per_mm() / std::sqrt(2),
+                         float(params.flow.width() / std::sqrt(2)), params.flow.height()}});
+                    append_sawtooth_point(*current_extrusion, last, tooth_zhop);
                     //add next point at scaled_nozzle_diam distance
                     line_length = (coord_t)last.distance_to(pts[idx]);
                     last = last.interpolate(scaled_nozzle_diam / (double)line_length, pts[idx]);
-                    current_extrusion->push_back(last, 0);
+                    append_sawtooth_point(*current_extrusion, last, 0);
 
                     // now go back to normal flow
-                    extrusions->paths.push_back(
-                        ExtrusionPath3D(ExtrusionAttributes{good_role,
-                                                            {params.flow.mm3_per_mm() * params.flow_mult,
-                                                             params.flow.width() * params.flow_mult, params.flow.height()}},
-                                        false));
-                    current_extrusion = &(extrusions->paths.back());
+                    current_extrusion = &append_sawtooth_path(*extrusions, {good_role,
+                        {params.flow.mm3_per_mm() * params.flow_mult,
+                         params.flow.width() * params.flow_mult, params.flow.height()}});
                     //add first point
-                    current_extrusion->push_back(last, 0);
+                    append_sawtooth_point(*current_extrusion, last, 0);
                     line_length = (coord_t)last.distance_to(pts[idx]);
 
                     //re-init
-                    next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand() / (float)RAND_MAX) * (tooth_spacing_max - tooth_spacing_min));
+                    next_zhop = tooth_spacing_min + (coord_t)abs((safe_rand(INT32_MAX) / float(INT32_MAX)) * (tooth_spacing_max - tooth_spacing_min));
                 }
             }
             while (idx < poly.size()) {
-                current_extrusion->push_back(pts[idx], 0);
+                append_sawtooth_point(*current_extrusion, pts[idx], 0);
                 idx++;
             }
-            if (current_extrusion->size() < 2) extrusions->paths.pop_back();
+            if (current_extrusion->polyline_ref().size() < 2) extrusions->children().pop_back();
 #ifdef _DEBUG
-            for (ExtrusionPath3D &b : extrusions->paths) {
-                assert(b.polyline.is_3D);
-                assert(b.polyline.is_valid());
+            for (const ExtrusionEntityUPtr &b : extrusions->children()) {
+                assert(b->polyline_ref().has_z_offset());
+                assert(b->polyline_ref().is_valid());
             }
 #endif
-            if (!extrusions->paths.empty()) eec->append(ExtrusionEntitiesPtr{ extrusions });
-            else delete extrusions;
+            if (extrusions->child_count() != 0) eec->append_child(std::move(extrusions));
         }
         // === end ===
         if (!eec->empty()) {
-            out.push_back(eec);
-        } else {
-            delete eec;
+            out.push_back(eec.get());
+            eec.release();
         }
     }
-
-
-}
-
-
-void
-FillRectilinearWGapFill::split_polygon_gap_fill(const Surface &surface, const FillParams &params, ExPolygons &rectilinear, ExPolygons &gapfill) {
-
-    // remove areas for gapfill 
-    // factor=0.5 : remove area smaller than a spacing. factor=1 : max spacing for the gapfill (but not the width)
-    //choose between 2 to avoid dotted line  effect.
-    float factor1 = 0.99f;
-    float factor2 = 0.7f;
-    ExPolygons rectilinear_areas1 = offset2_ex(ExPolygons{ surface.expolygon }, -params.flow.scaled_spacing() * factor1, params.flow.scaled_spacing() * factor1);
-    ExPolygons rectilinear_areas2 = offset2_ex(ExPolygons{ surface.expolygon }, -params.flow.scaled_spacing() * factor2, params.flow.scaled_spacing() * factor2);
-    //choose the best one
-    rectilinear = rectilinear_areas1.size() <= rectilinear_areas2.size() + 1 || rectilinear_areas2.empty() ? rectilinear_areas1 : rectilinear_areas2;
-    ensure_valid(rectilinear);
-    // get gapfill (offset2 to remove artifacts from rectilinear's expolygon offset2)
-    gapfill = diff_ex(ExPolygons{ surface.expolygon }, rectilinear);
-    ensure_valid(gapfill);
-}
-
-void
-FillRectilinearWGapFill::fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) const {
-    ExtrusionEntityCollection *coll_nosort = new ExtrusionEntityCollection();
-    coll_nosort->set_can_sort_reverse(false, false); //can be sorted inside the pass but thew two pass need to be done one after the other
-    ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
-
-    ExPolygons rectilinear_areas, gapfill_areas;
-    // remove areas for gapfill 
-    split_polygon_gap_fill(*surface, params, rectilinear_areas, gapfill_areas);
-    double rec_area = 0;
-    for (ExPolygon &p : rectilinear_areas)rec_area += p.area();
-    double gf_area = 0;
-    for (ExPolygon &p : gapfill_areas) gf_area += p.area();
-    //std::cout << unscaled(unscaled(surface->expolygon.area())) << " = " << unscaled(unscaled(rec_area)) << " + " << unscaled(unscaled(gf_area)) << "\n";
-
-    // rectilinear
-    Polylines polylines_rectilinear;
-    Surface rectilinear_surface{ *surface };
-    FillParams params_monotonic = params;
-    params_monotonic.monotonic = is_monotonic();
-    for (const ExPolygon &rectilinear_area : rectilinear_areas) {
-        rectilinear_surface.expolygon = rectilinear_area;
-        if (!fill_surface_by_lines(&rectilinear_surface, params_monotonic, 0.f, 0.f, polylines_rectilinear)) {
-            printf("FillRectilinear2::fill_surface() failed to fill a region.\n");
-        }
-    }
-    ExPolygons unextruded_areas;
-    if (!polylines_rectilinear.empty()) {
-
-        //Create extrusions
-        ExtrusionEntityCollection *eec = new ExtrusionEntityCollection();
-        /// pass the no_sort attribute to the extrusion path
-        //don't force monotonic if not top or bottom
-        if (is_monotonic())
-            eec->set_can_sort_reverse(false, false);
-        else
-            eec->set_can_sort_reverse(!this->no_sort(), !this->no_sort());
-
-        extrusion_entities_append_paths(
-            *eec, std::move(polylines_rectilinear),
-                    ExtrusionAttributes{good_role, params.flow},
-                    !is_monotonic());
-
-        coll_nosort->append(ExtrusionEntitiesPtr{ eec });
-
-        unextruded_areas = ensure_valid(diff_ex(rectilinear_areas, union_safety_offset_ex(eec->polygons_covered_by_spacing(params.flow.spacing_ratio(), 10))));
-    }
-    else
-        unextruded_areas = rectilinear_areas;
-
-    //gapfill
-    gapfill_areas.insert(gapfill_areas.end(), unextruded_areas.begin(), unextruded_areas.end());
-    gapfill_areas = union_safety_offset_ex(gapfill_areas);
-    ensure_valid(gapfill_areas, params.fill_resolution);
-    assert_valid(gapfill_areas);
-    if (gapfill_areas.size() > 0) {
-        const double minarea = scale_d(params.config->gap_fill_min_area.get_abs_value(params.flow.width())) * double(params.flow.scaled_width());
-        for (int i = 0; i < gapfill_areas.size(); i++) {
-            if (gapfill_areas[i].area() < minarea) {
-                gapfill_areas.erase(gapfill_areas.begin() + i);
-                i--;
-            }
-        }
-        FillParams params2{ params };
-        params2.role = good_role;
-
-        do_gap_fill(intersection_ex(gapfill_areas, no_overlap_expolygons), params2, coll_nosort->set_entities());
-    }
-
-    
-    // check volume coverage
-    if (!coll_nosort->empty()) {
-        double mult_flow = 1;
-        // check if not over-extruding
-        if (!params.dont_adjust && params.full_infill() && !params.flow.bridge() && params.fill_exactly) {
-            // compute the path of the nozzle -> extruded volume
-            double extruded_volume = ExtrusionVolume{}.get(*coll_nosort);
-            // compute flow to remove spacing_ratio from the equation
-            // compute real volume to fill
-            double polyline_volume = compute_unscaled_volume_to_fill(surface, params);
-            if (extruded_volume != 0 && polyline_volume != 0)
-                mult_flow = polyline_volume / extruded_volume;
-            // failsafe, it can happen
-            if (mult_flow > 1.3)
-                mult_flow = 1.3;
-            if (mult_flow < 0.8)
-                mult_flow = 0.8;
-            BOOST_LOG_TRIVIAL(debug) << "rectilinear/monotonic Infill (with gapfil) process extrude "
-                                    << extruded_volume << " mm3 for a volume of " << polyline_volume
-                                    << " mm3 : we mult the flow by " << mult_flow;
-#if _DEBUG
-            this->debug_verify_flow_mult = mult_flow;
-#endif
-        }
-        mult_flow *= params.flow_mult;
-        if (mult_flow != 1) {
-            // apply to extrusions
-            ExtrusionModifyFlow{mult_flow}.set(*coll_nosort);
-        }
-    } else {
-#if _DEBUG
-        this->debug_verify_flow_mult = -1;
-#endif
-    }
-
-    // === end ===
-    if (!coll_nosort->empty()) {
-        out.push_back(coll_nosort);
-    } else {
-        delete coll_nosort;
-    }
-
 }
 
 // Lightning infill assumes that the distance between any two sampled points is always

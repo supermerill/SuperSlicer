@@ -1,28 +1,32 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 David Kocík @kocikdav, Lukáš Matěna @lukasmatena, Pavel Mikuš @Godrak, Filip Sykala @Jony01, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Lukáš Hejl @hejllukas, Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GUI_NotificationManager_hpp_
 #define slic3r_GUI_NotificationManager_hpp_
 
-#include "GUI_App.hpp"
-#include "Plater.hpp"
-#include "GLCanvas3D.hpp"
-#include "Event.hpp"
-#include "I18N.hpp"
-#include "Jobs/ProgressIndicator.hpp"
-#include "Downloader.hpp"
-
-#include <libslic3r/ObjectID.hpp>
-#include <libslic3r/Technologies.hpp>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <wx/time.h>
 
-#include <string>
-#include <vector>
-#include <deque>
-#include <unordered_set>
+#include "libslic3r/ObjectID.hpp"
 
+#include "Downloader.hpp"
+#include "Event.hpp"
+#include "GLCanvas3D.hpp"
+#include "GUI_App.hpp"
+#include "I18N.hpp"
+#include "Plater.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -71,6 +75,10 @@ enum class NotificationType
 	ValidateError,
 	// Notification emitted by Print::validate
 	ValidateWarning,
+	// Advisory By object clearance, independent of validation warnings with action links.
+	SequentialClearanceWarning,
+	// Clamped minimum travel height, independent of warnings with action links.
+	LiftMinClampedWarning,
 	// Slicing error produced by BackgroundSlicingProcess::validate() or by the BackgroundSlicingProcess background
 	// thread thowing a SlicingError exception.
 	SlicingError,
@@ -129,7 +137,16 @@ enum class NotificationType
 	// MacOS specific - PS comes forward even when downloader is not allowed
 	URLNotRegistered,
 	// Config file was detected during startup, open wifi config dialog via hypertext
-	WifiConfigFileDetected
+	WifiConfigFileDetected,
+	// Persistent notification offering bulk plugin update and package manager actions.
+	PluginUpdatesAvailable,
+	// Persistent non-interactive state while compatible packages are scheduled.
+	PluginUpdatesProgress,
+	// Terminal result of a bulk plugin update request.
+	PluginUpdatesResult,
+	// Warning or error reported while plugins were loading. Unlike slicing notifications,
+	// it stays until the user closes it.
+	PluginLoadMessage
 };
 
 class NotificationManager
@@ -164,12 +181,22 @@ public:
 	void init() { m_initialized = true; }
 	// Push a prefabricated notification from basic_notifications (see the table at the end of this file).
 	void push_notification(const NotificationType type, int timestamp = 0);
+	// Push a prefabricated notification from basic_notifications (see the table at the end of this file).
+	void push_notification(const NotificationType type, const std::string& text, int timestamp = 0);
 	// Push a NotificationType::CustomNotification with NotificationLevel::RegularNotificationLevel and 10s fade out interval.
 	void push_notification(const std::string& text, int timestamp = 0);
 	// Push a NotificationType::CustomNotification with provided notification level and 10s for RegularNotificationLevel.
 	// ErrorNotificationLevel are never faded out.
     void push_notification(NotificationType type, NotificationLevel level, const std::string& text, const std::string& hypertext = "",
                            std::function<bool(wxEvtHandler*)> callback = std::function<bool(wxEvtHandler*)>(), const std::string& text_after = "", int timestamp = 0);
+	// Display two independent actions on one persistent notification. Existing
+	// single-action notifications keep their current layout and callbacks.
+	void push_notification_with_two_actions(
+		NotificationType type, NotificationLevel level, const std::string &text,
+		const std::string &primary_text, std::function<bool(wxEvtHandler*)> primary_callback,
+		const std::string &secondary_text, std::function<bool(wxEvtHandler*)> secondary_callback,
+		std::function<void()> manual_close_callback = std::function<void()>(),
+		int timestamp = 0);
 	// Pushes basic_notification with delay. See push_delayed_notification_data.
 	void push_delayed_notification(const NotificationType type, std::function<bool(void)> condition_callback, int64_t initial_delay, int64_t delay_interval);
 	// Removes all notifications of type from m_waiting_notifications
@@ -231,6 +258,7 @@ public:
 	// Download App progress
 	void push_download_progress_notification(const std::string& text, std::function<bool()>	cancel_callback);
 	void set_download_progress_percentage(float percentage);
+    void set_download_progress_text(const std::string& updated_text);
 	// Download URL progress notif
 	void push_download_URL_progress_notification(size_t id, const std::string& text, std::function<bool(DownloaderUserAction, int)> user_action_callback);
 	void set_download_URL_progress(size_t id, float percentage);
@@ -297,6 +325,9 @@ private:
 		// Examples in basic_notifications.
         std::function<bool(wxEvtHandler*)> callback;
 		const std::string        text2;
+		const std::string        secondary_hypertext = std::string();
+		std::function<bool(wxEvtHandler*)> secondary_callback;
+		std::function<void()>    manual_close_callback;
 	};
 
 	// Cache of IDs to identify and reuse ImGUI windows.
@@ -336,6 +367,9 @@ private:
 		virtual void           render(GLCanvas3D& canvas, float initial_y, bool move_from_overlay, float overlay_width);
 		// close will dissapear notification on next render
 		virtual void           close() { m_state = EState::ClosePending; wxGetApp().plater()->get_current_canvas3D()->schedule_extra_frame(0);}
+		// Record an explicit close-button action before applying the normal close
+		// transition. Hyperlinks and manager-driven closes call close() directly.
+		void                   close_manually();
 		// data from newer notification of same type
 		void                   update(const NotificationData& n);
 		bool                   is_finished() const { return m_state == EState::ClosePending || m_state == EState::Finished; }
@@ -369,9 +403,10 @@ private:
 			                             const float win_size_x, const float win_size_y,
 			                             const float win_pos_x , const float win_pos_y);
 		virtual void render_hypertext(ImGuiWrapper& imgui,
-			                          const float text_x, const float text_y,
-		                              const std::string text,
-		                              bool more = false);
+		                          const float text_x, const float text_y,
+		                          const std::string text,
+		                              bool more = false,
+		                              bool secondary = false);
 		// Left sign could be error or warning sign
 		virtual void render_left_sign(ImGuiWrapper& imgui);
 		virtual void render_minimize_button(ImGuiWrapper& imgui,
@@ -379,6 +414,7 @@ private:
 		// Hypertext action, returns true if notification should close.
 		// Action is stored in NotificationData::callback as std::function<bool(wxEvtHandler*)>
 		virtual bool on_text_click();
+		virtual bool on_secondary_text_click();
 		// "More" hypertext to show full message
 		virtual void on_more_hypertext_click();
 		// Part of init(), counts horizontal spacing like left indentation 
@@ -416,6 +452,9 @@ private:
 		std::string      m_hypertext;
 		// Aditional text after hypertext - currently not used
 		std::string      m_text2;
+		// Optional second action. It is rendered beside the primary action on a
+		// dedicated line so both targets remain unambiguous at every DPI.
+		std::string      m_secondary_hypertext;
 
 		// inner variables to position notification window, texts and buttons correctly
 
@@ -716,7 +755,8 @@ private:
 		void		render_hypertext(ImGuiWrapper& imgui,
 										const float text_x, const float text_y,
 										const std::string text,
-										bool more = false) override ;
+										bool more = false,
+										bool secondary = false) override ;
 		// Part of init(), counts end lines
 		virtual void count_lines();
 		//virtual void set_next_window_size(ImGuiWrapper& imgui);
@@ -911,7 +951,8 @@ private:
 		NotificationType::ProgressBar, 
 		NotificationType::PrintHostUpload, 
         NotificationType::SimplifySuggestion,
-		NotificationType::URLDownload
+		NotificationType::URLDownload,
+		NotificationType::PluginLoadMessage
 	};
 	//prepared (basic) notifications
 	// non-static so its not loaded too early. If static, the translations wont load correctly.

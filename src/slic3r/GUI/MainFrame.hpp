@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2018 - 2023 Oleksandra Iushchenko @YuSanka, Vojtěch Bubník @bubnikv, David Kocík @kocikdav, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2019 John Drake @foxox
 ///|/
@@ -7,22 +8,34 @@
 ///|/ Copyright (c) 2014 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_MainFrame_hpp_
 #define slic3r_MainFrame_hpp_
 
-#include "libslic3r/PrintConfig.hpp"
+/*
+MainFrame owns the application's main windows and menus. Construction connects
+menu commands to Plater actions; update handlers decide which commands are
+available from current GUI state. The frame requests work from Plater rather
+than running slicing or a file exporter from a menu callback.
 
-#include <wx/frame.h>
-#include <wx/settings.h>
-#include <wx/string.h>
+The application frame owns menus and routes their actions to Plater. Availability
+checks combine current GUI state with cached exporter information.
+*/
+
 #include <wx/filehistory.h>
+#include <wx/string.h>
+
 #ifdef __APPLE__
 #include <wx/taskbar.h>
 #endif // __APPLE__
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
-#include <map>
+#include <vector>
 
 #include "GUI_Utils.hpp"
 #include "Event.hpp"
@@ -33,6 +46,8 @@ class wxProgressDialog;
 
 namespace Slic3r {
 
+class DynamicConfig;
+class DynamicPrintConfig;
 class ProgressStatusBar;
 
 namespace GUI
@@ -110,6 +125,7 @@ class MainFrame : public DPIFrame
     bool can_export_supports() const;
     bool can_export_gcode() const;
     bool can_send_gcode() const;
+	// Check model, pending export, cached exporter suitability and connected drives for the removable export menu action.
 	bool can_export_gcode_sd() const;
 	bool can_eject() const;
     bool can_slice() const;

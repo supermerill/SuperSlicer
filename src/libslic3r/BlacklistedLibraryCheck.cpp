@@ -1,14 +1,16 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2021 David Kocík @kocikdav, Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) 2021 Justin Schuh @jschuh
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "BlacklistedLibraryCheck.hpp"
 
-#include <cstdio>
 #include <boost/nowide/convert.hpp>
 
 #ifdef  WIN32
+#include <windows.h>
 #include <psapi.h>
 # endif //WIN32
 

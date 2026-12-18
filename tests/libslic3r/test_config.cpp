@@ -1,8 +1,10 @@
 #include <catch2/catch.hpp>
 
-#include "libslic3r/Config.hpp"
-#include "libslic3r/PrintConfig.hpp"
-#include "libslic3r/LocalesUtils.hpp"#include "libslic3r/Model.hpp"
+#include "libslic3r/Config/ConfigDef.hpp"
+#include "libslic3r/Config/ConfigSnapshotSerialization.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include <test_data.hpp>
 
@@ -13,6 +15,168 @@
 
 using namespace Slic3r;
 using namespace Slic3r::Test;
+
+namespace {
+
+// A small static configuration proves that the encoder works through the
+// ConfigBase interface and is not coupled to DynamicConfig storage.
+class SerializationStaticConfig final : public StaticConfig
+{
+public:
+    const ConfigDef *def() const override { return nullptr; }
+
+    const ConfigOption *optptr(const t_config_option_key &key) const override
+    {
+        return key == "value" ? &m_value : nullptr;
+    }
+
+    ConfigOption *optptr(const t_config_option_key &key, bool /* create */) override
+    {
+        return key == "value" ? &m_value : nullptr;
+    }
+
+    t_config_option_keys keys() const override { return {"value"}; }
+
+private:
+    ConfigOptionInt m_value{17};
+};
+
+static void add_all_serializable_option_types(DynamicConfig &config);
+static void compare_serialized_configs(const DynamicConfig &expected,
+                                       const DynamicConfig &actual);
+
+// Populate one representative of every type supported by the public codec.
+// Non-default flags verify that record metadata survives the round trip.
+static void add_all_serializable_option_types(DynamicConfig &config)
+{
+    config.set_key_value("float", new ConfigOptionFloat(1.25));
+    config.set_key_value("floats", new ConfigOptionFloats({1.25, -3.5}));
+    config.set_key_value("int", new ConfigOptionInt(-17));
+    config.set_key_value("ints", new ConfigOptionInts({-17, 42}));
+    config.set_key_value("string", new ConfigOptionString("left:\nright;value"));
+
+    ConfigOptionStrings *strings = new ConfigOptionStrings({"first", "second\nline"});
+    strings->set_is_extruder_size(true);
+    strings->set_can_be_disabled();
+    strings->set_enabled(false, 1);
+    strings->flags |= ConfigOption::FCO_PLACEHOLDER_TEMP;
+    config.set_key_value("strings", strings);
+
+    config.set_key_value("percent", new ConfigOptionPercent(35.0));
+    config.set_key_value("percents", new ConfigOptionPercents({20.0, 80.0}));
+    config.set_key_value("float_or_percent", new ConfigOptionFloatOrPercent(55.0, true));
+    config.set_key_value(
+        "floats_or_percents",
+        new ConfigOptionFloatsOrPercents({{2.5, false}, {75.0, true}}));
+    config.set_key_value("point", new ConfigOptionPoint(Vec2d(1.5, 2.5)));
+    config.set_key_value("points", new ConfigOptionPoints({Vec2d(1.0, 2.0), Vec2d(3.0, 4.0)}));
+    config.set_key_value("point3", new ConfigOptionPoint3(Vec3d(1.0, 2.0, 3.0)));
+    config.set_key_value("bool", new ConfigOptionBool(true));
+    config.set_key_value("bools", new ConfigOptionBools({true, false, true}));
+
+    ConfigOptionEnumGeneric *enum_option = new ConfigOptionEnumGeneric(nullptr, 23);
+    enum_option->set_phony(true);
+    config.set_key_value("enum", enum_option);
+
+    config.set_key_value("graph", new ConfigOptionGraph(GraphData()));
+    config.set_key_value("graphs", new ConfigOptionGraphs({GraphData(), GraphData()}));
+}
+
+// Enum labels belong to ConfigDef, so temporary enums are compared by their
+// numeric value. Other options expose a canonical serialized representation.
+static void compare_serialized_configs(const DynamicConfig &expected,
+                                       const DynamicConfig &actual)
+{
+    REQUIRE(actual.keys() == expected.keys());
+    for (const std::string &key : expected.keys()) {
+        const ConfigOption *expected_option = expected.option(key);
+        const ConfigOption *actual_option = actual.option(key);
+        REQUIRE(expected_option != nullptr);
+        REQUIRE(actual_option != nullptr);
+        CHECK(actual_option->type() == expected_option->type());
+        CHECK(actual_option->flags == expected_option->flags);
+        if (expected_option->type() == coEnum)
+            CHECK(actual_option->get_int() == expected_option->get_int());
+        else
+            CHECK(actual_option->serialize() == expected_option->serialize());
+    }
+}
+
+} // namespace
+
+TEST_CASE("SCFG round-trips complete configurations", "[Config][serialization]")
+{
+    DynamicConfig empty;
+    std::string serialized_empty;
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(empty, serialized_empty));
+    CHECK(serialized_empty == "SCFG1\n0\n");
+
+    DynamicConfig restored_empty;
+    REQUIRE(ConfigSnapshotSerialization::deserialize_all(serialized_empty, restored_empty));
+    CHECK(restored_empty.empty());
+
+    DynamicConfig source;
+    add_all_serializable_option_types(source);
+    std::string serialized;
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(source, serialized));
+    CHECK(serialized.rfind("SCFG1\n", 0) == 0);
+
+    DynamicConfig restored;
+    REQUIRE(ConfigSnapshotSerialization::deserialize_all(serialized, restored));
+    compare_serialized_configs(source, restored);
+
+    // The encoder consumes the ConfigBase contract, including static stores.
+    SerializationStaticConfig static_config;
+    std::string serialized_static;
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(static_config, serialized_static));
+    DynamicConfig restored_static;
+    REQUIRE(ConfigSnapshotSerialization::deserialize_all(serialized_static, restored_static));
+    CHECK(restored_static.option<ConfigOptionInt>("value")->value == 17);
+
+    // Map order makes equivalent configurations byte-for-byte identical.
+    DynamicConfig ordered_first;
+    ordered_first.set_key_value("a", new ConfigOptionInt(1));
+    ordered_first.set_key_value("z", new ConfigOptionString("last"));
+    DynamicConfig ordered_second;
+    ordered_second.set_key_value("z", new ConfigOptionString("last"));
+    ordered_second.set_key_value("a", new ConfigOptionInt(1));
+    std::string first_bytes;
+    std::string second_bytes;
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(ordered_first, first_bytes));
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(ordered_second, second_bytes));
+    CHECK(first_bytes == second_bytes);
+}
+
+TEST_CASE("SCFG deserialization replaces atomically", "[Config][serialization]")
+{
+    DynamicConfig incoming;
+    incoming.set_key_value("replacement", new ConfigOptionString("changed"));
+    std::string incoming_serialized;
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(incoming, incoming_serialized));
+
+    DynamicConfig destination;
+    destination.set_key_value("original", new ConfigOptionInt(7));
+    REQUIRE(ConfigSnapshotSerialization::deserialize_all(incoming_serialized, destination));
+    CHECK(destination.keys() == incoming.keys());
+
+    std::string before_failure;
+    REQUIRE(ConfigSnapshotSerialization::serialize_all(destination, before_failure));
+    const std::vector<std::string> invalid_documents = {
+        "SCFG2\n0\n",
+        "SCFG1\n1\n999:8:1:1\na1",
+        "SCFG1\n1\n2:8:4:1\nkey",
+        "SCFG1\n1\n2:8:1:10\nanot-an-int",
+        "SCFG1\n1\n2:4294967295:1:1\na1",
+        "SCFG1\n2\n2:8:1:1\na12:8:1:1\na2",
+        incoming_serialized + "trailing"
+    };
+    for (const std::string &invalid : invalid_documents) {
+        CHECK_FALSE(ConfigSnapshotSerialization::deserialize_all(invalid, destination));
+        std::string after_failure;
+        REQUIRE(ConfigSnapshotSerialization::serialize_all(destination, after_failure));
+        CHECK(after_failure == before_failure);
+    }
+}
 
 TEST_CASE("Dynamic config serialization - tests ConfigBase", "[Config]"){
     DynamicPrintConfig config;
@@ -33,8 +197,8 @@ TEST_CASE("Dynamic config serialization - tests ConfigBase", "[Config]"){
     CHECK(config.opt_serialize("use_relative_e_distances") == "1");
 
     INFO("Serialize enum");
-    config.set_key_value("gcode_flavor", new ConfigOptionEnum<GCodeFlavor>(gcfTeacup));
-    CHECK(config.opt_serialize("gcode_flavor") == "teacup");
+    config.set_key_value("machine_limits_usage", new ConfigOptionEnum<MachineLimitsUsage>(MachineLimitsUsage::TimeEstimateOnly));
+    CHECK(config.opt_serialize("machine_limits_usage") == "time_estimate_only");
 
     INFO("Serialize string");
     config.set_key_value("extrusion_axis", new ConfigOptionString("A"));
@@ -52,46 +216,46 @@ TEST_CASE("Dynamic config serialization - tests ConfigBase", "[Config]"){
     CHECK(config.opt_serialize("extruder_offset") == "10x20,30x45");
     INFO("Deserialize points");
     config.set_deserialize_strict("extruder_offset", "20x10");
-    CHECK(config.option<ConfigOptionPoints>("extruder_offset")->values == std::vector{Vec2d{20, 10}});
+    CHECK(config.option<ConfigOptionPoints>("extruder_offset")->get_values() == std::vector{Vec2d{20, 10}});
 
     INFO("Serialize floats");
     config.set_key_value("nozzle_diameter", new ConfigOptionFloats({0.2, 3}));
     CHECK(config.opt_serialize("nozzle_diameter") == "0.2,3");
     INFO("Deserialize floats");
     config.set_deserialize_strict("nozzle_diameter", "0.1,0.4");
-    CHECK_THAT(config.option<ConfigOptionFloats>("nozzle_diameter")->values, Catch::Matchers::Approx(std::vector{0.1, 0.4}));
+    CHECK_THAT(config.option<ConfigOptionFloats>("nozzle_diameter")->get_values(), Catch::Matchers::Approx(std::vector{0.1, 0.4}));
     INFO("Deserialize floats from one value");
     config.set_deserialize_strict("nozzle_diameter", "3");
-    CHECK_THAT(config.option<ConfigOptionFloats>("nozzle_diameter")->values, Catch::Matchers::Approx(std::vector{3.0}));
+    CHECK_THAT(config.option<ConfigOptionFloats>("nozzle_diameter")->get_values(), Catch::Matchers::Approx(std::vector{3.0}));
 
     INFO("Serialize ints");
     config.set_key_value("temperature", new ConfigOptionInts({180, 210}));
     CHECK(config.opt_serialize("temperature") == "180,210");
     INFO("Deserialize ints");
     config.set_deserialize_strict("temperature", "195,220");
-    CHECK(config.option<ConfigOptionInts>("temperature")->values == std::vector{195,220});
+    CHECK(config.option<ConfigOptionInts>("temperature")->get_values() == std::vector{195,220});
 
     INFO("Serialize bools");
     config.set_key_value("wipe", new ConfigOptionBools({true, false}));
     CHECK(config.opt_serialize("wipe") == "1,0");
     INFO("Deserialize bools");
     config.set_deserialize_strict("wipe", "0,1,1");
-    CHECK(config.option<ConfigOptionBools>("wipe")->values == std::vector<unsigned char>{false, true, true});
+    CHECK(config.option<ConfigOptionBools>("wipe")->get_values() == std::vector<unsigned char>{false, true, true});
 
     INFO("Deserialize bools from empty stirng");
     config.set_deserialize_strict("wipe", "");
-    CHECK(config.option<ConfigOptionBools>("wipe")->values == std::vector<unsigned char>{});
+    CHECK(config.option<ConfigOptionBools>("wipe")->get_values() == std::vector<unsigned char>{});
 
     INFO("Deserialize bools from value");
     config.set_deserialize_strict({{"wipe", 1}});
-    CHECK(config.option<ConfigOptionBools>("wipe")->values == std::vector<unsigned char>{true});
+    CHECK(config.option<ConfigOptionBools>("wipe")->get_values() == std::vector<unsigned char>{true});
 
     INFO("Serialize strings");
     config.set_key_value("post_process", new ConfigOptionStrings({"foo", "bar"}));
     CHECK(config.opt_serialize("post_process") == "foo;bar");
     INFO("Deserialize strings");
     config.set_deserialize_strict("post_process", "bar;baz");
-    CHECK(config.option<ConfigOptionStrings>("post_process")->values == std::vector<std::string>{"bar", "baz"});
+    CHECK(config.option<ConfigOptionStrings>("post_process")->get_values() == std::vector<std::string>{"bar", "baz"});
 }
 
 TEST_CASE("Get keys", "[Config]"){
@@ -139,18 +303,21 @@ TEST_CASE("Config apply dynamic to dynamic", "[Config]") {
     config2.apply(config, true);
 
     CHECK(
-        config2.option<ConfigOptionPoints>("extruder_offset")->values ==
+        config2.option<ConfigOptionPoints>("extruder_offset")->get_values() ==
         std::vector<Vec2d>{{0, 0}, {20, 0}, {0, 20}}
     );
 }
 
 TEST_CASE("Get abs value on percent", "[Config]") {
-    StaticPrintConfig* config = static_cast<GCodeConfig*>(new FullPrintConfig());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
 
-    config->set_deserialize_strict("solid_infill_speed", "60");
-    config->set_deserialize_strict("top_solid_infill_speed", "10%");
-    CHECK(config->get_abs_value("top_solid_infill_speed") == 6);
-    delete config;
+    config.set_deserialize_strict("solid_infill_speed", "60");
+    config.set_deserialize_strict("top_solid_infill_speed", "10%");
+    const ConfigOptionFloatOrPercent *solid_speed = config.option<ConfigOptionFloatOrPercent>("solid_infill_speed");
+    const ConfigOptionFloatOrPercent *top_speed = config.option<ConfigOptionFloatOrPercent>("top_solid_infill_speed");
+    REQUIRE(solid_speed != nullptr);
+    REQUIRE(top_speed != nullptr);
+    CHECK(top_speed->get_effective_value(solid_speed->get_float()) == 6);
 }
 
 TEST_CASE("No interference between DynamicConfig objects", "[Config]") {
@@ -182,12 +349,33 @@ TEST_CASE("Normalize fdm infill extruder", "[Config]") {
     CHECK(config.opt_int("solid_infill_extruder") == 2);
 }
 
-TEST_CASE("Normalize fdm retract layer change", "[Config]") {
+// Model a partial config that sets only spiral_vase, without the options vase mode constrains.
+// Check that normalize_fdm() creates and sets those options to their vase-mode values.
+TEST_CASE("Normalize fdm with only spiral vase enabled", "[Config]") {
     DynamicPrintConfig config;
     config.set("spiral_vase", true, true);
-    config.set_key_value("retract_layer_change", new ConfigOptionBools({true, false}));
     config.normalize_fdm();
-    CHECK(config.option<ConfigOptionBools>("retract_layer_change")->values == std::vector<unsigned char>{0, 0});
+
+    for (const char *key : {"solid_over_perimeters", "support_material_enforce_layers",
+                            "extra_perimeters_below_area", "extra_perimeters_count"}) {
+        CAPTURE(key);
+        REQUIRE(config.has(key));
+        CHECK(config.opt_serialize(key) == "0");
+    }
+    REQUIRE(config.has("perimeter_generator"));
+    CHECK(config.opt_serialize("perimeter_generator") == "classic");
+}
+
+TEST_CASE("Normalize fdm retract layer change", "[Config]") {
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set("spiral_vase", true, true);
+    config.set_key_value("retract_layer_change", new ConfigOptionBools({true, false}));
+    config.set_key_value("filament_retract_layer_change", new ConfigOptionBools({true, false}));
+    config.set_key_value("perimeter_generator", new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Arachne));
+    config.normalize_fdm();
+    CHECK(config.option<ConfigOptionBools>("retract_layer_change")->get_values() == std::vector<unsigned char>{0, 0});
+    INFO("The vase mode forces the classic perimeter generator.");
+    CHECK(config.opt_serialize("perimeter_generator") == "classic");
 }
 
 TEST_CASE("Can read ini with invalid items", "[Config]") {
@@ -240,14 +428,16 @@ TEST_CASE("Config serialization of multiple values", "[Config]"){
     };
 
     for (const SerializationTestData& data : test_data) {
-        config.set_key_value("filament_notes", new ConfigOptionStrings(data.values));
+        ConfigOptionStrings *filament_notes = new ConfigOptionStrings(std::string{});
+        filament_notes->set(data.values);
+        config.set_key_value("filament_notes", filament_notes);
         CHECK(config.opt_serialize("filament_notes") == data.serialized);
 
         config.set_deserialize_strict("filament_notes", "");
-        CHECK(config.option<ConfigOptionStrings>("filament_notes")->values == std::vector<std::string>{});
+        CHECK(config.option<ConfigOptionStrings>("filament_notes")->get_values() == std::vector<std::string>{});
 
         config.set_deserialize_strict("filament_notes", data.serialized);
-        CHECK(config.option<ConfigOptionStrings>("filament_notes")->values == data.values);
+        CHECK(config.option<ConfigOptionStrings>("filament_notes")->get_values() == data.values);
     }
 }
 
@@ -281,13 +471,13 @@ SCENARIO("Config accessor functions perform as expected.", "[Config]") {
         WHEN("A boolean option is set to a boolean value") {
             REQUIRE_NOTHROW(config.set("gcode_comments", true));
             THEN("The underlying value is set correctly.") {
-                REQUIRE(config.opt<ConfigOptionBool>("gcode_comments")->getBool() == true);
+                REQUIRE(config.opt<ConfigOptionBool>("gcode_comments")->get_bool() == true);
             }
         }
         WHEN("A boolean option is set to a string value representing a 0 or 1") {
             CHECK_NOTHROW(config.set_deserialize_strict("gcode_comments", "1"));
             THEN("The underlying value is set correctly.") {
-                REQUIRE(config.opt<ConfigOptionBool>("gcode_comments")->getBool() == true);
+                REQUIRE(config.opt<ConfigOptionBool>("gcode_comments")->get_bool() == true);
             }
         }
         WHEN("A boolean option is set to a string value representing something other than 0 or 1") {
@@ -295,7 +485,7 @@ SCENARIO("Config accessor functions perform as expected.", "[Config]") {
                 REQUIRE_THROWS_AS(config.set("gcode_comments", "Z"), BadOptionTypeException);
             }
             AND_THEN("Value is unchanged.") {
-                REQUIRE(config.opt<ConfigOptionBool>("gcode_comments")->getBool() == false);
+                REQUIRE(config.opt<ConfigOptionBool>("gcode_comments")->get_bool() == false);
             }
         }
         WHEN("A boolean option is set to an int value") {
@@ -321,13 +511,13 @@ SCENARIO("Config accessor functions perform as expected.", "[Config]") {
         WHEN("An floating-point option is set through the integer interface") {
             config.set("perimeter_speed", 10);
             THEN("The underlying value is set correctly.") {
-                REQUIRE(config.opt<ConfigOptionFloat>("perimeter_speed")->getFloat() == 10.0);
+                REQUIRE(config.opt<ConfigOptionFloatOrPercent>("perimeter_speed")->get_float() == 10.0);
             }
         }
         WHEN("A floating-point option is set through the double interface") {
             config.set("perimeter_speed", 5.5);
             THEN("The underlying value is set correctly.") {
-                REQUIRE(config.opt<ConfigOptionFloat>("perimeter_speed")->getFloat() == 5.5);
+                REQUIRE(config.opt<ConfigOptionFloatOrPercent>("perimeter_speed")->get_float() == 5.5);
             }
         }
         WHEN("An integer-based option is set through the double interface") {
@@ -340,7 +530,7 @@ SCENARIO("Config accessor functions perform as expected.", "[Config]") {
                 REQUIRE_THROWS_AS(config.set_deserialize_strict("perimeter_speed", "zzzz"), BadOptionValueException);
             }
             THEN("The value does not change.") {
-                REQUIRE(config.opt<ConfigOptionFloat>("perimeter_speed")->getFloat() == 60.0);
+                REQUIRE(config.opt<ConfigOptionFloatOrPercent>("perimeter_speed")->value == 60.0);
             }
         }
         WHEN("A string option is set through the string interface") {
@@ -450,8 +640,8 @@ SCENARIO("Config ini load/save interface", "[Config]") {
 		std::string path = std::string(TEST_DATA_DIR) + "/test_config/new_from_ini.ini";
 		config.load_from_ini(path, ForwardCompatibilitySubstitutionRule::Disable);
         THEN("Config object contains ini file options.") {
-			REQUIRE(config.option_throw<ConfigOptionStrings>("filament_colour", false)->values.size() == 1);
-			REQUIRE(config.option_throw<ConfigOptionStrings>("filament_colour", false)->values.front() == "#ABCD");
+			REQUIRE(config.option_throw<ConfigOptionStrings>("filament_colour", false)->get_values().size() == 1);
+			REQUIRE(config.option_throw<ConfigOptionStrings>("filament_colour", false)->get_values().front() == "#ABCD");
         }
     }
 }
@@ -461,13 +651,37 @@ SCENARIO("Config parameter conversion from old/related configurations.", "[Confi
         Slic3r::Model model;
         Slic3r::Print print;
         WHEN("Config is intialized with old config item z_steps_per_mm set to 100") {
-            init_print({TestMesh::cube_20x20x20}, print, model, {
-                    { "z_steps_per_mm", 100 }
-                    });
+            t_config_option_key legacy_key = "z_steps_per_mm";
+            std::string legacy_value = "100";
+            PrintConfigDef::handle_legacy_pair(legacy_key, legacy_value);
+            init_print({TestMesh::cube_20x20x20}, print, model, {{legacy_key, legacy_value}});
             THEN("New config item z_step is set to 0.01") {
                 REQUIRE(print.config().z_step == Approx(0.01));
             }
         }
+    }
+}
+
+// Old and Prusa nearest seams take the GUI's Nearest preset costs (80% angle, 100% travel).
+TEST_CASE("Legacy nearest seam converts to the Nearest preset costs", "[Config][parameters]") {
+    for (const std::string legacy : {"near", "nearest"}) {
+        CAPTURE(legacy);
+        std::unordered_map<t_config_option_key, std::pair<t_config_option_key, std::string>> dict{
+            {"seam_position", {"seam_position", legacy}}};
+        PrintConfigDef::handle_legacy_map(dict, false);
+        CHECK(dict.at("seam_position").second == "cost");
+        CHECK(dict.at("seam_angle_cost").second == "80%");
+        CHECK(dict.at("seam_travel_cost").second == "100%");
+    }
+    const DynamicPrintConfig empty;
+    for (const std::string value : {"nearest", "cost"}) {
+        CAPTURE(value);
+        t_config_option_key key = "seam_position";
+        std::string converted = value;
+        const std::map<std::string, std::string> output = PrintConfigDef::from_prusa(key, converted, empty);
+        CHECK(converted == "cost");
+        CHECK(output.at("seam_angle_cost") == "80%");
+        CHECK(output.at("seam_travel_cost") == "100%");
     }
 }
 SCENARIO("DynamicPrintConfig serialization", "[Config]") {
@@ -476,25 +690,30 @@ SCENARIO("DynamicPrintConfig serialization", "[Config]") {
         DynamicPrintConfig cfg;
         cfg.apply(full_print_config, false);
 
-        std::string serialized;
-        try {
+        const std::string serialized = [&cfg]() {
             std::ostringstream ss;
             cereal::BinaryOutputArchive oarchive(ss);
             oarchive(cfg);
-            serialized = ss.str();
-        } catch (const std::runtime_error & /* e */) {
-            // e.what();
-        }
+            return ss.str();
+        }();
 
         THEN("Config object contains ini file options.") {
             DynamicPrintConfig cfg2;
-            try {
+            {
                 std::stringstream ss(serialized);
                 cereal::BinaryInputArchive iarchive(ss);
                 iarchive(cfg2);
-            } catch (const std::runtime_error & /* e */) {
-                // e.what();
             }
+            INFO("Serialized option count: " << cfg.size() << ", restored option count: " << cfg2.size());
+            std::string first_differing_option;
+            for (auto option = cfg.cbegin(); option != cfg.cend(); ++option) {
+                const ConfigOption *restored = cfg2.option(option->first);
+                if (restored == nullptr || *option->second != *restored) {
+                    first_differing_option = option->first;
+                    break;
+                }
+            }
+            INFO("First differing option: " << first_differing_option);
             REQUIRE(cfg == cfg2);
         }
     }

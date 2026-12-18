@@ -2,18 +2,25 @@
 ///|/ Copyright (c) SuperSlicer 2023 Remi Durand @supermerill
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_GCode_PressureEqualizer_hpp_
 #define slic3r_GCode_PressureEqualizer_hpp_
 
-#include "../libslic3r.h"
-#include "../PrintConfig.hpp"
-#include "../ExtrusionRole.hpp"
-
+#include <cassert>
+#include <cmath>
+#include <cstddef>
 #include <queue>
+#include <string>
+#include <vector>
+
+#include "libslic3r/ExtrusionRole.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_def.h"
 
 namespace Slic3r {
 
+class GCodeConfig;
 struct LayerResult;
 
 class GCodeG1Formatter;
@@ -81,7 +88,7 @@ private:
     // Internal data.
     // X,Y,Z,E,F
     float                           m_current_pos[5];
-    size_t                          m_current_extruder;
+    extruder_index_t                m_current_extruder;
     std::vector<std::string>        m_extruder_names;
     GCodeExtrusionRole              m_current_extrusion_role;
     bool                            m_retracted;
@@ -155,7 +162,7 @@ private:
         bool        pos_provided[5];
 
         // Index of the active extruder.
-        size_t      extruder_id;
+        extruder_index_t extruder_id;
         // Extrusion role of this segment.
         GCodeExtrusionRole extrusion_role;
 

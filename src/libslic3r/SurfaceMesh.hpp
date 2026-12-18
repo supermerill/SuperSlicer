@@ -1,20 +1,22 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 Lukáš Matěna @lukasmatena
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #ifndef slic3r_SurfaceMesh_hpp_
 #define slic3r_SurfaceMesh_hpp_
 
-#include <admesh/stl.h>
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <vector>
+
+#include <boost/container/small_vector.hpp>
+
 #include <libslic3r/TriangleMesh.hpp>
 
-#include "boost/container/small_vector.hpp"
-
 namespace Slic3r {
-
-class TriangleMesh;
-
-
 
 enum Face_index : int;
 

@@ -1,31 +1,32 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2023 Oleksandra Iushchenko @YuSanka, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_SearchComboBox_hpp_
 #define slic3r_SearchComboBox_hpp_
 
-#include <vector>
+#include <algorithm>
 #include <map>
-
-#include <boost/nowide/convert.hpp>
-
-#include <wx/panel.h>
-#include <wx/sizer.h>
-#include <wx/listctrl.h>
-
-#include <wx/combo.h>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <wx/checkbox.h>
+#include <wx/combo.h>
 #include <wx/dialog.h>
+#include <wx/listctrl.h>
+#include <wx/panel.h>
+#include <wx/sizer.h>
+
+#include "libslic3r/Config/Preset.hpp"
 
 #include "GUI_Utils.hpp"
-#include "wxExtensions.hpp"
 #include "OptionsGroup.hpp"
-#include "libslic3r/Preset.hpp"
-
 #include "Widgets/CheckBox.hpp"
-
+#include "wxExtensions.hpp"
 class CheckBox;
 
 namespace Slic3r {
@@ -150,6 +151,7 @@ public:
     void check_and_update(  PrinterTechnology pt_in, 
                             ConfigOptionMode tags_in, 
                             std::vector<InputInfo> input_values);
+    // Append owned search text from borrowed script-setting data, preserving verbatim text; allocation failures propagate.
     void append_script_option(const ConfigOptionDef &opt, Preset::Type preset_type, int32_t idx);
     bool search();
     bool search(const std::string& search, bool force = false);

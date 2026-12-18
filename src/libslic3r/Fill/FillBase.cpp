@@ -6,54 +6,95 @@
 ///|/ Copyright (c) Slic3r 2011 - 2014 Alessandro Ranellucci @alranel
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
+#include "FillBase.hpp"
+
 #include <cstdio>
 #include <numeric>
 
-#include "../ClipperUtils.hpp"
-#include "../EdgeGrid.hpp"
-#include "../Geometry.hpp"
-#include "../Geometry/Circle.hpp"
-#include "../Geometry/MedialAxis.hpp"
-#include "../Point.hpp"
-#include "../PrintConfig.hpp"
-#include "../Surface.hpp"
-#include "../ExtrusionEntityCollection.hpp"
-#include "../libslic3r.h"
-
-#include "FillBase.hpp"
-#include "FillConcentric.hpp"
-#include "FillHoneycomb.hpp"
-#include "Fill3DHoneycomb.hpp"
-#include "FillGyroid.hpp"
-#include "FillPlanePath.hpp"
-#include "FillLine.hpp"
-#include "FillRectilinear.hpp"
-#include "FillAdaptive.hpp"
-#include "FillLightning.hpp"
-#include "FillSmooth.hpp"
-#include "FillEnsuring.hpp"
-
 #include <boost/log/trivial.hpp>
+
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/EdgeGrid.hpp"
+#include "libslic3r/ExtrusionEntityVisitors.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/Geometry/Circle.hpp"
+#include "libslic3r/Geometry/MedialAxis.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Surface.hpp"
+
+#include "Fill3DHoneycomb.hpp"
+#include "FillAdaptive.hpp"
+#include "FillConcentric.hpp"
+#include "FillEnsuring.hpp"
+#include "FillHoneycomb.hpp"
+#include "FillLightning.hpp"
+#include "FillLine.hpp"
+#include "FillPlanePath.hpp"
+#include "FillRectilinear.hpp"
+#include "FillSmooth.hpp"
+
+/* Provide the shared surface-fill implementation used by native patterns and
+   their plugin adapters. Pattern-specific fill_surface() creates centerlines;
+   the shared extrusion pass resolves flow, builds owned geometry and applies
+   optional gap fill. The generic-root overload appends produced children to a
+   prepared destination without replacing its identity, permissions or properties.
+   Region options owned by disabled plugins use the documented local fallbacks.
+   Recipes build generic groups, including Arachne, gap-fill and perimeter
+   wrappers. MedialAxis supplies variable-width subtrees; volume correction
+   traverses the stored geometry before the owned result reaches its caller.
+
+       Fill::fill_surface_extrusion(surface, params, root)
+           |-- fill_surface_extrusion(surface, params, pointers)
+           |   `-- fill_surface(): obtain the selected pattern's centerlines
+           `-- append_fill_entities(): reserve, adopt owned nodes, clear pointers
+       fill_surface_extrusion_with_gap_fill()
+           `-- add gap paths after the main surface output
+*/
 
 // #define INFILL_DEBUG_OUTPUT
 
 namespace Slic3r {
 
+namespace {
+
+// Adopt freshly produced pointers after reserving destination storage, then empty the source list.
+void append_fill_entities(ExtrusionEntity &destination, ExtrusionEntitiesPtr &&source);
+
+// Plugin-owned region settings can be absent when their provider is disabled.
+double fill_region_option_effective_value(const PrintRegionConfig *config, const char *key, double fallback);
+
+void append_fill_entities(ExtrusionEntity &destination, ExtrusionEntitiesPtr &&source)
+{
+    ExtrusionEntity::Children &children = destination.children();
+    children.reserve(children.size() + source.size());
+    for (ExtrusionEntity *entity : source)
+        children.emplace_back(entity);
+    source.clear();
+}
+
+double fill_region_option_effective_value(const PrintRegionConfig *config, const char *key, double fallback)
+{
+    const ConfigOption *option = config != nullptr ? config->option(key) : nullptr;
+    return option != nullptr ? option->get_effective_value(fallback) : fallback;
+}
+
+} // namespace
+
 Fill* Fill::new_from_type(const InfillPattern type)
 {
     switch (type) {
     case ipConcentric:          return new FillConcentric();
-    case ipConcentricGapFill:   return new FillConcentricWGapFill();
     case ipHoneycomb:           return new FillHoneycomb();
     case ip3DHoneycomb:         return new Fill3DHoneycomb();
-    case ipGyroid:              return new FillGyroid();
     case ipRectilinear:         return new FillRectilinear();
-    case ipRectilinearWGapFill: return new FillRectilinearWGapFill();
     case ipAlignedRectilinear:  return new FillAlignedRectilinear();
     case ipMonotonic:           return new FillMonotonic();
-    case ipMonotonicLines:      return new FillMonotonicLines();
-    case ipMonotonicWGapFill:   return new FillMonotonicWGapFill();
     case ipScatteredRectilinear:return new FillScatteredRectilinear();
     case ipLine:                return new FillLine();
     case ipGrid:                return new FillGrid();
@@ -64,8 +105,6 @@ Fill* Fill::new_from_type(const InfillPattern type)
     case ipHilbertCurve:        return new FillHilbertCurve();
     case ipOctagramSpiral:      return new FillOctagramSpiral();
     case ipSmooth:              return new FillSmooth();
-    case ipSmoothTriple:        return new FillSmoothTriple();
-    case ipSmoothHilbert:       return new FillSmoothHilbert();
     case ipRectiWithPerimeter:  return new FillWithPerimeter(new FillRectilinear());
     case ipSawtooth:            return new FillRectilinearSawtooth();
     case ipAdaptiveCubic:       return new FillAdaptive::Filler();
@@ -90,7 +129,6 @@ Polylines Fill::fill_surface(const Surface *surface, const FillParams &params) c
     surface->expolygon.assert_valid();
     // Perform offset.
     Slic3r::ExPolygons expp = offset_ex(surface->expolygon, scale_d(0 - 0.5 * this->get_spacing()));
-    ensure_valid(expp);
     // Create the infills for each of the regions.
     Polylines polylines_out;
     for (ExPolygon &expoly : expp) {
@@ -186,11 +224,11 @@ double Fill::compute_unscaled_volume_to_fill(const Surface* surface, const FillP
     if (this->no_overlap_expolygons.empty()) {
         polyline_volume = unscaled(unscaled(surface->area())) * params.flow.height();
     } else {
-        for (const ExPolygon& poly : intersection_ex(ExPolygons{ surface->expolygon }, this->no_overlap_expolygons)) {
+        for (const ExPolygon& poly : intersection_ex(ExPolygons{surface->expolygon}, this->no_overlap_expolygons)) {
             polyline_volume += params.flow.height() * unscaled(unscaled(poly.area()));
-            //note: the no_overlap_expolygons is already at spacing from the centerline of the perimeter.
-            }
+            // note: the no_overlap_expolygons is already at spacing from the centerline of the perimeter.
         }
+    }
     return polyline_volume;
 }
 
@@ -205,8 +243,160 @@ ExtrusionRole Fill::getRoleFromSurfaceType(const FillParams &params, const Surfa
     return params.role;
 }
 
+// for fill_surface_extrusion_with_gap_fill
+void split_polygon_gap_fill(const Surface &surface, const FillParams &params, ExPolygons &solid_infill, ExPolygons &gapfill) {
+
+    // remove areas for gapfill 
+    // factor=0.5 : remove area smaller than a spacing. factor=1 : max spacing for the gapfill (but not the width)
+    //choose between 2 to avoid dotted line  effect.
+    float factor1 = 0.99f;
+    float factor2 = 0.7f;
+    ExPolygons solid_infill_areas1 = offset2_ex(ExPolygons{ surface.expolygon }, -params.flow.scaled_spacing() * factor1, params.flow.scaled_spacing() * factor1);
+    ExPolygons solid_infill_areas2 = offset2_ex(ExPolygons{ surface.expolygon }, -params.flow.scaled_spacing() * factor2, params.flow.scaled_spacing() * factor2);
+    //choose the best one
+    solid_infill = solid_infill_areas1.size() <= solid_infill_areas2.size() + 1 || solid_infill_areas2.empty() ? solid_infill_areas1 : solid_infill_areas2;
+    // get gapfill (offset2 to remove artifacts from solid_infill's expolygon offset2)
+    gapfill = diff_ex(ExPolygons{ surface.expolygon }, solid_infill);
+}
+
+void Fill::fill_surface_extrusion_with_gap_fill(const Surface *surface,
+                                                 const FillParams &params,
+                                                 ExtrusionEntitiesPtr &out) const {
+
+    assert(params.add_gap_fill);
+
+    ExtrusionEntityUPtr coll_nosort = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, false, false, false);
+    ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
+
+    ExPolygons solid_infill_areas, gapfill_areas;
+    // remove areas for gapfill 
+    split_polygon_gap_fill(*surface, params, solid_infill_areas, gapfill_areas);
+    double rec_area = 0;
+    for (ExPolygon &p : solid_infill_areas)rec_area += p.area();
+    double gf_area = 0;
+    for (ExPolygon &p : gapfill_areas) gf_area += p.area();
+    //std::cout << unscaled(unscaled(surface->expolygon.area())) << " = " << unscaled(unscaled(rec_area)) << " + " << unscaled(unscaled(gf_area)) << "\n";
+
+    // solid infill
+    FillParams params_no_gap_fill = params;
+    params_no_gap_fill.add_gap_fill = false;
+    params_no_gap_fill.fill_exactly = false;
+    Surface srf_no_gapfill(*surface, ExPolygon{});
+    for (ExPolygon &expoly_tofill : solid_infill_areas) {
+        srf_no_gapfill.expolygon = expoly_tofill;
+        this->fill_surface_extrusion(&srf_no_gapfill, params_no_gap_fill, *coll_nosort);
+    }
+    ExPolygons unextruded_areas;
+    if (coll_nosort->child_count() != 0) {
+        unextruded_areas = diff_ex(solid_infill_areas, union_safety_offset_ex(coll_nosort->polygons_covered_by_spacing(params.flow.spacing_ratio(), 10)));
+    } else {
+        unextruded_areas = solid_infill_areas;
+    }
+    const int nb_infill = coll_nosort->child_count();
+
+    //gapfill
+    gapfill_areas.insert(gapfill_areas.end(), unextruded_areas.begin(), unextruded_areas.end());
+    gapfill_areas = union_safety_offset_ex(gapfill_areas);
+    ensure_valid(gapfill_areas, params.fill_resolution);
+    assert_valid(gapfill_areas);
+    if (gapfill_areas.size() > 0) {
+        const double minarea = scale_d(fill_region_option_effective_value(params.config, "gap_fill_min_area", params.flow.width())) * double(params.flow.scaled_width());
+        for (int i = 0; i < gapfill_areas.size(); i++) {
+            if (gapfill_areas[i].area() < minarea) {
+                gapfill_areas.erase(gapfill_areas.begin() + i);
+                i--;
+            }
+        }
+        FillParams params2{ params };
+        params2.role = good_role;
+
+        ExtrusionEntitiesPtr gapfill_entities;
+        do_gap_fill(intersection_ex(gapfill_areas, no_overlap_expolygons), params2, gapfill_entities);
+        append_fill_entities(*coll_nosort, std::move(gapfill_entities));
+    }
+    const int nb_gapfill = coll_nosort->child_count() - nb_infill;
+    assert(nb_gapfill <= 1); //do_gap_fill already put evrythgin in a sortable collection
+
+    // disallow sorting between infill & gapfill (gapfill always after infill) but allow sorting inside each category.
+    if (nb_infill == 0 || nb_gapfill == 0) {
+        // repurpose the root as sortable
+        coll_nosort->set_can_sort_reverse(true, true);
+    } else if (nb_infill > 1) {
+        // first extract the gapfill
+        ExtrusionEntityUPtr gapfill = std::move(coll_nosort->children().back());
+        coll_nosort->children().pop_back();
+        // now squash the infill
+        assert(coll_nosort->child_count() == nb_infill);
+        ExtrusionEntityUPtr coll_infill = std::make_unique<ExtrusionEntity>(
+            std::move(coll_nosort->children()), true, true, false);
+        coll_nosort->children().clear();
+        coll_nosort->append_child(std::move(coll_infill));
+        // add the gap fill after the infill
+        coll_nosort->append_child(std::move(gapfill));
+        assert(coll_nosort->child_count() == 2);
+    } else {
+        assert(coll_nosort->child_count() == 2);
+    }
+
+    // check volume coverage
+    if (!coll_nosort->empty()) {
+        //note: the fill_surface_extrusion's extrusions should already be on point.
+        //TODO: change more the flow of the gap fill 
+        double mult_flow = 1;
+        // check if not over-extruding
+        if (!params.dont_adjust && params.full_infill() && !params.flow.bridge() && params.fill_exactly) {
+            // compute the path of the nozzle -> extruded volume
+            ExtrusionVolume compute_volume;
+            if (params.flow.spacing_ratio() != 1) {
+                Flow bigger_flow = Flow::new_from_spacing(params.flow.spacing(), params.flow.nozzle_diameter(), params.flow.height(), 1.f , false);
+                compute_volume.set_flow_mult(bigger_flow.mm3_per_mm() / params.flow.mm3_per_mm());
+            }
+            compute_volume.traverse(*coll_nosort);
+            double extruded_volume = compute_volume.volume;
+            // compute flow to remove spacing_ratio from the equation
+            // compute real volume to fill
+            double polyline_volume = compute_unscaled_volume_to_fill(surface, params);
+            if (extruded_volume != 0 && polyline_volume != 0)
+                mult_flow = polyline_volume / extruded_volume;
+            // failsafe, it can happen
+            if (mult_flow > 1.3)
+                mult_flow = 1.3;
+            if (mult_flow < 0.8)
+                mult_flow = 0.8;
+            BOOST_LOG_TRIVIAL(debug) << "Solid Infill (with gapfill) process extrude "
+                                    << extruded_volume << " mm3 for a volume of " << polyline_volume
+                                    << " mm3 : we mult the flow by " << mult_flow;
+#if _DEBUG
+            this->debug_verify_flow_mult = mult_flow;
+#endif
+            mult_flow *= params.flow_mult;
+            if (mult_flow != 1) {
+                // apply to extrusions
+                ExtrusionModifyFlow{mult_flow}.traverse(*coll_nosort);
+            }
+        }
+    } else {
+#if _DEBUG
+        this->debug_verify_flow_mult = -1;
+#endif
+    }
+
+    // === end ===
+    if (!coll_nosort->empty()) {
+        out.push_back(coll_nosort.get());
+        coll_nosort.release();
+    }
+
+}
+
 void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) const
 {
+
+    if (params.add_gap_fill) {
+        fill_surface_extrusion_with_gap_fill(surface, params, out);
+        return;
+    }
+
     assert(get_spacing() >= 0);
     //add overlap & call fill_surface
     try {
@@ -227,7 +417,7 @@ void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &para
             ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
 
             // to paths
-            ExtrusionEntityCollection* all_new_paths = new ExtrusionEntityCollection();
+            ExtrusionEntityUPtr all_new_paths = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false);
             double extruded_volume = 0;
             for (const ThickPolyline& thick_polyline : thick_polylines) {
                 ExtrusionEntitiesPtr entities = Geometry::thin_variable_width(
@@ -241,7 +431,7 @@ void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &para
                     extruded_volume += entity->total_volume();
                 }
                 //append (move so the pointers are reused, and won't need to be deleted)
-                all_new_paths->append(std::move(entities));
+                append_fill_entities(*all_new_paths, std::move(entities));
             }
             if(params.monotonic)
                 all_new_paths->set_can_sort_reverse(false, false);
@@ -260,14 +450,13 @@ void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &para
             }
             mult_flow *= params.flow_mult;
             if (mult_flow != 1) {
-                ExtrusionModifyFlow(mult_flow).set(*all_new_paths);
+                ExtrusionModifyFlow(mult_flow).traverse(*all_new_paths);
             }
 
             //save into layer
-            if (all_new_paths->entities().size() > 0) {
-                out.push_back(all_new_paths);
-            } else {
-                delete all_new_paths;
+            if (all_new_paths->child_count() > 0) {
+                out.push_back(all_new_paths.get());
+                all_new_paths.release();
             }
 
         } else {
@@ -309,11 +498,8 @@ void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &para
 #endif
 
             // Save into layer.
-            auto* eec = new ExtrusionEntityCollection();
-            /// pass the no_sort attribute to the extrusion path
-            eec->set_can_sort_reverse(!this->no_sort(), !this->no_sort());
-            /// add it into the collection
-            out.push_back(eec);
+            ExtrusionEntityUPtr eec = std::make_unique<ExtrusionEntity>(
+                ExtrusionEntity::Children{}, !this->no_sort(), !this->no_sort(), false);
             //get the role
             ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
             /// push the path
@@ -324,12 +510,21 @@ void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &para
                                                                               (float) params.flow.height()}},
                                             !params.monotonic);
 #ifdef _DEBUGINFO
-            eec->visit(LoopAssertVisitor());
+            LoopAssertVisitor().traverse(*eec);
 #endif
+            out.push_back(eec.get());
+            eec.release();
         }
     } catch (InfillFailedException&) {
     }
 
+}
+
+void Fill::fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntity &out) const
+{
+    ExtrusionEntitiesPtr entities;
+    this->fill_surface_extrusion(surface, params, entities);
+    append_fill_entities(out, std::move(entities));
 }
 
 
@@ -339,8 +534,8 @@ coord_t Fill::_line_spacing_for_density(const FillParams& params) const
     assert(get_spacing() >= 0);
     assert(params.density > 0);
     if(params.max_sparse_infill_spacing > 0)
-        return scale_t(params.max_sparse_infill_spacing / params.density);
-    return scale_t(this->get_spacing() / params.density);
+        return scale_i(params.max_sparse_infill_spacing / params.density);
+    return scale_i(this->get_spacing() / params.density);
 }
 
 //FIXME: add recent improvmeent from perimetergenerator: avoid thick gapfill
@@ -348,15 +543,15 @@ void
 Fill::do_gap_fill(const ExPolygons& gapfill_areas, const FillParams& params, ExtrusionEntitiesPtr& coll_out) const {
 
     ThickPolylines polylines_gapfill;
-    coord_t min = coord_t(0.4 * scale_t(params.flow.nozzle_diameter()) * (1 - INSET_OVERLAP_TOLERANCE));
+    coord_t min = coord_t(0.4 * scale_i(params.flow.nozzle_diameter()) * (1 - INSET_OVERLAP_TOLERANCE));
     coord_t max = 2 * params.flow.scaled_width();
     // note that the infill surface isn't split by these parameters, so if there is a modifier with them, the one shoosent will be random.
     // most of the parameters % are about "periemter width". But infill can be printed with a bigger nozzl,e so it's
     double unscaled_width = params.flow.width();
     // safer to use the current flow for it.
     if (params.config != nullptr) {
-        const coord_t minwidth = scale_t(params.config->gap_fill_min_width.get_abs_value(unscaled_width));
-        const coord_t maxwidth = scale_t(params.config->gap_fill_max_width.get_abs_value(unscaled_width));
+        const coord_t minwidth = scale_i(fill_region_option_effective_value(params.config, "gap_fill_min_width", unscaled_width));
+        const coord_t maxwidth = scale_i(fill_region_option_effective_value(params.config, "gap_fill_max_width", unscaled_width));
         if (minwidth > 0) {
             min = std::max(min, minwidth);
         }
@@ -366,13 +561,13 @@ Fill::do_gap_fill(const ExPolygons& gapfill_areas, const FillParams& params, Ext
     }
     const double minarea = scale_d(scale_d((params.config == nullptr) ?
                                                sqr(unscaled_width) :
-                                               params.config->gap_fill_min_area.get_abs_value(sqr(unscaled_width))));
+                                               fill_region_option_effective_value(params.config, "gap_fill_min_area", sqr(unscaled_width))));
     const coord_t minlength = (params.config == nullptr) ?
         0 :
-        scale_t(params.config->gap_fill_min_length.get_abs_value(unscaled_width));
+        scale_i(fill_region_option_effective_value(params.config, "gap_fill_min_length", unscaled_width));
     const coord_t gapfill_extension = (params.config == nullptr) ?
         0 :
-        scale_t(params.config->gap_fill_extension.get_abs_value(unscaled_width));
+        scale_i(fill_region_option_effective_value(params.config, "gap_fill_extension", unscaled_width));
     // collapse 
     //be sure we don't gapfill where the perimeters are already touching each other (negative spacing).
     min = std::max(min,
@@ -408,7 +603,7 @@ Fill::do_gap_fill(const ExPolygons& gapfill_areas, const FillParams& params, Ext
 
         ExtrusionEntitiesPtr gap_fill_entities =
             Geometry::thin_variable_width(polylines_gapfill, ExtrusionRole::GapFill, params.flow,
-                                          scale_t((params.config == nullptr) ?
+                                          scale_i((params.config == nullptr) ?
                                                       EPSILON :
                                                       params.config->get_computed_value("resolution_internal")),
                                           true);
@@ -421,10 +616,11 @@ Fill::do_gap_fill(const ExPolygons& gapfill_areas, const FillParams& params, Ext
         //}
         //move them into the collection
         if (!gap_fill_entities.empty()) {
-            ExtrusionEntityCollection* coll_gapfill = new ExtrusionEntityCollection();
-            coll_gapfill->set_can_sort_reverse(!this->no_sort(), !this->no_sort());
-            coll_gapfill->append(std::move(gap_fill_entities));
-            coll_out.push_back(coll_gapfill);
+            ExtrusionEntityUPtr coll_gapfill = std::make_unique<ExtrusionEntity>(
+                ExtrusionEntity::Children{}, !this->no_sort(), !this->no_sort(), false);
+            append_fill_entities(*coll_gapfill, std::move(gap_fill_entities));
+            coll_out.push_back(coll_gapfill.get());
+            coll_gapfill.release();
         }
     }
 }
@@ -802,6 +998,66 @@ void connect_infill(const Polylines& infill_ordered, const ExPolygon& boundary, 
 
 }
 
+// Return the segment containing the point reached after clipping a polyline
+// from either end. The segment index always names [idx_segment, idx_segment + 1).
+struct SegmentPoint {
+    size_t idx_segment = std::numeric_limits<size_t>::max();
+    double t;
+    Vec2d  point;
+
+    bool valid() const { return idx_segment != std::numeric_limits<size_t>::max(); }
+};
+
+static inline SegmentPoint clip_start_segment_and_point(const Points& polyline, double distance)
+{
+    assert(polyline.size() >= 2);
+    assert(distance > 0.);
+    SegmentPoint out;
+    if (polyline.size() >= 2) {
+        Vec2d pt_prev = polyline.front().cast<double>();
+        for (size_t i = 1; i < polyline.size(); ++i) {
+            Vec2d pt = polyline[i].cast<double>();
+            Vec2d v = pt - pt_prev;
+            double l = v.norm();
+            if (l > distance) {
+                out.idx_segment = i - 1;
+                out.t = distance / l;
+                out.point = pt_prev + out.t * v;
+                break;
+            }
+            distance -= l;
+            pt_prev = pt;
+        }
+    }
+    return out;
+}
+
+static inline SegmentPoint clip_end_segment_and_point(const Points& polyline, double distance)
+{
+    assert(polyline.size() >= 2);
+    assert(distance > 0.);
+    SegmentPoint out;
+    if (polyline.size() >= 2) {
+        Vec2d pt_next = polyline.back().cast<double>();
+        for (int i = int(polyline.size()) - 2; i >= 0; --i) {
+            Vec2d pt = polyline[i].cast<double>();
+            Vec2d v = pt - pt_next;
+            double l = v.norm();
+            if (l > distance) {
+                out.idx_segment = i;
+                out.t = distance / l;
+                out.point = pt_next + out.t * v;
+                // Store the parameter referenced to the starting point of a segment.
+                out.t = 1. - out.t;
+                break;
+            }
+            distance -= l;
+            pt_next = pt;
+        }
+    }
+    return out;
+}
+
 namespace PrusaSimpleConnect {
 
     struct ContourPointData {
@@ -874,78 +1130,15 @@ namespace PrusaSimpleConnect {
         append(pl1.points, std::move(pl2.points));
     }
 
-    // Return an index of start of a segment and a point of the clipping point at distance from the end of polyline.
-    struct SegmentPoint {
-        // Segment index, defining a line <idx_segment, idx_segment + 1).
-        size_t idx_segment = std::numeric_limits<size_t>::max();
-        // Parameter of point in <0, 1) along the line <idx_segment, idx_segment + 1)
-        double t;
-        Vec2d  point;
-
-        bool valid() const { return idx_segment != std::numeric_limits<size_t>::max(); }
-    };
-
-    static inline SegmentPoint clip_start_segment_and_point(const Points& polyline, double distance)
-    {
-        assert(polyline.size() >= 2);
-        assert(distance > 0.);
-        // Initialized to "invalid".
-        SegmentPoint out;
-        if (polyline.size() >= 2) {
-            Vec2d pt_prev = polyline.front().cast<double>();
-            for (size_t i = 1; i < polyline.size(); ++i) {
-                Vec2d pt = polyline[i].cast<double>();
-                Vec2d v = pt - pt_prev;
-                double l2 = v.squaredNorm();
-                if (l2 > distance* distance) {
-                    out.idx_segment = i;
-                    out.t = distance / sqrt(l2);
-                    out.point = pt_prev + out.t * v;
-                    break;
-                }
-                distance -= sqrt(l2);
-                pt_prev = pt;
-            }
-        }
-        return out;
-    }
-
-    static inline SegmentPoint clip_end_segment_and_point(const Points& polyline, double distance)
-    {
-        assert(polyline.size() >= 2);
-        assert(distance > 0.);
-        // Initialized to "invalid".
-        SegmentPoint out;
-        if (polyline.size() >= 2) {
-            Vec2d pt_next = polyline.back().cast<double>();
-            for (int i = int(polyline.size()) - 2; i >= 0; --i) {
-                Vec2d pt = polyline[i].cast<double>();
-                Vec2d v = pt - pt_next;
-                double l2 = v.squaredNorm();
-                if (l2 > distance* distance) {
-                    out.idx_segment = i;
-                    out.t = distance / sqrt(l2);
-                    out.point = pt_next + out.t * v;
-                    // Store the parameter referenced to the starting point of a segment.
-                    out.t = 1. - out.t;
-                    break;
-                }
-                distance -= sqrt(l2);
-                pt_next = pt;
-            }
-        }
-        return out;
-    }
-
     // Optimized version with the precalculated v1 = p1b - p1a and l1_2 = v1.squaredNorm().
-    // Assumption: l1_2 < EPSILON.
+    // Assumption: l1_2 > EPSILON.
     static inline double segment_point_distance_squared(const Vec2d& p1a, const Vec2d& p1b, const Vec2d& v1, const double l1_2, const Vec2d& p2)
     {
         assert(l1_2 > EPSILON);
         Vec2d  v12 = p2 - p1a;
         double t = v12.dot(v1);
         return (t <= 0.) ? v12.squaredNorm() :
-            (t >= l1_2) ? (p2 - p1a).squaredNorm() :
+            (t >= l1_2) ? (p2 - p1b).squaredNorm() :
             ((t / l1_2) * v1 - v12).squaredNorm();
     }
 
@@ -991,7 +1184,7 @@ namespace PrusaSimpleConnect {
         EdgeGrid::Grid grid;
         grid.set_bbox(boundary_bbox.inflated(distance_colliding * 1.43));
         // Inflate the bounding box by a thick line width.
-        grid.create(boundary, coord_t(clip_distance + scale_(10.)));
+        grid.create(boundary, coord_t(clip_distance + scale_i(10.)));
 
         struct Visitor {
             Visitor(const EdgeGrid::Grid& grid, const std::vector<Points>& boundary, std::vector<std::vector<ContourPointData>>& boundary_data, const double dist2_max) :
@@ -1135,7 +1328,7 @@ namespace PrusaSimpleConnect {
             {
                 EdgeGrid::Grid grid;
                 grid.set_bbox(bbox);
-                grid.create(boundary_src, scale_(10.));
+                grid.create(boundary_src, scale_i(10.));
                 intersection_points.reserve(infill_ordered.size() * 2);
                 for (const Polyline& pl : infill_ordered)
                     for (const Point* pt : { &pl.points.front(), &pl.points.back() }) {
@@ -1662,69 +1855,6 @@ static void take_limited(
     }
 }
 
-// Return an index of start of a segment and a point of the clipping point at distance from the end of polyline.
-struct SegmentPoint {
-    // Segment index, defining a line <idx_segment, idx_segment + 1).
-    size_t idx_segment = std::numeric_limits<size_t>::max();
-    // Parameter of point in <0, 1) along the line <idx_segment, idx_segment + 1)
-    double t;
-    Vec2d  point;
-
-    bool valid() const { return idx_segment != std::numeric_limits<size_t>::max(); }
-};
-
-static inline SegmentPoint clip_start_segment_and_point(const Points& polyline, double distance)
-{
-    assert(polyline.size() >= 2);
-    assert(distance > 0.);
-    // Initialized to "invalid".
-    SegmentPoint out;
-    if (polyline.size() >= 2) {
-        Vec2d pt_prev = polyline.front().cast<double>();
-        for (size_t i = 1; i < polyline.size(); ++i) {
-            Vec2d pt = polyline[i].cast<double>();
-            Vec2d v = pt - pt_prev;
-            double l = v.norm();
-            if (l > distance) {
-                out.idx_segment = i - 1;
-                out.t = distance / l;
-                out.point = pt_prev + out.t * v;
-                break;
-            }
-            distance -= l;
-            pt_prev = pt;
-        }
-    }
-    return out;
-}
-
-static inline SegmentPoint clip_end_segment_and_point(const Points& polyline, double distance)
-{
-    assert(polyline.size() >= 2);
-    assert(distance > 0.);
-    // Initialized to "invalid".
-    SegmentPoint out;
-    if (polyline.size() >= 2) {
-        Vec2d pt_next = polyline.back().cast<double>();
-        for (int i = int(polyline.size()) - 2; i >= 0; --i) {
-            Vec2d pt = polyline[i].cast<double>();
-            Vec2d v = pt - pt_next;
-            double l = v.norm();
-            if (l > distance) {
-                out.idx_segment = i;
-                out.t = distance / l;
-                out.point = pt_next + out.t * v;
-                // Store the parameter referenced to the starting point of a segment.
-                out.t = 1. - out.t;
-                break;
-            }
-            distance -= l;
-            pt_next = pt;
-        }
-    }
-    return out;
-}
-
 // Calculate intersection of a line with a thick segment.
 // Returns Eucledian parameters of the line / thick segment overlap.
 static inline bool line_rounded_thick_segment_collision(
@@ -2017,7 +2147,7 @@ void mark_boundary_segments_touching_infill(
     // Make sure that the the grid is big enough for queries against the thick segment.
 	grid.set_bbox(boundary_bbox.inflated(distance_colliding * 1.43));
 	// Inflate the bounding box by a thick line width.
-	grid.create(boundary, coord_t(std::max(clip_distance, distance_colliding) + scale_(10.)));
+	grid.create(boundary, coord_t(std::max(clip_distance, distance_colliding)) + scale_i(10.));
 
     // Visitor for the EdgeGrid to trim boundary_intersections with existing infill lines.
 	struct Visitor {
@@ -2431,7 +2561,7 @@ BoundaryInfillGraph create_boundary_infill_graph(const Polylines &infill_ordered
         {
             EdgeGrid::Grid grid;
             grid.set_bbox(bbox.inflated(SCALED_EPSILON));
-            grid.create(boundary_src, coord_t(scale_(10.)));
+            grid.create(boundary_src, scale_i(10.));
             intersection_points.reserve(infill_ordered.size() * 2);
             for (const Polyline &pl : infill_ordered)
                 for (const Point *pt : { &pl.points.front(), &pl.points.back() }) {
@@ -2544,11 +2674,11 @@ BoundaryInfillGraph create_boundary_infill_graph(const Polylines &infill_ordered
         // Mark the points and segments of split out.boundary as consumed if they are very close to some of the infill line.
         {
             // @supermerill used 2. * (spacing)
-            const double clip_distance = 1.7 * (spacing);
+            const distf_t clip_distance = 1.7 * (spacing);
             // Allow a bit of overlap. This value must be slightly higher than the overlap of FillAdaptive, otherwise
             // the anchors of the adaptive infill will mask the other side of the perimeter line.
             // (see connect_lines_using_hooks() in FillAdaptive.cpp)
-            const double distance_colliding = 0.8 * (spacing);
+            const distf_t distance_colliding = 0.8 * (spacing);
             mark_boundary_segments_touching_infill(out.boundary, out.boundary_params, boundary_intersection_points, bbox, infill_ordered, clip_distance, distance_colliding);
         }
     }
@@ -2562,8 +2692,8 @@ void connect_infill(Polylines &&infill_ordered, const std::vector<const Polygon*
     assert(params.anchor_length     >= 0.);
     assert(params.anchor_length_max >= 0.01f);
     assert(params.anchor_length_max >= params.anchor_length);
-    const double anchor_length     = scale_(params.anchor_length);
-    const double anchor_length_max = scale_(params.anchor_length_max);
+    const coordf_t anchor_length     = scale_d(params.anchor_length);
+    const coordf_t anchor_length_max = scale_d(params.anchor_length_max);
 
 #if 0
     append(polylines_out, infill_ordered);
@@ -3122,19 +3252,19 @@ static void export_partial_infill_to_svg(const std::string &path, const Boundary
     svg.draw(infill, "blue");
     svg.draw(emitted, "darkblue");
     for (const ContourIntersectionPoint &cp : graph.map_infill_end_point_to_boundary)
-        svg.draw(graph.point(cp), cp.consumed ? "red" : "green", scaled(0.2));
+        svg.draw(graph.point(cp), cp.consumed ? "red" : "green", scale_d(0.2));
     for (const ContourIntersectionPoint &cp : graph.map_infill_end_point_to_boundary) {
         assert(cp.next_trimmed == cp.next_on_contour->prev_trimmed);
         assert(cp.prev_trimmed == cp.prev_on_contour->next_trimmed);
         if (cp.contour_not_taken_length_next > SCALED_EPSILON) {
             Polyline pl { graph.point(cp) };
             take_ccw_limited(pl, graph.boundary[cp.contour_idx], graph.boundary_params[cp.contour_idx], cp.point_idx, cp.next_on_contour->point_idx, cp.contour_not_taken_length_next);
-            svg.draw(pl, cp.could_take_next() ? "lime" : "magenta", scaled(0.1));
+            svg.draw(pl, cp.could_take_next() ? "lime" : "magenta", scale_d(0.1));
         }
         if (cp.contour_not_taken_length_prev > SCALED_EPSILON) {
             Polyline pl { graph.point(cp) };
             take_cw_limited(pl, graph.boundary[cp.contour_idx], graph.boundary_params[cp.contour_idx], cp.point_idx, cp.prev_on_contour->point_idx, cp.contour_not_taken_length_prev);
-            svg.draw(pl, cp.could_take_prev() ? "lime" : "magenta", scaled(0.1));
+            svg.draw(pl, cp.could_take_prev() ? "lime" : "magenta", scale_d(0.1));
         }
     }
 }
@@ -3162,11 +3292,13 @@ static double evaluate_support_arch_cost(const Polyline &pl)
     if (ymin > ymax)
         std::swap(ymin, ymax);
 
-    double dmax = 0;
+    distf_t dmax = 0;
     // Maximum distance in Y axis out of the (ymin, ymax) band and from the (front, back) line.
     Linef line { front.cast<double>(), back.cast<double>() };
-    for (const Point &pt : pl.points)
-        dmax = std::max<double>(std::max(dmax, line_alg::distance_to(line, Vec2d(pt.cast<double>()))), std::max(pt.y() - ymax, ymin - pt.y()));
+    for (const Point &pt : pl.points) {
+        distf_t dist = std::sqrt(line_alg::distance_to_squared(line, Vec2d(pt.cast<double>())));
+        dmax = std::max<distf_t>(std::max(dmax, dist), distf_t(std::max(pt.y() - ymax, ymin - pt.y())));
+    }
     return dmax;
 }
 
@@ -3435,9 +3567,10 @@ void Fill::connect_base_support(Polylines &&infill_ordered, const std::vector<co
 #endif // INFILL_DEBUG_OUTPUT
 
     const std::vector<FakePerimeterConnect::SupportArcCost> arches = FakePerimeterConnect::evaluate_support_arches(infill_ordered, graph, params);
-    static const double cost_low      = line_spacing * 1.3;
-    static const double cost_high     = line_spacing * 2.;
-    static const double cost_veryhigh = line_spacing * 3.;
+    // Thresholds follow this call's spacing; a function-local static would keep the first call's values.
+    const double cost_low      = line_spacing * 1.3;
+    const double cost_high     = line_spacing * 2.;
+    const double cost_veryhigh = line_spacing * 3.;
 
     {
         std::vector<const FakePerimeterConnect::SupportArcCost*> selected;
@@ -3699,95 +3832,91 @@ void Fill::connect_infill(Polylines&& infill_ordered, const ExPolygon& boundary,
 }
 
 
-void
-FillWithPerimeter::fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out) const
-{
-    ExtrusionEntityCollection* eecroot = new ExtrusionEntityCollection();
-    //you don't want to sort the extrusions: big infill first, small second
-    eecroot->set_can_sort_reverse(true, true);
+void FillWithPerimeter::fill_surface_extrusion(const Surface *surface,
+                                               const FillParams &params,
+                                               ExtrusionEntitiesPtr &out) const {
+    ExtrusionEntityUPtr eecroot = std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false);
 
-    //set Fill params
+    // set Fill params
     *infill = *this;
 
     // === extrude perimeter & associated surface at the same time, in the right order ===
-    //generate perimeter:
+    // generate perimeter:
     coord_t offset_for_overlap = scale_d(this->get_spacing() / 2) * ((1 - overlap_ratio) / 2);
-    ExPolygons path_perimeter  = offset2_ex(ExPolygons{surface->expolygon},
-                                            scale_d(-this->get_spacing()) / 2 - offset_for_overlap,
-                                            offset_for_overlap,
-                                            ClipperLib::jtMiter, scale_d(this->get_spacing()) * 10);
-    //fix a bug that can happens when (positive) offsetting with a big miter limit and two island merge. See https://github.com/supermerill/SuperSlicer/issues/609
+    ExPolygons path_perimeter = offset2_ex(ExPolygons{surface->expolygon},
+                                           scale_d(-this->get_spacing()) / 2 - offset_for_overlap, offset_for_overlap,
+                                           ClipperLib::jtMiter, scale_d(this->get_spacing()) * 10);
+    // fix a bug that can happens when (positive) offsetting with a big miter limit and two island merge. See
+    // https://github.com/supermerill/SuperSlicer/issues/609
     path_perimeter = intersection_ex(path_perimeter, offset_ex(surface->expolygon, scale_d(-this->get_spacing() / 2)));
-    ensure_valid(path_perimeter);
-    for (ExPolygon& expolygon : path_perimeter) {
+    for (ExPolygon &expolygon : path_perimeter) {
         expolygon.assert_valid();
 
-        ExtrusionEntityCollection* eec_expoly = path_perimeter.size() == 1 ? eecroot : new ExtrusionEntityCollection();
-        if (path_perimeter.size() > 1) eecroot->append(ExtrusionEntitiesPtr{ eec_expoly });
+        ExtrusionEntity *eec_expoly = eecroot.get();
+        if (path_perimeter.size() > 1)
+            eec_expoly = &eecroot->append_child(std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, true, true, false));
         eec_expoly->set_can_sort_reverse(false, false);
 
-        //create perimeter
+        // create perimeter
         expolygon.contour.make_counter_clockwise();
-        Polylines polylines_peri = { expolygon.contour.split_at_index(0) };
+        Polylines polylines_peri = {expolygon.contour.split_at_index(0)};
         for (Polygon hole : expolygon.holes) {
             hole.make_clockwise();
             polylines_peri.push_back(hole.split_at_index(0));
         }
         if (!polylines_peri.empty()) {
             // Save into layer.
-            ExtrusionEntityCollection* eec_peri = new ExtrusionEntityCollection();
-            /// pass the no_sort attribute to the extrusion path
-            eec_peri->set_can_sort_reverse(!this->no_sort(), !this->no_sort());
-            /// add it into the collection
-            eec_expoly->append(ExtrusionEntitiesPtr{ eec_peri });
-            //get the role
+            ExtrusionEntity *eec_peri = &eec_expoly->append_child(std::make_unique<ExtrusionEntity>(
+                ExtrusionEntity::Children{}, !this->no_sort(), !this->no_sort(), false));
+            // get the role
             ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
             /// push the path
             extrusion_entities_append_paths(*eec_peri, std::move(polylines_peri),
-                                            ExtrusionAttributes{good_role, ExtrusionFlow{params.flow.mm3_per_mm(),
-                                                                                         params.flow.width(),
-                                                                                         params.flow.height()}},
-                                            true);
+                                            ExtrusionAttributes{good_role,
+                                                                ExtrusionFlow{params.flow.mm3_per_mm(),
+                                                                              params.flow.width(),
+                                                                              params.flow.height()}},
+                                            !params.monotonic);
 
             // === extrude infill ===
-            //50% overlap with the new perimeter
-            ExPolygons path_inner = offset2_ex(ExPolygons{ expolygon }, scale_d(-this->get_spacing() * (ratio_fill_inside+0.5)), scale_d(this->get_spacing()/2));
-            ensure_valid(path_inner);
-            for (ExPolygon& expolygon : path_inner) {
+            // 50% overlap with the new perimeter
+            ExPolygons path_inner = offset2_ex(ExPolygons{expolygon},
+                                               scale_d(-this->get_spacing() * (ratio_fill_inside + 0.5)),
+                                               scale_d(this->get_spacing() / 2));
+            for (ExPolygon &expolygon : path_inner) {
                 expolygon.assert_valid();
                 Surface surfInner(*surface, expolygon);
                 Polylines polys_infill = infill->fill_surface(&surfInner, params);
                 if (!polys_infill.empty()) {
                     // Save into layer.
-                    ExtrusionEntityCollection* eec_infill = new ExtrusionEntityCollection();
-                    /// pass the no_sort attribute to the extrusion path
-                    eec_infill->set_can_sort_reverse(!this->no_sort(), !this->no_sort());
-                    /// add it into the collection
-                    eec_expoly->append(ExtrusionEntitiesPtr{ eec_infill });
-                    //get the role
+                    ExtrusionEntity *eec_infill = &eec_expoly->append_child(std::make_unique<ExtrusionEntity>(
+                        ExtrusionEntity::Children{}, !this->no_sort(), !this->no_sort(), false));
+                    // get the role
                     ExtrusionRole good_role = getRoleFromSurfaceType(params, surface);
                     /// push the path
                     extrusion_entities_append_paths(*eec_infill, std::move(polys_infill),
-                                                    ExtrusionAttributes{good_role, ExtrusionFlow{params.flow.mm3_per_mm(),
-                                                                                                 params.flow.width(),
-                                                                                                 params.flow.height()}},
-                                                    true);
+                                                    ExtrusionAttributes{good_role,
+                                                                        ExtrusionFlow{params.flow.mm3_per_mm(),
+                                                                                      params.flow.width(),
+                                                                                      params.flow.height()}},
+                                                    !params.monotonic);
 #ifdef _DEBUGINFO
-                    eec_infill->visit(LoopAssertVisitor());
+                    LoopAssertVisitor().traverse(*eec_infill);
 #endif
                 }
             }
         }
-
     }
-    
+
     // check volume coverage
     if (!eecroot->empty()) {
         double mult_flow = 1;
         // check if not over-extruding
         if (!params.dont_adjust && params.full_infill() && !params.flow.bridge() && params.fill_exactly) {
             // compute the path of the nozzle -> extruded volume
-            double extruded_volume = ExtrusionVolume{}.get(*eecroot);
+            ExtrusionVolume compute_volume;
+            compute_volume.traverse(*eecroot);
+            double extruded_volume = compute_volume.volume;
             // compute flow to remove spacing_ratio from the equation
             // compute real volume to fill
             double polyline_volume = compute_unscaled_volume_to_fill(surface, params);
@@ -3801,21 +3930,26 @@ FillWithPerimeter::fill_surface_extrusion(const Surface* surface, const FillPara
             BOOST_LOG_TRIVIAL(info) << "rectilinear/monotonic Infill (with gapfil) process extrude "
                                     << extruded_volume << " mm3 for a volume of " << polyline_volume
                                     << " mm3 : we mult the flow by " << mult_flow;
+#if _DEBUG
+            this->debug_verify_flow_mult = mult_flow;
+#endif
         }
         mult_flow *= params.flow_mult;
         if (mult_flow != 1) {
             // apply to extrusions
-            ExtrusionModifyFlow{mult_flow}.set(*eecroot);
+            ExtrusionModifyFlow{mult_flow}.traverse(*eecroot);
         }
+    } else {
+#if _DEBUG
+        this->debug_verify_flow_mult = -1;
+#endif
     }
 
     // === end ===
     if (!eecroot->empty()) {
-        out.push_back(eecroot);
-    } else {
-        delete eecroot;
+        out.push_back(eecroot.get());
+        eecroot.release();
     }
-
 }
 
 

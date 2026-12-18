@@ -1,7 +1,12 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2017 - 2022 Lukáš Hejl @hejllukas, Tomáš Mészáros @tamasmeszaros, Vojtěch Král @vojtechkral, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+#ifndef SLIC3R_INT128_HPP
+#define SLIC3R_INT128_HPP
+
 // This is an excerpt of from the Clipper library by Angus Johnson, see the license below,
 // implementing a 64 x 64 -> 128bit multiply, and 128bit addition, subtraction and compare
 // operations, to be used with exact geometric predicates.
@@ -41,8 +46,6 @@
 *                                                                              *
 *******************************************************************************/
 
-#ifndef SLIC3R_INT128_HPP
-#define SLIC3R_INT128_HPP
 // #define SLIC3R_DEBUG
 
 // Make assert active if SLIC3R_DEBUG
@@ -133,6 +136,7 @@ public:
 
 /******************************************** Splitting the 128bit number into two 64bit words *********************************************/
 
+public:
 	Int128(int64_t lo = 0) : m_lo((uint64_t)lo), m_hi((lo < 0) ? -1 : 0) {}
 	Int128(const Int128 &val) : m_lo(val.m_lo), m_hi(val.m_hi) {}
 	Int128(const int64_t& hi, const uint64_t& lo) : m_lo(lo), m_hi(hi) {}

@@ -1,34 +1,41 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2020 - 2022 Vojtěch Bubník @bubnikv, Lukáš Matěna @lukasmatena, Lukáš Hejl @hejllukas
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "../ClipperUtils.hpp"
-#include "../ExPolygon.hpp"
-#include "../Surface.hpp"
-#include "../Geometry.hpp"
-#include "../Layer.hpp"
-#include "../Print.hpp"
-#include "../ShortestPath.hpp"
 
 #include "FillAdaptive.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <numeric>
 
 // for indexed_triangle_set
 #include <admesh/stl.h>
 
-#include <cstdlib>
-#include <cmath>
-#include <algorithm>
-#include <numeric>
-
 // Boost pool: Don't use mutexes to synchronize memory allocation.
 #define BOOST_POOL_NO_MT
-#include <boost/pool/object_pool.hpp>
-
 #include <boost/geometry.hpp>
 #include <boost/geometry/geometries/point.hpp>
 #include <boost/geometry/geometries/segment.hpp>
 #include <boost/geometry/index/rtree.hpp>
+#include <boost/pool/object_pool.hpp>
 
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/PrintRegion.hpp"
+#include "libslic3r/ShortestPath.hpp"
+#include "libslic3r/Surface.hpp"
+
+#ifndef NDEBUG
+#include "libslic3r/PointUtils.hpp"
+#endif
 
 namespace Slic3r {
 namespace FillAdaptive {
@@ -303,9 +310,9 @@ std::pair<double, double> adaptive_fill_line_spacing(const PrintObject &print_ob
     for (size_t region_id = 0; region_id < print_object.num_printing_regions(); ++ region_id) {
         const PrintRegionConfig &config                 = print_object.printing_region(region_id).config();
         bool                     nonempty               = config.fill_density > 0;
-        bool                     has_adaptive_infill    = nonempty && config.fill_pattern.value == ipAdaptiveCubic;
-        bool                     has_support_infill     = nonempty && config.fill_pattern.value == ipSupportCubic;
-        double                   infill_extrusion_width = config.infill_extrusion_width.get_abs_value(max_nozzle_diameter);
+        bool                     has_adaptive_infill    = nonempty && region_infill_pattern(config, "fill_pattern", ipRectilinear) == ipAdaptiveCubic;
+        bool                     has_support_infill     = nonempty && region_infill_pattern(config, "fill_pattern", ipRectilinear) == ipSupportCubic;
+        double                   infill_extrusion_width = config.infill_extrusion_width.get_effective_value(max_nozzle_diameter);
         region_fill_data.push_back(RegionFillData({
             has_adaptive_infill ? Tristate::Maybe : Tristate::No,
             has_support_infill ? Tristate::Maybe : Tristate::No,
@@ -317,12 +324,12 @@ std::pair<double, double> adaptive_fill_line_spacing(const PrintObject &print_ob
 
     if (build_octree) {
         // Compute the average of above parameters over all layers
-        for (const Layer *layer : print_object.layers())
-            for (size_t region_id = 0; region_id < layer->regions().size(); ++ region_id) {
+        for (const Layer &layer : print_object.layers())
+            for (size_t region_id = 0; region_id < layer.region_count(); ++ region_id) {
                 RegionFillData &rd = region_fill_data[region_id];
-                if (rd.has_adaptive_infill == Tristate::Maybe && ! layer->regions()[region_id]->fill_surfaces().empty())
+                if (rd.has_adaptive_infill == Tristate::Maybe && ! layer.region(region_id).fill_surfaces().empty())
                     rd.has_adaptive_infill = Tristate::Yes;
-                if (rd.has_support_infill == Tristate::Maybe && ! layer->regions()[region_id]->fill_surfaces().empty())
+                if (rd.has_support_infill == Tristate::Maybe && ! layer.region(region_id).fill_surfaces().empty())
                     rd.has_support_infill = Tristate::Yes;
             }
 
@@ -808,9 +815,9 @@ static Polylines connect_lines_using_hooks(Polylines &&lines, const ExPolygon &b
     size_t  poly_idx = 0;
 
     // 19% overlap, slightly lower than the allowed overlap in Fill::connect_infill()
-    const float scaled_offset           = float(scale_(spacing) * 0.81);
+    const float scaled_offset           = float(scale_d(spacing) * 0.81);
     // 25% overlap
-    const float scaled_trim_distance    = float(scale_(spacing) * 0.5 * 0.75);
+    const float scaled_trim_distance    = float(scale_d(spacing) * 0.5 * 0.75);
 
     // Keeping the vector of closest points outside the loop, so the vector does not need to be reallocated.
     std::vector<std::pair<rtree_segment_t, size_t>> closest;
@@ -1413,7 +1420,7 @@ void Filler::_fill_surface_single(
     if (params.connection == InfillConnection::icNotConnected || all_polylines_with_hooks.size() <= 1)
         append(polylines_out, chain_polylines(std::move(all_polylines_with_hooks)));
     else
-        connect_infill(std::move(all_polylines_with_hooks), expolygon, polylines_out, scale_t(this->get_spacing()), params);
+        connect_infill(std::move(all_polylines_with_hooks), expolygon, polylines_out, scale_i(this->get_spacing()), params);
 
 #ifdef ADAPTIVE_CUBIC_INFILL_DEBUG_OUTPUT
     {

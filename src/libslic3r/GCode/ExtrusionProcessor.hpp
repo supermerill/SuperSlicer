@@ -1,25 +1,12 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand R?mi @supermerill
 ///|/ Copyright (c) Prusa Research 2022 - 2023 Pavel Mikuš @Godrak, Vojtěch Bubník @bubnikv
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+
 #ifndef slic3r_ExtrusionProcessor_hpp_
 #define slic3r_ExtrusionProcessor_hpp_
-
-#include "../AABBTreeLines.hpp"
-#include "../SupportSpotsGenerator.hpp"
-#include "../libslic3r.h"
-#include "../ExtrusionEntity.hpp"
-#include "../Layer.hpp"
-#include "../Point.hpp"
-#include "../SVG.hpp"
-#include "../BoundingBox.hpp"
-#include "../Polygon.hpp"
-#include "../ClipperUtils.hpp"
-#include "../Flow.hpp"
-#include "../Config.hpp"
-#include "../Line.hpp"
-#include "../Exception.hpp"
-#include "../PrintConfig.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -34,7 +21,37 @@
 #include <utility>
 #include <vector>
 
-namespace Slic3r { namespace ExtrusionProcessor {
+#include "libslic3r/AABBTreeLines.hpp"
+#include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Config/ConfigOption.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/Line.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
+#include "libslic3r/SupportSpotsGenerator.hpp"
+#include "libslic3r/SVG.hpp"
+
+/* Supply point-support estimates and native overhang splitting to geometry and
+   G-code consumers. estimate_points_properties() projects support distances and
+   curvature. calculate_and_split_overhanging_extrusions() returns owned native
+   fragments; its root overload borrows any non-leaf root but still requires
+   native descendants. This is not an arbitrary canonical-tree processor.
+   Inputs remain unchanged. Results preserve the documented geometry, direct
+   fragment properties and queried permissions, not inherited root properties.
+   Use calculate_overhang_speed() with a concrete extruder to resolve limits.
+*/
+
+namespace Slic3r {
+
+class FullPrintConfig;
+class PrintConfig;
+
+namespace ExtrusionProcessor {
 
 struct ExtendedPoint
 {
@@ -83,7 +100,7 @@ std::vector<ExtendedPoint> estimate_points_properties(const POINTS              
     if (input_points.empty())
         return {};
     float boundary_offset = PREV_LAYER_BOUNDARY_OFFSET ? 0.5 * flow_width : 0.0f;
-    auto  maybe_unscale   = [](const P &p) { return SCALED_INPUT ? unscaled(p) : p.template cast<double>(); };
+    auto  maybe_unscale   = [](const P &p) { return SCALED_INPUT ? unscale_p(p) : p.template cast<double>(); };
 
     std::vector<ExtendedPoint> points;
     points.reserve(input_points.size() * (ADD_INTERSECTIONS ? 1.5 : 1));
@@ -252,15 +269,22 @@ std::vector<ExtendedPoint> estimate_points_properties(const POINTS              
 //                                                          const AABBTreeLines::LinesDistancer<Linef>      &unscaled_prev_layer,
 //                                                          const AABBTreeLines::LinesDistancer<CurledLine> &prev_layer_curled_lines);
 
+// Split a borrowed non-leaf root's native Path, Loop, MultiPath and Collection children into an owned Collection.
+// Keep queried ordering permissions, not root properties. Copy direct ExtrusionPath children with Z offsets without splitting.
+// Reject other child types; processing errors propagate.
 ExtrusionEntityCollection calculate_and_split_overhanging_extrusions(
-    const ExtrusionEntityCollection                 *ecc,
+    const ExtrusionEntity                         &ecc,
     const AABBTreeLines::LinesDistancer<Linef>      &unscaled_prev_layer,
     const AABBTreeLines::LinesDistancer<CurledLine> &prev_layer_curled_lines,
-    const double max_width);
+    const double &nzl_diam);
 
-std::pair<float, float> calculate_overhang_speed(const ExtrusionAttributes &attributes,
-                                                 const FullPrintConfig     &config,
-                                                 size_t                     extruder_id);
+std::pair<float, float> calculate_overhang_speed(const ExtrusionPath &path,
+                                                 const FullPrintConfig &config,
+                                                 extruder_index_t extruder_id);
+void apply_overhang_flow(ExtrusionPath &path,
+                         const PrintConfig &print_config,
+                         const LayerRegion &region,
+                         extruder_index_t extruder_id);
 
 }} // namespace Slic3r::ExtrusionProcessor
 

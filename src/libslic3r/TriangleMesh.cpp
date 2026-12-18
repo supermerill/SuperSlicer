@@ -1,3 +1,4 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Oleksandra Iushchenko @YuSanka, Enrico Turri @enricoturri1966, Lukáš Matěna @lukasmatena, Vojtěch Bubník @bubnikv, Tomáš Mészáros @tamasmeszaros, Filip Sykala @Jony01, Lukáš Hejl @hejllukas, Vojtěch Král @vojtechkral
 ///|/ Copyright (c) 2019 Jason Tibbitts @jasontibbitts
 ///|/ Copyright (c) 2019 Sijmen Schoon
@@ -12,43 +13,57 @@
 ///|/ Copyright (c) 2012 - 2013 Mark Hindess
 ///|/
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-#include "Exception.hpp"
 #include "TriangleMesh.hpp"
-#include "TriangleMeshSlicer.hpp"
-#include "MeshSplitImpl.hpp"
-#include "ClipperUtils.hpp"
-#include "Geometry.hpp"
-#include "Geometry/ConvexHull.hpp"
-#include "Point.hpp"
-#include "Execution/ExecutionTBB.hpp"
-#include "Execution/ExecutionSeq.hpp"
-#include "Utils.hpp"
-
-#include <libqhullcpp/Qhull.h>
-#include <libqhullcpp/QhullFacetList.h>
-#include <libqhullcpp/QhullVertexSet.h>
 
 #include <cassert>
 #include <cmath>
 #include <deque>
 #include <queue>
-#include <vector>
-#include <utility>
-#include <algorithm>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/predef/other/endian.h>
 
-#include <oneapi/tbb/concurrent_vector.h>
-
 #include <Eigen/Core>
 #include <Eigen/Dense>
 
+#include <libqhullcpp/Qhull.h>
+#include <libqhullcpp/QhullFacetList.h>
+#include <libqhullcpp/QhullVertexSet.h>
+
+#include <oneapi/tbb/concurrent_vector.h>
+
+#include <algorithm>
+#include "ClipperUtils.hpp"
+#include "Exception.hpp"
+#include "Execution/ExecutionSeq.hpp"
+#include "Execution/ExecutionTBB.hpp"
+#include "Geometry.hpp"
+#include "Geometry/ConvexHull.hpp"
+#include "MeshSplitImpl.hpp"
+#include "Point.hpp"
+#include "TriangleMeshSlicer.hpp"
+#include "Utils.hpp"
+
+/* TriangleMesh owns indexed geometry and its derived statistics. Import repair
+   uses ADMesh on a candidate so failure cannot discard the source. Validation
+   never changes indices, which lets painted volumes retain their face data.
+   Local slicing preparation uses only the degenerate-face helpers, not ADMesh.
+
+       TriangleMesh::repair -> from_facets -> trianglemesh_repair_on_import
+       TriangleMesh::validate -> its_num_degenerate_faces / its_face_neighbors
+       its_remove_degenerate_faces -> face_has_zero_length_edge
+*/
 
 namespace Slic3r {
+
+// Test exact zero-length edges without moving or welding distinct vertices.
+static bool face_has_zero_length_edge(const indexed_triangle_set &its, const Vec3i32 &face);
 
 static void update_bounding_box(const indexed_triangle_set &its, TriangleMeshStats &out)
 {
@@ -210,6 +225,53 @@ void TriangleMesh::from_facets(std::vector<stl_facet> &&facets, bool repair)
 
     stl_generate_shared_vertices(&stl, this->its);
     fill_initial_stats(this->its, this->m_stats);
+    m_stats.repaired_errors = {stl.stats.edges_fixed, stl.stats.degenerate_facets,
+                              stl.stats.facets_removed, stl.stats.facets_reversed,
+                              stl.stats.backwards_edges};
+}
+
+MeshValidationResult TriangleMesh::validate() const
+{
+    MeshValidationResult result;
+    for (const Vec3f &vertex : its.vertices)
+        if (!vertex.allFinite())
+            ++result.invalid_elements;
+    for (const Vec3i32 &face : its.indices)
+        for (int vertex : face)
+            if (vertex < 0 || size_t(vertex) >= its.vertices.size())
+                ++result.invalid_elements;
+    if (result.invalid_elements != 0)
+        return result;
+    result.degenerate_facets = size_t(its_num_degenerate_faces(its));
+    result.open_edges = its_num_open_edges(its);
+    return result;
+}
+
+bool TriangleMesh::repair()
+{
+    const MeshValidationResult validation = validate();
+    if (its.indices.empty() || validation.invalid_elements != 0 ||
+        validation.degenerate_facets == its.indices.size())
+        return false;
+    std::vector<stl_facet> facets;
+    facets.reserve(its.indices.size());
+    for (const Vec3i32 &face : its.indices) {
+        stl_facet facet{};
+        for (int i = 0; i < 3; ++i)
+            facet.vertex[i] = its.vertices[face(i)];
+        facet.normal = (facet.vertex[1] - facet.vertex[0]).cross(facet.vertex[2] - facet.vertex[0]);
+        if (facet.normal.squaredNorm() > 0.f)
+            facet.normal.normalize();
+        facets.push_back(facet);
+    }
+    TriangleMesh candidate;
+    candidate.from_facets(std::move(facets), true);
+    if (candidate.empty() || candidate.validate().invalid_elements != 0)
+        return false;
+    candidate.m_stats.repaired_errors.merge(m_stats.repaired_errors);
+    candidate.m_init_shift = m_init_shift;
+    *this = std::move(candidate);
+    return true;
 }
 
 bool TriangleMesh::ReadSTLFile(const char* input_file, bool repair)
@@ -776,15 +838,15 @@ void its_flip_triangles(indexed_triangle_set &its)
 
 int its_num_degenerate_faces(const indexed_triangle_set &its)
 {
-    return std::count_if(its.indices.begin(), its.indices.end(), [](auto &face) {
-        return face(0) == face(1) || face(0) == face(2) || face(1) == face(2);
+    return std::count_if(its.indices.begin(), its.indices.end(), [&its](const Vec3i32 &face) {
+        return face_has_zero_length_edge(its, face);
     });
 }
 
 int its_remove_degenerate_faces(indexed_triangle_set &its, bool shrink_to_fit)
 {
-    auto it = std::remove_if(its.indices.begin(), its.indices.end(), [](auto &face) {
-        return face(0) == face(1) || face(0) == face(2) || face(1) == face(2);
+    auto it = std::remove_if(its.indices.begin(), its.indices.end(), [&its](const Vec3i32 &face) {
+        return face_has_zero_length_edge(its, face);
     });
 
     int removed = std::distance(it, its.indices.end());
@@ -794,6 +856,24 @@ int its_remove_degenerate_faces(indexed_triangle_set &its, bool shrink_to_fit)
         its.indices.shrink_to_fit();
 
     return removed;
+}
+
+static bool face_has_zero_length_edge(const indexed_triangle_set &its, const Vec3i32 &face)
+{
+    return face(0) == face(1) || face(0) == face(2) || face(1) == face(2) ||
+           its.vertices[face(0)] == its.vertices[face(1)] ||
+           its.vertices[face(0)] == its.vertices[face(2)] ||
+           its.vertices[face(1)] == its.vertices[face(2)];
+}
+
+const indexed_triangle_set &mesh_without_degenerate_faces(
+    const indexed_triangle_set &source, indexed_triangle_set &scratch)
+{
+    if (its_num_degenerate_faces(source) == 0)
+        return source;
+    scratch = source;
+    its_remove_degenerate_faces(scratch, false);
+    return scratch;
 }
 
 int its_compactify_vertices(indexed_triangle_set &its, bool shrink_to_fit)
@@ -887,10 +967,10 @@ void its_collect_mesh_projection_points_above(const indexed_triangle_set &its, c
             if ((p1.z() < z && p2.z() > z) || (p2.z() < z && p1.z() > z)) {
                 // Edge crosses the z plane. Calculate intersection point with the plane.
                 float t = (z - p1.z()) / (p2.z() - p1.z());
-                all_pts.emplace_back(scaled<coord_t>(p1.x() + (p2.x() - p1.x()) * t), scaled<coord_t>(p1.y() + (p2.y() - p1.y()) * t));
+                all_pts.emplace_back(scale_i(p1.x() + (p2.x() - p1.x()) * t), scale_i(p1.y() + (p2.y() - p1.y()) * t));
             }
             if (p2.z() >= z)
-                all_pts.emplace_back(scaled<coord_t>(p2.x()), scaled<coord_t>(p2.y()));
+                all_pts.emplace_back(scale_i(p2.x()), scale_i(p2.y()));
             iprev = iedge;
         }
     }
@@ -922,10 +1002,10 @@ Polygon its_convex_hull_2d_above(const indexed_triangle_set& its, const Transfor
                 if ((p1.z() < z && p2.z() > z) || (p2.z() < z && p1.z() > z)) {
                     // Edge crosses the z plane. Calculate intersection point with the plane.
                     const float t = (z - p1.z()) / (p2.z() - p1.z());
-                    pts.emplace_back(scaled<coord_t>(p1.x() + (p2.x() - p1.x()) * t), scaled<coord_t>(p1.y() + (p2.y() - p1.y()) * t));
+                    pts.emplace_back(scale_i(p1.x() + (p2.x() - p1.x()) * t), scale_i(p1.y() + (p2.y() - p1.y()) * t));
                 }
                 if (p2.z() >= z)
-                    pts.emplace_back(scaled<coord_t>(p2.x()), scaled<coord_t>(p2.y()));
+                    pts.emplace_back(scale_i(p2.x()), scale_i(p2.y()));
                 iprev = iedge;
             }
         }

@@ -1,0 +1,15 @@
+{
+  "format_version": 1,
+  "versions": {
+    "1.0.2": [
+      "Run through the post-slicing pipeline with separate search, grouping and conversion progress.",
+      "Requires a host that dispatches STEP_POST_SLICING through the pipeline runner with the 1.1 payload."
+    ],
+    "1.0.1": [
+      "Declare per-header ABI requirements and generate the package ABI manifest."
+    ],
+    "1.0.0": [
+      "Convert eligible round holes into polygonal holes after slicing."
+    ]
+  }
+}

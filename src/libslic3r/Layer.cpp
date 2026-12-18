@@ -1,3 +1,5 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
+///|/ Copyright (c) superslicer 2019 - 2025 Durand Rémi @supermerill
 ///|/ Copyright (c) Prusa Research 2016 - 2023 Vojtěch Bubník @bubnikv, Pavel Mikuš @Godrak, Lukáš Hejl @hejllukas
 ///|/ Copyright (c) Slic3r 2014 - 2015 Alessandro Ranellucci @alranel
 ///|/ Copyright (c) 2015 Maksim Derbasov @ntfshard
@@ -6,46 +8,349 @@
 ///|/ Copyright (c) Prusa Research 2016 - 2022 Vojtěch Bubník @bubnikv
 ///|/ Copyright (c) Slic3r 2011 - 2016 Alessandro Ranellucci @alranel
 ///|/
-///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer, PrusaSlicer is released under the terms of the AGPLv3 or higher
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+// This file implements the Layer, LayerSliceIsland and LayerRegion-related data
+// of a print layer (slices, islands, regions), and the ApiInternal access
+// writers (LayerAccess, LayerIslandAccess) that the data-tree API and the
+// steps use to modify them.
+// Overlap links borrow islands at neighboring Z levels. Island replacement and
+// auxiliary layer removal detach these links while the local and neighboring islands are alive.
+//
+//   Layer::build_up_down_graph()
+//     |-- expolygons_to_zpaths_shrunk(): prepare the two layers for intersection
+//     `-- connect_layer_slices(): store both directions of each overlap
+//   LayerAccess::set_islands()
+//     `-- Layer::detach_overlap_links(): remove references before replacing islands
+//   Layer::detach_overlap_links()
+//     `-- erase reciprocal entries from neighbors, then clear the local links
 #include "Layer.hpp"
-#include "ClipperZUtils.hpp"
+
+#include <boost/log/trivial.hpp>
+#include <clipper/clipper.hpp>
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+
+#include "Api/internal/LayerAccess.hpp"
+#include "Api/internal/LayerIslandAccess.hpp"
+#include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
+#include "ClipperZUtils.hpp"
+#include "ExtrusionEntity.hpp"
+#include "ExtrusionEntityVisitors.hpp"
+#include "Milling/MillingPostProcess.hpp"
+#include "PerimeterGenerator.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Print.hpp"
+#include "PrintObject.hpp"
+#include "PrintObjectRegion.hpp"
+#include "PrintRegion.hpp"
 #include "ShortestPath.hpp"
+#include "Surface.hpp"
 #include "SVG.hpp"
-#include "BoundingBox.hpp"
-#include "ExtrusionEntity.hpp"
-#include "clipper/clipper.hpp"
-
-#include <boost/log/trivial.hpp>
 
 namespace Slic3r {
+
+ExPolygons &ApiInternal::LayerAccess::slices_mutable(Layer &layer) { return layer.m_lslices; }
+
+void ApiInternal::LayerAccess::set_islands(Layer &layer, ExPolygons &&new_islands) {
+    assert(!layer.m_islands_locked);
+    LayerSliceIslandUPtrs islands;
+    islands.reserve(new_islands.size());
+    for (const ExPolygon &slice : new_islands) {
+        islands.push_back(std::make_unique<LayerSliceIsland>(slice));
+    }
+    // Remove neighbor references before the old islands are destroyed.
+    layer.detach_overlap_links();
+    layer.m_lslices = std::move(new_islands);
+    layer.m_islands = std::move(islands);
+    assert(layer.lslices().size() == layer.m_islands.size());
+}
+
+// Rebuilds the layer slices from the current islands' slices (same order).
+// It only rebuilds the lslices cache: island bounding boxes and links are not recomputed.
+// Precondition: the islands must not be locked (a debug assert checks it).
+// Transactional: the new slices are built in a local vector and moved in at
+// the end, so if an allocation fails the layer slices are unchanged.
+void ApiInternal::LayerAccess::recompute_slices_from_islands(Layer &layer) {
+    assert(!layer.m_islands_locked);
+    ExPolygons slices;
+    slices.reserve(layer.m_islands.size());
+    for (LayerSliceIslandUPtr &island : layer.m_islands) {
+        slices.push_back(island->get_slice());
+    }
+    layer.m_lslices = std::move(slices);
+    assert(layer.lslices().size() == layer.m_islands.size());
+}
+
+void ApiInternal::LayerAccess::init_regions_from_object(Layer &layer)
+{
+    const PrintObject *object = layer.object();
+    assert(object != nullptr);
+
+    layer.m_regions.clear();
+    layer.m_regions.reserve(object->shared_regions()->all_regions.size());
+    for (const PrintRegion *pr : object->shared_regions()->all_regions)
+        layer.m_regions.emplace_back(new LayerRegion(&layer, pr, layer.m_regions.size()));
+}
+
+void ApiInternal::LayerAccess::add_region(Layer &layer, const PrintRegion &region)
+{
+    layer.m_regions.emplace_back(new LayerRegion(&layer, &region, layer.m_regions.size()));
+}
+
+// Sets m_print_z and m_height (scaled layer units) and slice_z (mm, unscaled) to the middle of the layer, under the constraints of the constructor,
+// checked the same way: print_z > 100, height > min_scaled_height (100) and print_z on the layer grid (asserts, no check in Release).
+// Layer::m_id, the links and the content are not touched.
+void ApiInternal::LayerAccess::set_z(Layer &layer, coord_t print_z, coord_t height)
+{
+    assert(print_z > 100);
+    assert(height > min_scaled_height);
+    assert(scale_to_layer_coord(unscaled(print_z)) == print_z);
+    layer.m_print_z = print_z;
+    layer.m_height  = height;
+    layer.slice_z   = unscaled(print_z - height / 2);
+}
+
+// was Layer::make_slices()
+void ApiInternal::LayerAccess::recompute_slices_from_layer_regions(Layer &layer) {
+    ExPolygons slices;
+    if (layer.m_regions.size() == 1) {
+        // If there is a single region, the layer islands are exactly the raw
+        // slices owned by that region. SurfaceCollections may be empty at this
+        // point for plugin-driven slicing steps.
+        slices = layer.m_regions.front()->get_raw_slices();
+    } else {
+        ExPolygons slices_exp;
+        for (LayerRegionUPtr &layerm : layer.m_regions) {
+            for (const ExPolygon &expolygon : layerm->get_raw_slices())
+                expolygon.assert_valid();
+            append(slices_exp, layerm->get_raw_slices());
+        }
+        slices = union_safety_offset_ex(slices_exp);
+    }
+    for (ExPolygon &poly : slices)
+        for (auto &hole : poly.holes)
+            assert(hole.is_clockwise());
+    ensure_valid(slices, std::max(scale_i(layer.object()->print()->config().resolution), SCALED_EPSILON));
+    for (ExPolygon &poly : slices)
+        poly.assert_valid();
+    // lslices are sorted by topological order from outside to inside from the clipper union used above
+#ifdef _DEBUG
+    if (slices.size() > 1) {
+        std::vector<BoundingBox> bboxes;
+        bboxes.emplace_back(slices[0].contour.points);
+        for (size_t check_idx = 1; check_idx < slices.size(); ++check_idx) {
+            assert(bboxes.size() == check_idx);
+            bboxes.emplace_back(slices[check_idx].contour.points);
+            for (size_t bigger_idx = 0; bigger_idx < check_idx; ++bigger_idx) {
+                // higher idx can be inside holes, but not the opposite!
+                if (bboxes[check_idx].contains(bboxes[bigger_idx])) {
+                    assert(!slices[check_idx].contour.contains(slices[bigger_idx].contour.first_point()));
+                }
+            }
+        }
+    }
+#endif
+    ApiInternal::LayerAccess::set_islands(layer, std::move(slices));
+}
+
+ExPolygon &ApiInternal::LayerIslandAccess::slice_mutable(LayerSliceIsland &island)
+{
+    return island.m_slice;
+}
+
+void ApiInternal::LayerIslandAccess::set_infill_areas(LayerSliceIsland &island, ExPolygons &&infill_areas)
+{
+    BoundingBoxes bboxes = get_extents_vector(infill_areas);
+    set_infill_areas(island, std::move(infill_areas), std::move(bboxes));
+}
+
+void ApiInternal::LayerIslandAccess::set_infill_areas(LayerSliceIsland &island, ExPolygons &&infill_areas, BoundingBoxes &&bboxes) noexcept
+{
+    assert(infill_areas.size() == bboxes.size());
+    island.m_infill_areas = std::move(infill_areas);
+    island.m_infill_areas_bboxes = std::move(bboxes);
+}
+
+ExPolygons &ApiInternal::LayerIslandAccess::infill_free_areas_mutable(LayerSliceIsland &island)
+{
+    return island.m_infill_free_areas;
+}
+
+ExPolygons &ApiInternal::LayerIslandAccess::perimeter_slices_mutable(LayerSliceIsland &island)
+{
+    return island.m_perimeter_slices;
+}
+
+ExPolygons &ApiInternal::LayerIslandAccess::support_demand_mutable(LayerSliceIsland &island)
+{
+    return island.m_support_demand;
+}
+
+Layer::Layer(size_t id, PrintObject *object, coord_t height, coord_t print_z, double slice_z, bool /*scaledok*/)
+    : upper_layer(nullptr)
+    , lower_layer(nullptr)
+    , slice_z(slice_z)
+    , m_print_z(print_z)
+    , m_height(height)
+    , m_id(id)
+    , m_object(object) {
+    assert(print_z > 100);
+    assert(height > 100);
+    assert(scale_to_layer_coord(unscaled(print_z)) == print_z);
+}
+
+LayerSliceIsland::LayerSliceIsland(const ExPolygon &slice) {
+    m_slice = slice;
+    m_bbox = get_extents(m_slice);
+}
+
+void LayerSliceIsland::fill_regions(Layer &layer) {
+    assert(!layer.regions().empty());
+    // not sure if the offset is really needed
+    BoundingBox bb_bigger = m_bbox;
+    bb_bigger.offset(SCALED_EPSILON * 10);
+    for (const LayerRegion &lr : layer.regions()) {
+        // intersection
+        for (const ExPolygon &region_expoly : lr.get_raw_slices()) {
+            BoundingBox bb_region = get_extents(region_expoly);
+            if (bb_bigger.overlap(bb_region)) {
+                ExPolygons intersections = intersection_ex(m_slice, region_expoly);
+                if (!intersections.empty()) {
+                    this->m_regions.insert(&lr);
+                }
+            }
+        }
+    }
+    m_layer = &layer;
+}
+
+bool LayerSliceIsland::is_expolygons_from_region(const ExPolygon &expolygon) const {
+    assert(!expolygon.contour.empty());
+    BoundingBox bb_bigger = m_bbox;
+    bb_bigger.offset(scale_i(0.2));
+
+    //quick check
+    if (!bb_bigger.contains(expolygon.contour.points.front())) {
+        return false;
+    }
+
+    // check if not outside of the island's contour
+    BoundingBox bb_expoly(expolygon.contour.points);
+    if (!bb_bigger.contains(bb_expoly)) {
+        return false;
+    }
+
+    ExPolygons intersection = intersection_ex(expolygon, m_slice);
+    if (intersection.empty()) {
+        return false;
+    }
+    ExPolygons difference = diff_ex(expolygon, m_slice);
+    if (difference.empty()) {
+        return true;
+    }
+    // shouldn't happen, but it's possible with precision issues
+    double area_inter = 0;
+    double area_diff = 0;
+    for (ExPolygon &inter : intersection) {
+        area_inter += inter.area();
+    }
+    for (ExPolygon &diff : difference) {
+        area_diff += diff.area();
+    }
+    return area_inter > area_diff;
+}
+
+bool LayerSliceIsland::has_extrusions() const {
+    for (const LayerRegionIsland &region_island : this->regions_islands()) {
+        if (region_island.has_extrusions()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+LayerRegionIsland &LayerSliceIsland::add_region_island(const LayerRegionSetCPtrs &region_set,
+                                                            extruder_index_t extruder_id) {
+    // these region are all inside this islands
+    for (auto regionptr : region_set) {
+        assert(this->regions().find(regionptr) != this->regions().end());
+    }
+    // add it
+    m_extrusions.emplace_back(new LayerRegionIsland(region_set, extruder_id));
+    return *m_extrusions.back();
+}
+
+LayerRegionIsland &LayerSliceIsland::get_or_add_region_island(const LayerRegionSetCPtrs &region_set,
+                                                            extruder_index_t extruder_id) {
+    LayerRegionIsland *region_island = nullptr;
+    for (LayerRegionIsland &ri : this->regions_islands()) {
+        if (ri.regions() == region_set && ri.extruder_id() == extruder_id) {
+            region_island = &ri;
+            break;
+        }
+    }
+    if (region_island == nullptr) {
+        region_island = &this->add_region_island(region_set, extruder_id);
+    }
+    return *region_island;
+}
 
 Layer::~Layer()
 {
     this->lower_layer = this->upper_layer = nullptr;
-    for (LayerRegion *region : m_regions)
-        delete region;
     m_regions.clear();
+}
+
+void Layer::add_regions_to_islands() {
+    assert(!this->m_islands_locked);
+    //  note: regions taht don't intersect with this layer are kept (even if empty) to keep region-index ordering.
+
+    // fill LayerRegion's m_slices
+    for (LayerRegionUPtr &lr : m_regions) {
+#if _DEBUG
+        lr->surfaces_filled = true;
+#endif
+    }
+    // create RegionIsland 
+    assert(!m_islands.empty());
+    for (LayerSliceIslandUPtr &li_ptr : m_islands) {
+        li_ptr->fill_regions(*this);
+    }
+
+    this->m_islands_locked = true;
 }
 
 // Test whether whether there are any slices assigned to this layer.
 bool Layer::empty() const
 {
-    for (const LayerRegion *layerm : m_regions)
-        if (layerm != nullptr && ! layerm->slices().empty())
+    for (const LayerRegionUPtr &layerm : m_regions) {
+        if (layerm != nullptr && !layerm->slices().empty()) {
             // Non empty layer.
             return false;
+        }
+    }
     return true;
 }
 
-LayerRegion* Layer::add_region(const PrintRegion *print_region)
-{
-    m_regions.emplace_back(new LayerRegion(this, print_region));
-    return m_regions.back();
+bool Layer::has_extrusions() const {
+    for (const LayerSliceIsland &layer_island : this->islands()) {
+        if (layer_island.has_extrusions()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Layer::simplify_extrusion_path() {
+    for (LayerSliceIslandUPtr &island_ptr : m_islands)
+        for (LayerRegionIsland &regisland : island_ptr->regions_islands())
+            regisland.simplify_extrusion_entity(*this);
 }
 
 // merge all regions' slices to get islands
@@ -58,14 +363,14 @@ void Layer::make_slices()
             slices = to_expolygons(m_regions.front()->slices().surfaces);
         } else {
             ExPolygons slices_exp;
-            for (LayerRegion *layerm : m_regions) {
+            for (LayerRegionUPtr &layerm : m_regions) {
                 for (const Surface &srf : layerm->slices().surfaces) srf.expolygon.assert_valid();
                 append(slices_exp, to_expolygons(layerm->slices().surfaces));
             }
             slices = union_safety_offset_ex(slices_exp);
         }
         for (ExPolygon &poly : slices) for(auto &hole :poly.holes) assert(hole.is_clockwise());
-        ensure_valid(slices, std::max(scale_t(this->object()->print()->config().resolution), SCALED_EPSILON));
+        ensure_valid(slices, std::max(scale_i(this->object()->print()->config().resolution), SCALED_EPSILON));
         for (ExPolygon &poly : slices) poly.assert_valid();
         // lslices are sorted by topological order from outside to inside from the clipper union used above
 #ifdef _DEBUG
@@ -84,12 +389,13 @@ void Layer::make_slices()
             }
         }
 #endif
-        this->set_lslices() = slices;
+        ApiInternal::LayerAccess::set_islands(*this, std::move(slices));
     }
 
-    this->lslice_indices_sorted_by_print_order = chain_expolygons(this->lslices());
-    assert(this->lslices().size() == this->lslice_indices_sorted_by_print_order.size());
+    //this->lslice_indices_sorted_by_print_order = chain_expolygons(this->lslices());
+    //assert(this->lslices().size() == this->lslice_indices_sorted_by_print_order.size());
 }
+
 
 // used by Layer::build_up_down_graph()
 // Shrink source polygons one by one, so that they will be separated if they were touching
@@ -112,14 +418,14 @@ void Layer::make_slices()
 
     // Top / bottom surfaces must overlap more than 2um to be chained into a Z graph.
     // Also a larger offset will likely be more robust on non-manifold input polygons.
-    static constexpr const float delta = scaled<float>(0.001);
+    static constexpr const float delta = scale_d(0.001);
     // Don't scale the miter limit, it is a factor, not an absolute length!
     co.MiterLimit = 3.;
 // Use the default zero edge merging distance. For this kind of safety offset the accuracy of normal direction is not important.
 //    co.ShortestEdgeLength = delta * ClipperOffsetShortestEdgeFactor;
-//    static constexpr const double accept_area_threshold_ccw = sqr(scaled<double>(0.1 * delta));
+//    static constexpr const double accept_area_threshold_ccw = sqr(scale_d(0.1 * delta));
     // Such a small hole should not survive the shrinkage, it should grow over 
-//    static constexpr const double accept_area_threshold_cw  = sqr(scaled<double>(0.2 * delta));
+//    static constexpr const double accept_area_threshold_cw  = sqr(scale_d(0.2 * delta));
 
     for (const ExPolygon &expoly : expolygons) {
         contours.clear();
@@ -242,7 +548,7 @@ static void connect_layer_slices(
                     // This should not happen. It may only happen if the source contours had just self intersections or intersections with contours at the same layer.
                     // We may safely ignore such cases where the intersection area is meager.
                     double a = ClipperLib_Z::Area(polynode.Contour);
-                    if (a < sqr(scaled<double>(0.001))) {
+                    if (a < sqr(scale_d(0.001))) {
                         // Ignore tiny overlaps. They are not worth resolving.
                     } else {
                         // We should not ignore large cases. Try to resolve the conflict by a majority of references.
@@ -270,43 +576,43 @@ static void connect_layer_slices(
                     assert(assert_intersection_valid(i, j));
                     i -= m_offset_below;
                     j -= m_offset_above;
-                    assert(i >= 0 && i < m_below.lslices_ex.size());
-                    assert(j >= 0 && j < m_above.lslices_ex.size());
+                    assert(i >= 0 && i < m_below.islands().size());
+                    assert(j >= 0 && j < m_above.islands().size());
                     found = true;
                 }
                 if (found) {
-                    assert(i >= 0 && i < m_below.lslices_ex.size());
-                    assert(j >= 0 && j < m_above.lslices_ex.size());
+                    assert(i >= 0 && i < m_below.islands().size());
+                    assert(j >= 0 && j < m_above.islands().size());
                     // Subtract area of holes from the area of outer contour.
                     double area = ClipperLib_Z::Area(polynode.Contour);
                     for (int icontour = 0; icontour < polynode.ChildCount(); ++ icontour)
                         area -= ClipperLib_Z::Area(polynode.Childs[icontour]->Contour);
                     // Store the links and area into the contours.
-                    LayerSlice::Links &links_below = m_below.lslices_ex[i].overlaps_above;
-                    LayerSlice::Links &links_above = m_above.lslices_ex[j].overlaps_below;
-                    LayerSlice::Link key{ j };
-                    auto it_below = std::lower_bound(links_below.begin(), links_below.end(), key, [](auto &l, auto &r){ return l.slice_idx < r.slice_idx; });
-                    if (it_below != links_below.end() && it_below->slice_idx == j) {
+                    std::vector<LayerSliceIsland::Link> &links_below = m_below.island(i).overlaps_above;
+                    std::vector<LayerSliceIsland::Link> &links_above = m_above.island(j).overlaps_below;
+                    auto it_below = std::find_if(links_below.begin(), links_below.end(),
+                        [&] (const LayerSliceIsland::Link& lsi) { return &m_above.islands()[j] == lsi.to; });
+                    if (it_below != links_below.end()/* && it_below->slice_idx == j*/) {
                         it_below->area += area;
                     } else {
-                        key = LayerSlice::Link{i};
-                        auto it_above = std::lower_bound(links_above.begin(), links_above.end(), key, [](auto &l, auto &r){ return l.slice_idx < r.slice_idx; });
-                        if (it_above != links_above.end() && it_above->slice_idx == i) {
+                        auto it_above = std::find_if(links_above.begin(), links_above.end(),
+                            [&] (const LayerSliceIsland::Link& lsi) { return &m_below.islands()[i] == lsi.to; });
+                        if (it_above != links_above.end()/* && it_above->slice_idx == i*/) {
                             it_above->area += area;
                         } else {
                             // Insert into one of the two vectors.
                             bool take_below = false;
-                            if (links_below.size() < LayerSlice::LinksStaticSize)
+                            if (links_below.size() < /*LayerSlice::LinksStaticSize*/4)
                                 take_below = false;
-                            else if (links_above.size() >= LayerSlice::LinksStaticSize) {
+                            else if (links_above.size() >= /*LayerSlice::LinksStaticSize*/ 4) {
                                 size_t shift_below = links_below.end() - it_below;
                                 size_t shift_above = links_above.end() - it_above;
                                 take_below = shift_below < shift_above;
                             }
                             if (take_below)
-                                links_below.insert(it_below, { j, float(area) });
+                                links_below.insert(it_below, { &m_above.island(j), float(area) });
                             else
-                                links_above.insert(it_above, { i, float(area) });
+                                links_above.insert(it_above, { &m_below.island(i), float(area) });
                         }
                     }
                 }
@@ -457,8 +763,8 @@ static void connect_layer_slices(
             if (! other_has_duplicates) {
                 // The contour below is likely completely inside another contour above. Look-it up in the island above.
                 Point pt(polynode.Contour.front().x(), polynode.Contour.front().y());
-                for (int i = int(other_layer.lslices_ex.size()) - 1; i >= 0; -- i)
-                    if (other_layer.lslices_ex[i].bbox.contains(pt) && other_layer.lslices()[i].contains(pt))
+                for (int i = int(other_layer.islands().size()) - 1; i >= 0; -- i)
+                    if (other_layer.islands()[i].get_bounding_box().contains(pt) && other_layer.lslices()[i].contains(pt))
                         return i;
                 // The following shall not happen now as the source expolygons are being shrunk a bit before intersecting,
                 // thus each point of each intersection polygon should fit completely inside one of the original (unshrunk) expolygons.
@@ -478,8 +784,8 @@ static void connect_layer_slices(
             BoundingBox contour_aabb{contour_poly.front().points};
             int32_t i_largest = -1;
             double  a_largest = 0;
-            for (int i = int(other_layer.lslices_ex.size()) - 1; i >= 0; -- i)
-                if (contour_aabb.overlap(other_layer.lslices_ex[i].bbox))
+            for (int i = int(other_layer.islands().size()) - 1; i >= 0; -- i)
+                if (contour_aabb.overlap(other_layer.islands()[i].get_bounding_box()))
                     // it is potentially slow, but should be executed rarely
                     if (Polygons overlap = intersection(contour_poly, other_layer.lslices()[i]); ! overlap.empty()) {
                         if (other_has_duplicates) {
@@ -518,34 +824,38 @@ static void connect_layer_slices(
 
 #ifndef NDEBUG
     // Verify that only one directional link is stored: either from bottom slice up or from upper slice down.
-    for (int32_t islice = 0; islice < below.lslices_ex.size(); ++ islice) {
-        LayerSlice::Links &links1 = below.lslices_ex[islice].overlaps_above;
-        for (LayerSlice::Link &link1 : links1) {
-            LayerSlice::Links &links2 = above.lslices_ex[link1.slice_idx].overlaps_below;
-            assert(! std::binary_search(links2.begin(), links2.end(), link1, [](auto &l, auto &r){ return l.slice_idx < r.slice_idx; }));
+    for (int32_t islice = 0; islice < below.islands().size(); ++ islice) {
+        std::vector<LayerSliceIsland::Link> &links1 = below.island(islice).overlaps_above;
+        for (LayerSliceIsland::Link &link1 : links1) {
+            std::vector<LayerSliceIsland::Link> &links2 = link1.to->overlaps_below;
+            assert(! std::binary_search(links2.begin(), links2.end(), link1, [](auto &l, auto &r){ return uint64_t(l.to) < uint64_t(r.to); }));
         }
     }
-    for (int32_t islice = 0; islice < above.lslices_ex.size(); ++ islice) {
-        LayerSlice::Links &links1 = above.lslices_ex[islice].overlaps_below;
-        for (LayerSlice::Link &link1 : links1) {
-            LayerSlice::Links &links2 = below.lslices_ex[link1.slice_idx].overlaps_above;
-            assert(! std::binary_search(links2.begin(), links2.end(), link1, [](auto &l, auto &r){ return l.slice_idx < r.slice_idx; }));
+    for (int32_t islice = 0; islice < above.islands().size(); ++ islice) {
+        std::vector<LayerSliceIsland::Link> &links1 = above.island(islice).overlaps_below;
+        for (LayerSliceIsland::Link &link1 : links1) {
+            std::vector<LayerSliceIsland::Link> &links2 = link1.to->overlaps_above;
+            assert(! std::binary_search(links2.begin(), links2.end(), link1, [](auto &l, auto &r){ return uint64_t(l.to) < uint64_t(r.to); }));
         }
     }
 #endif // NDEBUG
 
     // Scatter the links, but don't sort them yet.
-    for (int32_t islice = 0; islice < int32_t(below.lslices_ex.size()); ++ islice)
-        for (LayerSlice::Link &link : below.lslices_ex[islice].overlaps_above)
-            above.lslices_ex[link.slice_idx].overlaps_below.push_back({ islice, link.area });
-    for (int32_t islice = 0; islice < int32_t(above.lslices_ex.size()); ++ islice)
-        for (LayerSlice::Link &link : above.lslices_ex[islice].overlaps_below)
-            below.lslices_ex[link.slice_idx].overlaps_above.push_back({ islice, link.area });
+    for (int32_t islice = 0; islice < int32_t(below.islands().size()); ++ islice)
+        for (LayerSliceIsland::Link &link : below.island(islice).overlaps_above)
+            link.to->overlaps_below.push_back({ &below.island(islice), link.area });
+    for (int32_t islice = 0; islice < int32_t(above.islands().size()); ++ islice)
+        for (LayerSliceIsland::Link &link : above.island(islice).overlaps_below)
+            link.to->overlaps_above.push_back({ &above.island(islice), link.area });
     // Sort the links.
-    for (LayerSlice &lslice : below.lslices_ex)
-        std::sort(lslice.overlaps_above.begin(), lslice.overlaps_above.end(), [](const LayerSlice::Link &l, const LayerSlice::Link &r){ return l.slice_idx < r.slice_idx; });
-    for (LayerSlice &lslice : above.lslices_ex)
-        std::sort(lslice.overlaps_below.begin(), lslice.overlaps_below.end(), [](const LayerSlice::Link &l, const LayerSlice::Link &r){ return l.slice_idx < r.slice_idx; });
+    for (size_t i = 0; i < below.islands().size(); ++i) {
+        LayerSliceIsland &lslice = below.island(i);
+        std::sort(lslice.overlaps_above.begin(), lslice.overlaps_above.end(), [](const LayerSliceIsland::Link &l, const LayerSliceIsland::Link &r){ return uint64_t(l.to) < uint64_t(r.to); });
+    }
+    for (size_t i = 0; i < above.islands().size(); ++i) {
+        LayerSliceIsland &lslice = above.island(i);
+        std::sort(lslice.overlaps_below.begin(), lslice.overlaps_below.end(), [](const LayerSliceIsland::Link &l, const LayerSliceIsland::Link &r){ return uint64_t(l.to) < uint64_t(r.to); });
+    }
 }
 
 void Layer::build_up_down_graph(Layer& below, Layer& above)
@@ -574,60 +884,32 @@ void Layer::build_up_down_graph(Layer& below, Layer& above)
         );
 }
 
-static inline bool layer_needs_raw_backup(const Layer *layer)
+void Layer::detach_overlap_links() noexcept
 {
-    return true;
-    // return ! (layer->regions().size() == 1 && (layer->id() >= layer->object()->config().first_layer_size_compensation_layers.value || layer->object()->config().first_layer_size_compensation.value == 0));
-}
-
-void Layer::backup_untyped_slices()
-{
-    if (layer_needs_raw_backup(this)) {
-        for (LayerRegion *layerm : m_regions)
-            layerm->m_raw_slices = to_expolygons(layerm->slices().surfaces);
-    } else {
-        assert(m_regions.size() == 1);
-        m_regions.front()->m_raw_slices.clear();
+    for (LayerSliceIsland &island : islands()) {
+        const auto remove_reciprocal = [&island](std::vector<LayerSliceIsland::Link> &links) {
+            links.erase(std::remove_if(links.begin(), links.end(), [&island](const LayerSliceIsland::Link &link) {
+                return link.to == &island;
+            }), links.end());
+        };
+        for (const LayerSliceIsland::Link &link : island.overlaps_below)
+            if (link.to != nullptr)
+                remove_reciprocal(link.to->overlaps_above);
+        for (const LayerSliceIsland::Link &link : island.overlaps_above)
+            if (link.to != nullptr)
+                remove_reciprocal(link.to->overlaps_below);
+        island.overlaps_below.clear();
+        island.overlaps_above.clear();
     }
 }
 
-void Layer::restore_untyped_slices()
-{
-    if (layer_needs_raw_backup(this)) {
-        for (LayerRegion *layerm : m_regions) {
-            layerm->m_slices.set(layerm->m_raw_slices, stPosInternal | stDensSparse);
-            for(auto &srf : layerm->m_slices) srf.expolygon.assert_valid();
-        }
-    } else {
-        assert(m_regions.size() == 1);
-        m_regions.front()->m_slices.set(this->lslices(), stPosInternal | stDensSparse);
-        for(auto &srf :  m_regions.front()->m_slices) srf.expolygon.assert_valid();
+void Layer::restore_untyped_slices() {
+    for (LayerRegionUPtr &layerm : m_regions) {
+        layerm->clear();
+        layerm->m_slices.set(layerm->get_raw_slices(), stPosInternal | stDensSparse);
+        for (auto &srf : layerm->m_slices)
+            srf.expolygon.assert_valid();
     }
-}
-
-// Similar to Layer::restore_untyped_slices()
-// To improve robustness of detect_surfaces_type() when reslicing (working with typed slices), see GH issue #7442.
-// Only resetting layerm->slices if Slice::extra_perimeters is always zero or it will not be used anymore
-// after the perimeter generator.
-// there is now much more things used by prepare_infill, i'm not confident on this optimisation.
-void Layer::restore_untyped_slices_no_extra_perimeters()
-{
-    restore_untyped_slices();
-    for (LayerRegion *lr : m_regions) {
-        lr->set_fill_surfaces().clear();
-    }
-
-//    if (layer_needs_raw_backup(this)) {
-//        for (LayerRegion *layerm : m_regions)
-//        	if (! layerm->region().config().extra_perimeters.value)
-//            	layerm->m_slices.set(layerm->m_raw_slices, stPosInternal | stDensSparse);
-//    } else {
-//    	assert(m_regions.size() == 1);
-//    	LayerRegion *layerm = m_regions.front();
-//    	// This optimization is correct, as extra_perimeters are only reused by prepare_infill() with multi-regions.
-//        //if (! layerm->region().config().extra_perimeters.value)
-//        	layerm->m_slices.set(this->lslices(), stPosInternal | stDensSparse);
-//    }
 }
 
 ExPolygons Layer::merged(coordf_t offset_scaled) const
@@ -640,28 +922,142 @@ ExPolygons Layer::merged(coordf_t offset_scaled) const
         offset_scaled2 = float(- SCALED_EPSILON);
     }
     ExPolygons expolygons;
-    for (LayerRegion *layerm : m_regions) {
-        const PrintRegionConfig &config = layerm->region().config();
-        // Our users learned to bend Slic3r to produce empty volumes to act as subtracters. Only add the region if it is non-empty.
+	for (const LayerRegionUPtr &layerm : m_regions) {
+		const PrintRegionConfig &config = layerm->region().config();
+		// Our users learned to bend Slic3r to produce empty volumes to act as subtracters. Only add the region if it is non-empty.
         if (config.bottom_solid_layers > 0 || config.top_solid_layers > 0 || config.fill_density > 0. ||
             config.perimeters > 0 || (config.solid_infill_every_layers.value > 0 && config.fill_density.value > 0)) {
             append(expolygons, offset_ex(layerm->slices().surfaces, offset_scaled));
-        }
+	}
     }
     expolygons = union_ex(expolygons);
-    if (offset_scaled2 != 0.f)
+	if (offset_scaled2 != 0.f)
         expolygons = offset_ex(expolygons, offset_scaled2);
-
-    // with +- offset, you can have dupicated points. ensure_valid will remove them.
-    ensure_valid(expolygons);
     return expolygons;
+}
+
+// Compare one option of two region configs. A plugin-owned option that is absent
+// on both sides compares equal; present on one side only compares unequal.
+static bool region_config_option_equal(const PrintRegionConfig &lhs, const PrintRegionConfig &rhs, const char *key)
+{
+    const ConfigOption *lhs_option = lhs.option(key);
+    const ConfigOption *rhs_option = rhs.option(key);
+    return lhs_option == nullptr || rhs_option == nullptr ?
+        lhs_option == rhs_option : *lhs_option == *rhs_option;
+}
+
+// Whether one optional region option reads as false; an absent plugin-owned
+// option counts as disabled.
+static bool region_config_option_false(const PrintRegionConfig &config, const char *key)
+{
+    const ConfigOption *option = config.option(key);
+    return option == nullptr || !option->get_bool();
+}
+
+bool config_compatible_for_perimeter(const PrintRegionConfig &config, const PrintRegionConfig &other_config, bool is_first_layer) {
+    if (config.perimeter_extruder             == other_config.perimeter_extruder
+        && config.perimeters                  == other_config.perimeters
+        && region_config_option_equal(config, other_config, "external_perimeter_acceleration")
+        && config.external_perimeter_extrusion_width == other_config.external_perimeter_extrusion_width
+        && config.external_perimeter_extrusion_spacing == other_config.external_perimeter_extrusion_spacing
+        && config.external_perimeter_extrusion_change_odd_layers == other_config.external_perimeter_extrusion_change_odd_layers
+        && config.external_perimeter_overlap == other_config.external_perimeter_overlap
+        && region_config_option_equal(config, other_config, "external_perimeter_speed") // it os mandatory? can't this be set at gcode.cpp?
+        && config.external_perimeters_first == other_config.external_perimeters_first
+        && config.external_perimeters_first_force == other_config.external_perimeters_first_force
+        && config.external_perimeters_hole  == other_config.external_perimeters_hole
+        && config.external_perimeters_nothole == other_config.external_perimeters_nothole
+        && config.seam_notch_all            == other_config.seam_notch_all
+        && config.seam_notch_angle          == other_config.seam_notch_angle
+        && config.seam_notch_inner          == other_config.seam_notch_inner
+        && config.seam_notch_outer          == other_config.seam_notch_outer
+        //&& config.extra_perimeters_below_area == other_config.extra_perimeters_below_area // can be used in modifiers
+        //&& config.extra_perimeters_odd_layers == other_config.extra_perimeters_odd_layers // can be used in modifiers
+        //&& config.extra_perimeters_on_overhangs == other_config.extra_perimeters_on_overhangs // can be used in modifiers
+        //&& config.gap_fill_enabled          == other_config.gap_fill_enabled
+        && ((region_config_option_equal(config, other_config, "gap_fill_speed")) || (region_config_option_false(config, "gap_fill_enabled") && region_config_option_false(other_config, "gap_fill_enabled")))
+        && region_config_option_equal(config, other_config, "gap_fill_acceleration")
+        && region_config_option_equal(config, other_config, "gap_fill_last")
+        && config.gap_fill_flow_match_perimeter == other_config.gap_fill_flow_match_perimeter
+        && region_config_option_equal(config, other_config, "gap_fill_extension")
+        && region_config_option_equal(config, other_config, "gap_fill_max_width")
+        && region_config_option_equal(config, other_config, "gap_fill_min_area")
+        && region_config_option_equal(config, other_config, "gap_fill_min_length")
+        && region_config_option_equal(config, other_config, "gap_fill_min_width")
+        // && config.gap_fill_no_overhang         == other_config.gap_fill_no_overhang
+        && region_config_option_equal(config, other_config, "gap_fill_overlap")
+        && config.gap_fill_perimeter          == other_config.gap_fill_perimeter
+        && config.infill_dense              == other_config.infill_dense
+        && config.infill_dense_algo         == other_config.infill_dense_algo
+        && config.infill_overlap            == other_config.infill_overlap
+        && config.no_perimeter_unsupported_algo == other_config.no_perimeter_unsupported_algo
+        //&& config.min_width_top_surface == other_config.min_width_top_surface // can be used in modifiers with only_one_perimeter_top
+        && (!is_first_layer || region_config_option_equal(config, other_config, "only_one_perimeter_first_layer"))
+        //&& config.only_one_perimeter_top    == other_config.only_one_perimeter_top // can be used in modifiers
+        //&& config.only_one_perimeter_top_other_algo == other_config.only_one_perimeter_top_other_algo // can be used in modifiers with only_one_perimeter_top
+        && region_config_option_equal(config, other_config, "overhangs_acceleration")
+        // && config.overhang   == other_config.overhangs
+        && config.overhangs_dynamic_speed   == other_config.overhangs_dynamic_speed // need regionSettings in gcode
+        && config.overhangs_extrusion_spacing == other_config.overhangs_extrusion_spacing
+        && config.overhangs_width_speed     == other_config.overhangs_width_speed
+        // && config.overhangs_speed     == other_config.overhangs_speed
+        && config.overhangs_dynamic_flow   == other_config.overhangs_dynamic_flow // need regionSettings in printobject::calculateoverhangs
+        // && config.overhangs_width           == other_config.overhangs_width
+        && config.overhangs_flow_ratio           == other_config.overhangs_flow_ratio // need regionSettings in printobject::calculateoverhangs
+     // && config.overhangs_speed_enforce   == other_config.overhangs_speed_enforce
+        && config.overhangs_reverse         == other_config.overhangs_reverse
+        && config.overhangs_reverse_threshold == other_config.overhangs_reverse_threshold
+        && config.perimeter_acceleration    == other_config.perimeter_acceleration
+        && config.perimeter_direction       == other_config.perimeter_direction
+        && config.perimeter_extrusion_width == other_config.perimeter_extrusion_width
+        && config.perimeter_extrusion_spacing == other_config.perimeter_extrusion_spacing
+        && config.perimeter_extrusion_change_odd_layers == other_config.perimeter_extrusion_change_odd_layers
+        && config.perimeter_generator       == other_config.perimeter_generator
+        && config.perimeter_loop            == other_config.perimeter_loop
+        && config.perimeter_loop_seam       == other_config.perimeter_loop_seam
+        && config.perimeter_overlap         == other_config.perimeter_overlap
+        && region_config_option_equal(config, other_config, "perimeter_reverse")
+        && region_config_option_equal(config, other_config, "perimeter_speed") // it is mandatory? can't this be set at gcode.cpp?
+        // print -modifier, because region are fused in gode wiew if not.
+        && config.print_extrusion_multiplier        == other_config.print_extrusion_multiplier
+        && config.print_first_layer_temperature     == other_config.print_first_layer_temperature
+        && region_config_option_equal(config, other_config, "print_retract_length")
+        && region_config_option_equal(config, other_config, "print_retract_lift")
+        && config.print_temperature                 == other_config.print_temperature
+        // end print modifier
+        && config.region_gcode              == other_config.region_gcode
+        && config.small_perimeter_speed     == other_config.small_perimeter_speed
+        && config.small_perimeter_min_length == other_config.small_perimeter_min_length
+        && config.small_perimeter_max_length == other_config.small_perimeter_max_length
+        //&& config.thin_walls                == other_config.thin_walls // can be used in modifiers
+        && region_config_option_equal(config, other_config, "thin_walls_acceleration")
+        //&& config.thin_walls_min_width      == other_config.thin_walls_min_width // can be used in modifiers with thin_walls
+        //&& config.thin_walls_overlap        == other_config.thin_walls_overlap // can be used in modifiers with thin_walls
+        && region_config_option_equal(config, other_config, "thin_perimeters")
+        && region_config_option_equal(config, other_config, "thin_perimeters_all")
+        && region_config_option_equal(config, other_config, "thin_walls_speed")
+        && config.fuzzy_skin                == other_config.fuzzy_skin
+        && config.fuzzy_skin_thickness      == other_config.fuzzy_skin_thickness
+        && config.fuzzy_skin_point_dist     == other_config.fuzzy_skin_point_dist)
+    {
+        if (config.perimeter_generator != PerimeterGeneratorType::Arachne || (
+                config.min_bead_width                    == other_config.min_bead_width
+            && config.min_feature_size                  == other_config.min_feature_size
+            && config.wall_distribution_count           == other_config.wall_distribution_count
+            && config.wall_transition_angle             == other_config.wall_transition_angle
+            && config.wall_transition_filter_deviation  == other_config.wall_transition_filter_deviation
+            && config.wall_transition_length            == other_config.wall_transition_length
+            )) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Here the perimeters are created cummulatively for all layer regions sharing the same parameters influencing the perimeters.
 // The perimeter paths and the thin fills (ExtrusionEntityCollection) are assigned to the first compatible layer region.
 // The resulting fill surface is split back among the originating regions.
-void Layer::make_perimeters()
-{
+void Layer::make_perimeters() {
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
 
     if (lslices().empty()) {
@@ -669,195 +1065,215 @@ void Layer::make_perimeters()
         // there is nothing to make perimeter with.
         return;
     }
-    
-    // keep track of regions whose perimeters we have already generated
-    std::vector<unsigned char>                              done(m_regions.size(), false);
-    std::vector<uint32_t>                                   layer_region_ids;
-    std::vector<std::pair<ExtrusionRange, ExtrusionRange>>  perimeter_and_gapfill_ranges;
-    ExPolygons                                              fill_expolygons;
-    std::vector<ExPolygonRange>                             fill_expolygons_ranges;
-    SurfacesPtr                                             surfaces_to_merge;
-    SurfacesPtr                                             surfaces_to_merge_temp;
 
-    auto layer_region_reset_perimeters = [](LayerRegion &layerm) {
-        layerm.clear();
-    };
 
-    // Remove layer islands, remove references to perimeters and fills from these layer islands to LayerRegion ExtrusionEntities.
-    for (LayerSlice &lslice : this->lslices_ex)
-        lslice.islands.clear();
+    //auto layer_region_reset_perimeters = [](LayerRegion &lregion) { lregion.clear(); };
 
-    for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++ layerm)
-        if (size_t region_id = layerm - m_regions.begin(); ! done[region_id]) {
-            layer_region_reset_perimeters(**layerm);
-            if (! (*layerm)->slices().empty()) {
-                BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id() << ", region " << region_id;
-                done[region_id] = true;
-                const PrintRegionConfig &config = (*layerm)->region().config();
-                
-                perimeter_and_gapfill_ranges.clear();
-                fill_expolygons.clear();
-                fill_expolygons_ranges.clear();
-                surfaces_to_merge.clear();
+    // Remove layer islands, remove references to perimeters and fills from these layer islands to LayerRegion
+    // ExtrusionEntities.
+    // clear
+    for (LayerSliceIslandUPtr &island : this->m_islands) {
+        island->mutable_regions_islands().clear();
+    }
+    ExPolygons all_fill_no_overlap_expolygon;
+    ExPolygons all_fill_expolygon;
 
-                // find compatible regions
-                layer_region_ids.clear();
-                layer_region_ids.push_back(region_id);
-                for (LayerRegionPtrs::const_iterator it = layerm + 1; it != m_regions.end(); ++it)
-                    if (! (*it)->slices().empty()) {
-                        LayerRegion             *other_layerm                         = *it;
-                        const PrintRegionConfig &other_config                         = other_layerm->region().config();
-                        /// !!! add here the settings you want to be added in the per-object menu.
-                        /// if you don't do that, objects will share the same region, and the same settings.
-                        if (config.perimeter_extruder             == other_config.perimeter_extruder
-                            && config.perimeters                  == other_config.perimeters
-                            && config.external_perimeter_acceleration == other_config.external_perimeter_acceleration
-                            && config.external_perimeter_extrusion_width == other_config.external_perimeter_extrusion_width
-                            && config.external_perimeter_overlap == other_config.external_perimeter_overlap
-                            && config.external_perimeter_speed == other_config.external_perimeter_speed // it os mandatory? can't this be set at gcode.cpp?
-                            && config.external_perimeters_first == other_config.external_perimeters_first
-                            && config.external_perimeters_first_force == other_config.external_perimeters_first_force
-                            && config.external_perimeters_hole  == other_config.external_perimeters_hole
-                            && config.external_perimeters_nothole == other_config.external_perimeters_nothole
-                            && config.external_perimeters_vase == other_config.external_perimeters_vase
-                            && config.external_perimeters_vase_min_height == other_config.external_perimeters_vase_min_height
-                            && config.extra_perimeters_odd_layers == other_config.extra_perimeters_odd_layers
-                            && config.extra_perimeters_on_overhangs == other_config.extra_perimeters_on_overhangs
-                            && config.gap_fill_enabled          == other_config.gap_fill_enabled
-                            && ((config.gap_fill_speed          == other_config.gap_fill_speed) || !config.gap_fill_enabled)
-                            && config.gap_fill_acceleration     == other_config.gap_fill_acceleration
-                            && config.gap_fill_last             == other_config.gap_fill_last
-                            && config.gap_fill_flow_match_perimeter == other_config.gap_fill_flow_match_perimeter
-                            && config.gap_fill_extension         == other_config.gap_fill_extension
-                            && config.gap_fill_max_width         == other_config.gap_fill_max_width
-                            && config.gap_fill_min_area         == other_config.gap_fill_min_area
-                            && config.gap_fill_min_length         == other_config.gap_fill_min_length
-                            && config.gap_fill_min_width         == other_config.gap_fill_min_width
-                            && config.gap_fill_overlap          == other_config.gap_fill_overlap
-                            && config.gap_fill_perimeter          == other_config.gap_fill_perimeter
-                            && config.infill_dense              == other_config.infill_dense
-                            && config.infill_dense_algo         == other_config.infill_dense_algo
-                            && config.infill_overlap            == other_config.infill_overlap
-                            && config.no_perimeter_unsupported_algo == other_config.no_perimeter_unsupported_algo
-                            && (this->id() == 0 || config.only_one_perimeter_first_layer == other_config.only_one_perimeter_first_layer)
-                            && config.only_one_perimeter_top    == other_config.only_one_perimeter_top
-                            && config.only_one_perimeter_top_other_algo == other_config.only_one_perimeter_top_other_algo
-                            && config.overhangs_acceleration    == other_config.overhangs_acceleration
-                            && config.overhangs_dynamic_speed   == other_config.overhangs_dynamic_speed
-                            && config.overhangs_width_speed     == other_config.overhangs_width_speed
-                            && config.overhangs_width           == other_config.overhangs_width
-                            && config.overhangs_reverse         == other_config.overhangs_reverse
-                            && config.overhangs_reverse_threshold == other_config.overhangs_reverse_threshold
-                            && config.perimeter_acceleration    == other_config.perimeter_acceleration
-                            && config.perimeter_direction       == other_config.perimeter_direction
-                            && config.perimeter_extrusion_width == other_config.perimeter_extrusion_width
-                            && config.perimeter_generator       == other_config.perimeter_generator
-                            && config.perimeter_loop            == other_config.perimeter_loop
-                            && config.perimeter_loop_seam       == other_config.perimeter_loop_seam
-                            && config.perimeter_overlap         == other_config.perimeter_overlap
-                            && config.perimeter_reverse         == other_config.perimeter_reverse
-                            && config.perimeter_speed           == other_config.perimeter_speed // it is mandatory? can't this be set at gcode.cpp?
-                            && config.print_extrusion_multiplier == other_config.print_extrusion_multiplier
-                            && config.region_gcode              == other_config.region_gcode
-                            && config.small_perimeter_speed     == other_config.small_perimeter_speed
-                            && config.small_perimeter_min_length == other_config.small_perimeter_min_length
-                            && config.small_perimeter_max_length == other_config.small_perimeter_max_length
-                            && config.thin_walls                == other_config.thin_walls
-                            && config.thin_walls_acceleration   == other_config.thin_walls_acceleration
-                            && config.thin_walls_min_width      == other_config.thin_walls_min_width
-                            && config.thin_walls_overlap        == other_config.thin_walls_overlap
-                            && config.thin_perimeters           == other_config.thin_perimeters
-                            && config.thin_perimeters_all       == other_config.thin_perimeters_all
-                            && config.thin_walls_speed          == other_config.thin_walls_speed
-                            && config.fuzzy_skin                == other_config.fuzzy_skin
-                            && config.fuzzy_skin_thickness      == other_config.fuzzy_skin_thickness
-                            && config.fuzzy_skin_point_dist     == other_config.fuzzy_skin_point_dist)
-                        {
-                            if (config.perimeter_generator != PerimeterGeneratorType::Arachne || (
-                                   config.min_bead_width                    == other_config.min_bead_width
-                                && config.min_feature_size                  == other_config.min_feature_size
-                                && config.wall_distribution_count           == other_config.wall_distribution_count
-                                && config.wall_transition_angle             == other_config.wall_transition_angle
-                                && config.wall_transition_filter_deviation  == other_config.wall_transition_filter_deviation
-                                && config.wall_transition_length            == other_config.wall_transition_length
-                              )) {
-                                layer_region_reset_perimeters(*other_layerm);
-                                layer_region_ids.push_back(it - m_regions.begin());
-                                done[it - m_regions.begin()] = true;
-                            }
-                        }
-                    }
-
-                if (layer_region_ids.size() == 1) {  // optimization
-                    (*layerm)->make_perimeters((*layerm)->slices(), perimeter_and_gapfill_ranges, fill_expolygons, fill_expolygons_ranges);
-                    this->sort_perimeters_into_islands((*layerm)->slices(), region_id, perimeter_and_gapfill_ranges, std::move(fill_expolygons), fill_expolygons_ranges, layer_region_ids);
-                } else {
-                    SurfaceCollection new_slices;
-                    // Use the region with highest infill rate, as the make_perimeters() function below decides on the gap fill based on the infill existence.
-                    uint32_t     region_id_config = layer_region_ids.front();
-                    LayerRegion* layerm_config = m_regions[region_id_config];
-                    {
-                        // Merge slices (surfaces) according to number of extra perimeters.
-                        for (uint32_t region_id : layer_region_ids) {
-                            LayerRegion &layerm = *m_regions[region_id];
-                            for (const Surface &surface : layerm.slices())
-                                surfaces_to_merge.emplace_back(&surface);
-                            if (layerm.region().config().fill_density > layerm_config->region().config().fill_density) {
-                                region_id_config = region_id;
-                                layerm_config    = &layerm;
-                            }
-                        }
-                        std::sort(surfaces_to_merge.begin(), surfaces_to_merge.end(), [](const Surface *l, const Surface *r){ return l->extra_perimeters < r->extra_perimeters; });
-                        for (size_t i = 0; i < surfaces_to_merge.size();) {
-                            size_t j = i;
-                            const Surface &first = *surfaces_to_merge[i];
-                            size_t extra_perimeters = first.extra_perimeters;
-                            for (; j < surfaces_to_merge.size() && surfaces_to_merge[j]->extra_perimeters == extra_perimeters; ++ j) ;
-                            if (i + 1 == j)
-                                // Nothing to merge, just copy.
-                                new_slices.surfaces.emplace_back(*surfaces_to_merge[i]);
-                            else {
-                                surfaces_to_merge_temp.assign(surfaces_to_merge.begin() + i, surfaces_to_merge.begin() + j);
-                                new_slices.append(offset_ex(surfaces_to_merge_temp, ClipperSafetyOffset), first);
-                            }
-                            i = j;
-                        }
-                    }
-                    // make perimeters
-                    assert(fill_expolygons_ranges.empty()); // merill test
-                    this->m_object->print()->throw_if_canceled();
-                    layerm_config->make_perimeters(new_slices, perimeter_and_gapfill_ranges, fill_expolygons, fill_expolygons_ranges);
-
-                    //// TODO: review if it's not useless or creates bugs.
-                    //// assign fill_expolygons to each LayerRegion
-                    //if (!fill_expolygons.empty()) { 
-                    //    for (uint32_t layer_region_id : layer_region_ids) {
-                    //        LayerRegion &layerm = *m_regions[region_id];
-                    //        // Separate the fill surfaces.
-                    //        ExPolygons expp = intersection_ex(to_expolygons(new_slices.surfaces), fill_expolygons);
-                    //        ensure_valid(expp, scaled_resolution);
-                    //        layerm.m_fill_expolygons = expp;
-                    //        if (layerm_config != m_regions[region_id]) {
-                    //            layerm.m_fill_no_overlap_expolygons = (layerm_config)->fill_no_overlap_expolygons();
-                    //            // layerm.perimeters = (layerm_config)->perimeters;
-                    //            // layerm.thin_fills = (layerm_config)->thin_fills;
-                    //        }
-                    //        layerm.set_fill_surfaces().clear();
-                    //        for (Surface &surf: new_slices.surfaces) {
-                    //            ExPolygons exp = intersection_ex(ExPolygons{ surf.expolygon }, fill_expolygons);
-                    //            assert_valid(exp);
-                    //            layerm.set_fill_surfaces().append(std::move(exp), surf);
-                    //        }
-                    //    }
-                    //}
-
-                    this->sort_perimeters_into_islands(new_slices, region_id_config, perimeter_and_gapfill_ranges, std::move(fill_expolygons), fill_expolygons_ranges, layer_region_ids);
+    for (LayerSliceIslandUPtr &island : this->m_islands) {
+        // try to merge layerregions
+        std::vector<LayerRegionSetCPtrs> regions_groups;
+        for (const LayerRegion *lregion : island->regions()) {
+            const PrintRegionConfig &config = lregion->region().config();
+            // check if compatible with an existing region
+            for (LayerRegionSetCPtrs &layer_group : regions_groups) {
+                const LayerRegion *other_layerm = *layer_group.begin();
+                const PrintRegionConfig &other_config = other_layerm->region().config();
+                if (config_compatible_for_perimeter(config, other_config, this->id() == 0)) {
+                    layer_group.insert(lregion);
+                    goto finished_merging;
                 }
             }
+            // didn't found any merge, create my own
+            regions_groups.emplace_back();
+            regions_groups.back().insert(lregion);
+        finished_merging:;
         }
+        // now do periemter for each group
+        //if (regions_groups.size() == 1) {
+        //    // use the island expolygon
+        //} else {
+            for (LayerRegionSetCPtrs &regions : regions_groups) {
+                const int64_t configured_extruder =
+                    (*regions.begin())->region().config().perimeter_extruder;
+                if (configured_extruder <= 0 ||
+                    configured_extruder > int64_t((std::numeric_limits<extruder_index_t>::max)()) + 1)
+                    throw std::out_of_range(
+                        "The perimeter extruder does not fit in extruder_index_t.");
+                const extruder_index_t perimeter_extruder =
+                    static_cast<extruder_index_t>(configured_extruder - 1);
+                LayerRegionIsland &region_island = island->get_or_add_region_island(regions, perimeter_extruder);
+                island->make_perimeters(region_island);
+            }
+            append(all_fill_expolygon, island->infill_areas());
+            if (island->infill_free_areas().empty()) {
+                append(all_fill_no_overlap_expolygon, island->infill_areas());
+            } else {
+                append(all_fill_no_overlap_expolygon, island->infill_free_areas());
+            }
+        //}
+    }
+
+    // fill layerregion surfaces.
+    // It's put inside layerregion, because it's easier to do manipulation wher ethe settings are, and merge afterwards.
+    // or maybe because it's how it's done and it needs to be revamp.
+    all_fill_no_overlap_expolygon = union_safety_offset_ex(all_fill_no_overlap_expolygon);
+    for (LayerRegion &lregion : this->regions()) {
+        lregion.set_fill_surfaces().clear();
+        for (const Surface &raw_srf : lregion.slices()) {
+            ExPolygons exp = intersection_ex({raw_srf.expolygon}, all_fill_expolygon);
+            lregion.set_fill_surfaces().append(std::move(exp), raw_srf);
+        }
+        // create all fill_no_overlap_expolygon for LayerRegion (to simplify some computation afterwards)
+        lregion.m_fill_no_overlap_expolygons = intersection_ex(lregion.get_raw_slices(), all_fill_no_overlap_expolygon);
+    }
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id() << " - Done";
+
 }
 
+void LayerSliceIsland::make_perimeters(LayerRegionIsland &region_island) {
+
+    const PrintConfig       &print_config  = this->m_layer->object()->print()->config();
+    const LayerRegion &default_layerm = **region_island.regions().begin();
+    const PrintRegionConfig &region_config = default_layerm.region().config();
+    // This needs to be in sync with PrintObject::_slice() slicing_mode_normal_below_layer!
+    bool spiral_vase = print_config.spiral_vase &&
+        //FIXME account for raft layers.
+        (m_layer->id() >= size_t(region_config.bottom_solid_layers.value) &&
+         m_layer->scaled_print_z() >= scale_to_layer_coord(region_config.bottom_solid_min_thickness.value));
+
+    Flow bridging_flow = (region_config.overhangs.get_bool() && region_config.overhangs_flow_ratio.is_enabled()) ?
+        default_layerm.bridging_flow(frExternalPerimeter) :
+        default_layerm.flow(frPerimeter);
+
+    //this is a factory, the content will be copied into the PerimeterGenerator
+    PerimeterGenerator::Parameters params(
+        m_layer,
+        default_layerm.flow(frPerimeter),
+        default_layerm.flow(frExternalPerimeter),
+        bridging_flow,
+        default_layerm.flow(frSolidInfill),
+        region_config,
+        m_layer->object()->config(),
+        print_config,
+        spiral_vase,
+        (region_config.perimeter_generator.value == PerimeterGeneratorType::Arachne), //use_arachne
+        false //has_mod_bridge (don't know yet, toremove)
+    );
+
+    // perimeter bonding set.
+    if (params.perimeter_flow.spacing_ratio() == 1
+        && params.ext_perimeter_flow.spacing_ratio() == 1
+        && params.config.external_perimeters_first
+        && params.object_config.perimeter_bonding.value > 0) {
+        params.infill_gap = (1 - params.object_config.perimeter_bonding.get_effective_value(1)) * params.get_ext_perimeter_spacing();
+        params.ext_perimeter_spacing2 -= params.infill_gap;
+    }
+
+    //TODO: only get the upper/lower islands taht intersect us (from overlaps_above / overlaps_below)
+    const ExPolygons *lower_slices = m_layer->lower_layer ? &m_layer->lower_layer->lslices() : nullptr;
+    const ExPolygons *upper_slices = m_layer->upper_layer ? &m_layer->upper_layer->lslices() : nullptr;
+    std::vector<BoundingBox> lower_bbox;
+    std::vector<BoundingBox> upper_bbox;
+    if (lower_slices != nullptr) {
+        for (const ExPolygon &lowerp : *lower_slices) {
+            lower_bbox.emplace_back(lowerp.contour.points);
+        }
+    }
+    if (upper_slices != nullptr) {
+        for (const ExPolygon &upperp : *upper_slices) {
+            upper_bbox.emplace_back(upperp.contour.points);
+        }
+    }
+    assert((lower_slices == nullptr && lower_bbox.empty()) || (lower_slices->size() == lower_bbox.size()));
+    assert((upper_slices == nullptr && upper_bbox.empty()) || (upper_slices->size() == upper_bbox.size()));
+
+    ExPolygons slices;
+    if (region_island.regions() == this->regions()) {
+        slices.push_back(this->get_slice());
+    } else {
+        ExPolygons region_area;
+        for (const LayerRegion *lregion : region_island.regions()) {
+            append(region_area, lregion->get_raw_slices());
+        }
+        region_area = union_safety_offset_ex(region_area);
+        slices = intersection_ex(region_area, {this->get_slice()});
+    }
+    for (const ExPolygon &expolygon : slices) {
+
+        // should be on PerimeterGenerator, as it's dependant on the expolygon
+        params.region_setting.segregate_regions(expolygon, region_island.regions());
+        params.segregate_extra_perimeters(expolygon, region_island.regions());
+
+        PerimeterGenerator::PerimeterGenerator g{params};
+        g.throw_if_canceled = [this]() { m_layer->object()->print()->throw_if_canceled(); };
+
+        // only send lower & upper slcies that are overlapping the surfaces bb
+        BoundingBox surface_bbox(expolygon.contour.points);
+        ExPolygons lower_slices_srf;
+        for (size_t i = 0; i < lower_bbox.size(); ++i) {
+            if (lower_bbox[i].overlap(surface_bbox)) {
+                lower_slices_srf.push_back((*lower_slices)[i]);
+            }
+        }
+        ExPolygons upper_slices_srf;
+        for (size_t i = 0; i < upper_bbox.size(); ++i) {
+            if (upper_bbox[i].overlap(surface_bbox)) {
+                upper_slices_srf.push_back((*upper_slices)[i]);
+            }
+        }
+
+        ExtrusionEntityCollection &perimeters = region_island.mutable_extrusion(LayerRegionIsland::PERIMETERS);
+        ExtrusionEntityCollection &gap_fills = region_island.mutable_extrusion(LayerRegionIsland::GAP_FILLS);
+
+        g.process(
+            // input:
+            expolygon, &lower_slices_srf, slices, &upper_slices_srf,
+            // output:
+                // Loops with the external thin walls
+            &perimeters,
+                // Gaps without the thin walls
+            &gap_fills,
+                // Infills without the gap fills
+            m_infill_areas,
+                // mask for "no overlap" area
+            m_infill_free_areas
+        );
+
+        DEBUG_TREE_VISIT(perimeters, LoopAssertVisitor());
+
+        //remove extrusion collection if empty
+        if (perimeters.empty()) {
+            assert(gap_fills.empty());
+        }
+        region_island.remove_empty_extrusions();
+
+        append(m_perimeter_slices, g.perimeter_boundary);
+    }
+    m_perimeter_slices = union_ex(m_perimeter_slices);
+}
+
+bool config_compatible_for_milling(const PrintConfig &print_config, coord_t bottom_z, const PrintRegionConfig &config, const PrintRegionConfig &other_config) {
+    if (config.milling_post_process == other_config.milling_post_process &&
+        config.milling_extra_size == other_config.milling_extra_size &&
+        (config.milling_after_z == other_config.milling_after_z ||
+         bottom_z > scale_to_layer_coord(
+                                       std::min(config.milling_after_z.get_effective_value(
+                                                    print_config.milling_diameter.get_at(0)),
+                                                other_config.milling_after_z.get_effective_value(
+                                                    print_config.milling_diameter.get_at(0)))))) {
+        return true;
+    }
+    return false;
+}
 void Layer::make_milling_post_process() {
     if (this->object()->print()->config().milling_diameter.empty()) return;
 
@@ -866,409 +1282,61 @@ void Layer::make_milling_post_process() {
     // keep track of regions whose perimeters we have already generated
     std::vector<unsigned char> done(m_regions.size(), false);
 
-    for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++layerm) {
-        if ((*layerm)->slices().empty()) {
-            (*layerm)->m_millings.clear();
-        } else {
-            size_t region_id = layerm - m_regions.begin();
-            if (done[region_id])
-                continue;
-            BOOST_LOG_TRIVIAL(trace) << "Generating milling_post_process for layer " << this->id() << ", region " << region_id;
-            done[region_id] = true;
-            const PrintRegionConfig& config = (*layerm)->region().config();
 
-            // find compatible regions
-            LayerRegionPtrs layerms;
-            layerms.push_back(*layerm);
-            for (LayerRegionPtrs::const_iterator it = layerm + 1; it != m_regions.end(); ++it) {
-                LayerRegion* other_layerm = *it;
-                const PrintRegionConfig& other_config = other_layerm->region().config();
-                if (other_layerm->slices().empty()) continue;
-                /// !!! add here the settings you want to be added in the per-object menu.
-                /// if you don't do that, objects will share the same region, and the same settings.
-                if (config.milling_post_process == other_config.milling_post_process
-                    && config.milling_extra_size == other_config.milling_extra_size
-                    && (config.milling_after_z == other_config.milling_after_z ||
-                        this->bottom_z() > std::min(config.milling_after_z.get_abs_value(this->object()->print()->config().milling_diameter.get_at(0)),
-                            other_config.milling_after_z.get_abs_value(this->object()->print()->config().milling_diameter.get_at(0))))) {
-                    layerms.push_back(other_layerm);
-                    done[it - m_regions.begin()] = true;
+    for (LayerSliceIslandUPtr &island : this->m_islands) {
+        // try to merge layerregions
+        std::vector<LayerRegionSetCPtrs> regions_groups;
+        for (const LayerRegion *layerm : island->regions()) {
+            const PrintRegionConfig &config = layerm->region().config();
+            // check if compatible with an existing region
+            for (LayerRegionSetCPtrs &layer_group : regions_groups) {
+                const LayerRegion *other_layerm = *layer_group.begin();
+                const PrintRegionConfig &other_config = other_layerm->region().config();
+                if (config_compatible_for_milling(this->object()->print()->config(), this->scaled_bottom_z(), config, other_config)) {
+                    layer_group.insert(layerm);
+                    goto finished_merging;
                 }
             }
-
-            if (layerms.size() == 1) {  // optimization
-                (*layerm)->make_milling_post_process((*layerm)->slices());
-            } else {
-                SurfaceCollection new_slices;
-                // Use a region if you ned a specific settgin, be sure to choose the good one, curtly there is o need.
-                LayerRegion* layerm_config = layerms.front();
-                {
-                    // group slices (surfaces) according to number of extra perimeters
-                    std::map<unsigned short, Surfaces> slices;  // extra_perimeters => [ surface, surface... ]
-                    for (LayerRegion* layerm : layerms) {
-                        for (const Surface& surface : layerm->slices().surfaces)
-                            slices[surface.extra_perimeters].emplace_back(surface);
-                        layerm->m_millings.clear();
+            // didn't found any merge, create my own
+            regions_groups.emplace_back();
+            regions_groups.back().insert(layerm);
+        finished_merging:;
+        }
+        // now do periemter for each group
+        if (regions_groups.size() == 1) {
+            // use the island expolygon
+        } else {
+            for (LayerRegionSetCPtrs &regions : regions_groups) {
+                LayerRegionIsland &region_island = island->get_or_add_region_island(regions);
+                ExPolygons slices;
+                if (region_island.regions() == island->regions()) {
+                    slices.push_back(island->get_slice());
+                } else {
+                    ExPolygons region_area;
+                    for (const LayerRegion *lregion : region_island.regions()) {
+                        append(region_area, lregion->get_raw_slices());
                     }
-                    // merge the surfaces assigned to each group
-                    for (std::pair<const unsigned short, Surfaces>& surfaces_with_extra_perimeters : slices)
-                        new_slices.append(union_safety_offset_ex(to_expolygons(surfaces_with_extra_perimeters.second)), surfaces_with_extra_perimeters.second.front());
+                    region_area = union_safety_offset_ex(region_area);
+                    slices = intersection_ex(region_area, {island->get_slice()});
                 }
-
-                // make perimeters
-                layerm_config->make_milling_post_process(new_slices);
-
+                MillingPostProcess mill(// input:
+                    &slices,
+                    (this->lower_layer != nullptr) ? &this->lower_layer->lslices() : nullptr,
+                    (*regions.begin())->region().config(),
+                    this->object()->config(),
+                    this->object()->print()->config()
+                );
+                region_island.mutable_extrusion(LayerRegionIsland::MILLS) = mill.process(this);
             }
         }
     }
     BOOST_LOG_TRIVIAL(trace) << "Generating milling_post_process for layer " << this->id() << " - Done";
 }
 
-void Layer::sort_perimeters_into_islands(
-    // Slices for which perimeters and fill_expolygons were just created.
-    // The slices may have been created by merging multiple source slices with the same perimeter parameters.
-    const SurfaceCollection                                         &slices,
-    // Region where the perimeters, gap fills and fill expolygons are stored.
-    const uint32_t                                                   region_id,
-    // Perimeters and gap fills produced by the perimeter generator for the slices,
-    // sorted by the source slices.
-    const std::vector<std::pair<ExtrusionRange, ExtrusionRange>>    &perimeter_and_gapfill_ranges,
-    // Fill expolygons produced for all source slices above.
-    ExPolygons                                                      &&fill_expolygons,
-    // Fill expolygon ranges sorted by the source slices.
-    const std::vector<ExPolygonRange>                               &fill_expolygons_ranges,
-    // If the current layer consists of multiple regions, then the fill_expolygons above are split by the source LayerRegion surfaces.
-    const std::vector<uint32_t>                                     &layer_region_ids)
-{
-    assert(perimeter_and_gapfill_ranges.size() == fill_expolygons_ranges.size());
-    assert(perimeter_and_gapfill_ranges.size() == slices.size()); // not sureab
-    assert(! layer_region_ids.empty());
-
-    LayerRegion &this_layer_region = *m_regions[region_id];
-
-    // Bounding boxes of fill_expolygons.
-    BoundingBoxes fill_expolygons_bboxes;
-    fill_expolygons_bboxes.reserve(fill_expolygons.size());
-    for (const ExPolygon &expolygon : fill_expolygons)
-        fill_expolygons_bboxes.emplace_back(get_extents(expolygon));
-
-    // Take one sample point for each source slice, to be used to sort source slices into layer slices.
-    // source slice index + its sample.
-    std::vector<std::pair<uint32_t, Point>> perimeter_slices_queue;
-    perimeter_slices_queue.reserve(slices.size());
-    for (uint32_t islice = 0; islice < uint32_t(slices.size()); ++ islice) {
-        const std::pair<ExtrusionRange, ExtrusionRange> &extrusions = perimeter_and_gapfill_ranges[islice];
-        Point sample;
-        bool  sample_set = false;
-        // Take a sample deep inside its island if available. Infills are usually quite far from the island boundary.
-        for (uint32_t iexpoly : fill_expolygons_ranges[islice])
-            if (const ExPolygon &expoly = fill_expolygons[iexpoly]; ! expoly.empty()) {
-                sample     = expoly.contour.points[expoly.contour.points.size() / 2];
-                sample_set = true;
-                break;
-            }
-        if (! sample_set) {
-            // If there is no infill, take a sample of some inner perimeter.
-            for (uint32_t iperimeter : extrusions.first) {
-                const ExtrusionEntity &ee = *this_layer_region.perimeters().entities()[iperimeter];
-                if (ee.is_collection()) {
-                    for (const ExtrusionEntity *ee2 : dynamic_cast<const ExtrusionEntityCollection&>(ee).entities())
-                        if (! ee2->role().is_external()) {
-                            sample     = ee2->middle_point();
-                            sample_set = true;
-                            goto loop_end;
-                        }
-                } else if (! ee.role().is_external()) {
-                    sample = ee.middle_point();
-                    sample_set = true;
-                    break;
-                }
-            }
-        loop_end:
-            if (! sample_set) {
-                if (! extrusions.second.empty()) {
-                    // If there is no inner perimeter, take a sample of some gap fill extrusion.
-                    sample     = this_layer_region.thin_fills().entities()[*extrusions.second.begin()]->middle_point();
-                    sample_set = true;
-                }
-                if (! sample_set && ! extrusions.first.empty()) {
-                    // As a last resort, take a sample of some external perimeter.
-                    sample     = this_layer_region.perimeters().entities()[*extrusions.first.begin()]->middle_point();
-                    sample_set = true;
-                }
-            }
-        }
-        // There may be a valid empty island.
-        // assert(sample_set);
-        if (sample_set)
-            perimeter_slices_queue.emplace_back(islice, sample);
-    }
-
-    // Map of source fill_expolygon into region and fill_expolygon of that region.
-    // -1: not set
-    struct RegionWithFillIndex {
-        int region_id{ -1 };
-        int fill_in_region_id{ -1 };
-    };
-    std::vector<RegionWithFillIndex> map_expolygon_to_region_and_fill;
-    const bool                       has_multiple_regions = layer_region_ids.size() > 1;
-    assert(has_multiple_regions || layer_region_ids.size() == 1);
-    coord_t scaled_resolution = std::max(SCALED_EPSILON , scale_t(this->object()->print()->config().resolution.value));
-    // assign fill_surfaces to each layer
-    if (! fill_expolygons.empty()) {
-        if (has_multiple_regions) {
-            // Sort the bounding boxes lexicographically.
-            std::vector<uint32_t> fill_expolygons_bboxes_sorted(fill_expolygons_bboxes.size());
-            std::iota(fill_expolygons_bboxes_sorted.begin(), fill_expolygons_bboxes_sorted.end(), 0);
-            std::sort(fill_expolygons_bboxes_sorted.begin(), fill_expolygons_bboxes_sorted.end(), [&fill_expolygons_bboxes](uint32_t lhs, uint32_t rhs){
-                const BoundingBox &bbl = fill_expolygons_bboxes[lhs];
-                const BoundingBox &bbr = fill_expolygons_bboxes[rhs];
-                return bbl.min < bbr.min || (bbl.min == bbr.min && bbl.max < bbr.max);
-            });
-            map_expolygon_to_region_and_fill.assign(fill_expolygons.size(), {});
-            for (uint32_t region_idx : layer_region_ids) {
-                LayerRegion &layer_region = *m_regions[region_idx];
-                ExPolygons l_slices_exp = to_expolygons(layer_region.slices().surfaces);
-                layer_region.m_fill_expolygons = intersection_ex(l_slices_exp, fill_expolygons);
-                ensure_valid(layer_region.m_fill_expolygons);
-                //copy m_fill_no_overlap_expolygons in sister LayerRegion. It will serve as a mask (with intersection). TODO: maybe to intersection(m_fill_no_overlap_expolygons, layer_region.slices().surfaces)
-                if (&this_layer_region != &layer_region) {
-                    assert(layer_region.m_fill_no_overlap_expolygons.empty());
-                    layer_region.m_fill_no_overlap_expolygons = this_layer_region.m_fill_no_overlap_expolygons;
-                }
-                // ensure fill_surface is good (this was deleted in prusa2.7, i wonder if prusa ever used fill_surfaces after perimetergeneration)
-                layer_region.set_fill_surfaces().clear();
-                for (const Surface &surf: slices) {
-                    ExPolygons exp = intersection_ex(ExPolygons{ surf.expolygon }, l_slices_exp);
-                    ensure_valid(exp);
-                    layer_region.set_fill_surfaces().append(std::move(exp), surf);
-                }
-                //bounding boxes
-                layer_region.m_fill_expolygons_bboxes.reserve(layer_region.fill_expolygons().size());
-                for (const ExPolygon &expolygon : layer_region.fill_expolygons()) {
-                    BoundingBox bbox = get_extents(expolygon);
-                    layer_region.m_fill_expolygons_bboxes.emplace_back(bbox);
-                    auto it_bbox = std::lower_bound(fill_expolygons_bboxes_sorted.begin(),
-                                                    fill_expolygons_bboxes_sorted.end(), bbox,
-                                                    [&fill_expolygons_bboxes](uint32_t lhs, const BoundingBox &bbr) {
-                        const BoundingBox &bbl = fill_expolygons_bboxes[lhs];
-                        return bbl.min < bbr.min || (bbl.min == bbr.min && bbl.max < bbr.max);
-                    });
-                    if (it_bbox != fill_expolygons_bboxes_sorted.end())
-                        if (uint32_t fill_id = *it_bbox; fill_expolygons_bboxes[fill_id] == bbox) {
-                            // With a very high probability the two expolygons match exactly. Confirm that.
-                            if (expolygons_match(expolygon, fill_expolygons[fill_id])) {
-                                RegionWithFillIndex &ref = map_expolygon_to_region_and_fill[fill_id];
-                                // Only one expolygon produced by intersection with LayerRegion surface may match an expolygon of fill_expolygons.
-                                assert(ref.region_id == -1 && ref.fill_in_region_id == -1);
-                                ref.region_id         = region_idx;
-                                ref.fill_in_region_id = int(&expolygon - layer_region.fill_expolygons().data());
-                            }
-                        }
-                }
-            }
-            // Check whether any island contains multiple fills that fall into the same region, but not they are not contiguous.
-            // If so, sort fills in that particular region so that fills of an island become contiguous.
-            // Index of a region to sort.
-            int              sort_region_id = -1;
-            // Temporary vector of fills for reordering.
-            ExPolygons       fills_temp;
-            // Temporary vector of fill_bboxes for reordering.
-            BoundingBoxes    fill_bboxes_temp;
-            // Vector of new positions of the above.
-            std::vector<int> new_positions;
-            do {
-                sort_region_id = -1;
-                for (size_t source_slice_idx = 0; source_slice_idx < fill_expolygons_ranges.size(); ++ source_slice_idx)
-                    if (const ExPolygonRange fill_range = fill_expolygons_ranges[source_slice_idx]; fill_range.size() > 1) {
-                        // More than one expolygon exists for a single island. Check whether they are contiguous inside a single LayerRegion::fill_expolygons() vector.
-                        uint32_t fill_idx = *fill_range.begin();
-                        if (const int fill_regon_id = map_expolygon_to_region_and_fill[fill_idx].region_id; fill_regon_id != -1) {
-                            int fill_in_region_id = map_expolygon_to_region_and_fill[fill_idx].fill_in_region_id;
-                            bool needs_sorting = false;
-                            for (++ fill_idx; fill_idx != *fill_range.end(); ++ fill_idx) {
-                                if (const RegionWithFillIndex &ref = map_expolygon_to_region_and_fill[fill_idx]; ref.region_id != fill_regon_id) {
-                                    // This island has expolygons split among multiple regions.
-                                    needs_sorting = false;
-                                    break;
-                                } else if (ref.fill_in_region_id != ++ fill_in_region_id) {
-                                    // This island has all expolygons stored inside the same region, but not sorted.
-                                    needs_sorting = true;
-                                }
-                            }
-                            if (needs_sorting) {
-                                sort_region_id = fill_regon_id;
-                                break;
-                            }
-                        }
-                    }
-                if (sort_region_id != -1) {
-                    // Reorder fills in region with sort_region index.
-                    LayerRegion &layerm = *m_regions[sort_region_id];
-                    new_positions.assign(layerm.fill_expolygons().size(), -1);
-                    int last = 0;
-                    for (RegionWithFillIndex &ref : map_expolygon_to_region_and_fill)
-                        if (ref.region_id == sort_region_id) {
-                            new_positions[ref.fill_in_region_id] = last;
-                            ref.fill_in_region_id = last ++;
-                        }
-                    for (auto &new_pos : new_positions)
-                        if (new_pos == -1)
-                            // Not referenced by any map_expolygon_to_region_and_fill.
-                            new_pos = last ++;
-                    // Move just the content of m_fill_expolygons to fills_temp, but don't move the container vector.
-                    auto &fills       = layerm.m_fill_expolygons;
-                    auto &fill_bboxes = layerm.m_fill_expolygons_bboxes;
-
-                    assert(fills.size() == fill_bboxes.size());
-                    assert(last == int(fills.size()));
-
-                    fills_temp.resize(fills.size());
-                    fills_temp.assign(std::make_move_iterator(fills.begin()), std::make_move_iterator(fills.end()));
-
-                    fill_bboxes_temp.resize(fill_bboxes.size());
-                    fill_bboxes_temp.assign(std::make_move_iterator(fill_bboxes.begin()), std::make_move_iterator(fill_bboxes.end()));
-
-                    // Move / reorder the ExPolygons and BoundingBoxes back into m_fill_expolygons and m_fill_expolygons_bboxes.
-                    for (size_t old_pos = 0; old_pos < new_positions.size(); ++old_pos) {
-                        fills[new_positions[old_pos]]       = std::move(fills_temp[old_pos]);
-                        fill_bboxes[new_positions[old_pos]] = std::move(fill_bboxes_temp[old_pos]);
-                    }
-                    assert_valid(fills);
-                }
-            } while (sort_region_id != -1);
-        } else {
-            ensure_valid(fill_expolygons, scaled_resolution);
-            this_layer_region.m_fill_expolygons        = std::move(fill_expolygons);
-            this_layer_region.m_fill_expolygons_bboxes = std::move(fill_expolygons_bboxes);
-        }
-    }
-
-    auto insert_into_island = [
-        // Region where the perimeters, gap fills and fill expolygons are stored.
-        region_id, 
-        // Whether there are infills with different regions generated for this LayerSlice.
-        has_multiple_regions,
-        // Perimeters and gap fills to be sorted into islands.
-        &perimeter_and_gapfill_ranges,
-        // Infill regions to be sorted into islands.
-        &fill_expolygons, &fill_expolygons_bboxes, &fill_expolygons_ranges,
-        // Mapping of fill_expolygon to region and its infill.
-        &map_expolygon_to_region_and_fill,
-        // Output
-        &regions = m_regions, &lslices_ex = this->lslices_ex]
-        (int lslice_idx, int source_slice_idx) {
-        lslices_ex[lslice_idx].islands.push_back({});
-        LayerIsland &island = lslices_ex[lslice_idx].islands.back();
-        island.perimeters = LayerExtrusionRange(region_id, perimeter_and_gapfill_ranges[source_slice_idx].first);
-        island.thin_fills = perimeter_and_gapfill_ranges[source_slice_idx].second;
-        if (ExPolygonRange fill_range = fill_expolygons_ranges[source_slice_idx]; ! fill_range.empty()) {
-            if (has_multiple_regions) {
-                // Check whether the fill expolygons of this island were split into multiple regions.
-                island.fill_region_id = LayerIsland::fill_region_composite_id;
-                for (uint32_t fill_idx : fill_range) {
-                    if (const int fill_regon_id = map_expolygon_to_region_and_fill[fill_idx].region_id;
-                        fill_regon_id == -1 || (island.fill_region_id != LayerIsland::fill_region_composite_id && int(island.fill_region_id) != fill_regon_id)) {
-                        island.fill_region_id = LayerIsland::fill_region_composite_id;
-                        break;
-                    } else
-                        island.fill_region_id = fill_regon_id;
-                }
-                if (island.fill_expolygons_composite()) {
-                    // They were split, thus store the unsplit "composite" expolygons into the region of perimeters.
-                    LayerRegion &this_layer_region = *regions[region_id];
-                    auto begin = uint32_t(this_layer_region.fill_expolygons_composite().size());
-                    this_layer_region.m_fill_expolygons_composite.reserve(this_layer_region.fill_expolygons_composite().size() + fill_range.size());
-                    std::move(fill_expolygons.begin() + *fill_range.begin(), fill_expolygons.begin() + *fill_range.end(), std::back_inserter(this_layer_region.m_fill_expolygons_composite));
-                    this_layer_region.m_fill_expolygons_composite_bboxes.insert(this_layer_region.m_fill_expolygons_composite_bboxes.end(), 
-                        fill_expolygons_bboxes.begin() + *fill_range.begin(), fill_expolygons_bboxes.begin() + *fill_range.end());
-                    island.fill_expolygons = ExPolygonRange(begin, uint32_t(this_layer_region.fill_expolygons_composite().size()));
-                } else {
-                    // All expolygons are stored inside a single LayerRegion in a contiguous range.
-                    island.fill_expolygons = ExPolygonRange(
-                        map_expolygon_to_region_and_fill[*fill_range.begin()].fill_in_region_id,
-                        map_expolygon_to_region_and_fill[*fill_range.end() - 1].fill_in_region_id + 1);
-                }
-            } else {
-                // Layer island is made of one fill region only.
-                island.fill_expolygons = fill_range;
-                island.fill_region_id  = region_id;
-            }
-        }
-    };
-
-    // First sort into islands using exact fit.
-    // Traverse the slices in an increasing order of bounding box size, so that the islands inside another islands are tested first,
-    // so we can just test a point inside ExPolygon::contour and we may skip testing the holes.
-    auto point_inside_surface = [&lslices = this->lslices(), &lslices_ex = this->lslices_ex](size_t lslice_idx, const Point &point) {
-        const BoundingBox &bbox = lslices_ex[lslice_idx].bbox;
-        return point.x() >= bbox.min.x() && point.x() < bbox.max.x() &&
-               point.y() >= bbox.min.y() && point.y() < bbox.max.y() &&
-               // Exact match: Don't just test whether a point is inside the outer contour of an island,
-               // test also whether the point is not inside some hole of the same expolygon.
-               // This is unfortunatelly necessary because the point may be inside an expolygon of one of this expolygon's hole
-               // and missed due to numerical issues.
-               lslices[lslice_idx].contains(point);
-    };
-    for (int lslice_idx = int(lslices_ex.size()) - 1; lslice_idx >= 0 && ! perimeter_slices_queue.empty(); -- lslice_idx)
-        for (auto it_source_slice = perimeter_slices_queue.begin(); it_source_slice != perimeter_slices_queue.end(); ++ it_source_slice)
-            if (point_inside_surface(lslice_idx, it_source_slice->second)) {
-                insert_into_island(lslice_idx, it_source_slice->first);
-                if (std::next(it_source_slice) != perimeter_slices_queue.end())
-                    // Remove the current slice & point pair from the queue.
-                    *it_source_slice = perimeter_slices_queue.back();
-                perimeter_slices_queue.pop_back();
-                break;
-            }
-    if (! perimeter_slices_queue.empty()) {
-        // If the slice sample was not fitted into any slice using exact fit, try to find a closest island as a last resort.
-        // This should be a rare event especially if the sample point was taken from infill or inner perimeter,
-        // however we may land here for external perimeter only islands with fuzzy skin applied.
-        // Check whether fuzzy skin was enabled and adjust the bounding box accordingly.
-        const PrintConfig       &print_config  = this->object()->print()->config();
-        const PrintRegionConfig &region_config = this_layer_region.region().config();
-        const auto               bbox_eps      = scaled<coord_t>(
-            EPSILON + print_config.gcode_min_resolution.value +
-            (region_config.fuzzy_skin.value == FuzzySkinType::None ? 0. : region_config.fuzzy_skin_thickness.value 
-                //FIXME it looks as if Arachne could extend open lines by fuzzy_skin_point_dist, which does not seem right.
-                + region_config.fuzzy_skin_point_dist.value));
-        auto point_inside_surface_dist2 =
-            [&lslices = this->lslices(), &lslices_ex = this->lslices_ex, bbox_eps]
-            (const size_t lslice_idx, const Point &point) {
-            const BoundingBox &bbox = lslices_ex[lslice_idx].bbox;
-            return 
-                point.x() < bbox.min.x() - bbox_eps || point.x() > bbox.max.x() + bbox_eps ||
-                point.y() < bbox.min.y() - bbox_eps || point.y() > bbox.max.y() + bbox_eps ?
-                std::numeric_limits<double>::max() :
-                (lslices[lslice_idx].point_projection(point) - point).cast<double>().squaredNorm();
-        };
-        for (auto it_source_slice  = perimeter_slices_queue.begin(); it_source_slice != perimeter_slices_queue.end(); ++ it_source_slice) {
-            double d2min = std::numeric_limits<double>::max();
-            int    lslice_idx_min = -1;
-            for (int lslice_idx = int(lslices_ex.size()) - 1; lslice_idx >= 0; -- lslice_idx)
-                if (double d2 = point_inside_surface_dist2(lslice_idx, it_source_slice->second); d2 < d2min) {
-                    d2min = d2;
-                    lslice_idx_min = lslice_idx;
-                }
-            if (lslice_idx_min == -1) {
-                // This should not happen, but Arachne seems to produce a perimeter point far outside its source contour.
-                // As a last resort, find the closest source contours to the sample point.
-                for (int lslice_idx = int(lslices_ex.size()) - 1; lslice_idx >= 0; -- lslice_idx)
-                    if (double d2 = (lslices()[lslice_idx].point_projection(it_source_slice->second) - it_source_slice->second).cast<double>().squaredNorm(); d2 < d2min) {
-                        d2min = d2;
-                        lslice_idx_min = lslice_idx;
-                    }
-            }
-            assert(lslice_idx_min != -1);
-            insert_into_island(lslice_idx_min, it_source_slice->first);
-        }
-    }
-}
-
 void Layer::export_region_slices_to_svg(const char *path) const
 {
     BoundingBox bbox;
-    for (const LayerRegion *region : m_regions)
+    for (const LayerRegionUPtr &region : m_regions)
         for (const Surface &surface : region->slices())
             bbox.merge(get_extents(surface.expolygon));
     Point legend_size = export_surface_type_legend_to_svg_box_size();
@@ -1277,7 +1345,7 @@ void Layer::export_region_slices_to_svg(const char *path) const
 
     SVG svg(path, bbox);
     const float transparency = 0.5f;
-    for (const LayerRegion *region : m_regions)
+    for (const LayerRegionUPtr &region : m_regions)
         for (const Surface &surface : region->slices())
             svg.draw(surface.expolygon, surface_type_to_color_name(surface.surface_type), transparency);
     export_surface_type_legend_to_svg(svg, legend_pos);
@@ -1294,7 +1362,7 @@ void Layer::export_region_slices_to_svg_debug(const char *name) const
 void Layer::export_region_fill_surfaces_to_svg(const char *path) const
 {
     BoundingBox bbox;
-    for (const LayerRegion *region : m_regions)
+    for (const LayerRegionUPtr &region : m_regions)
         for (const Surface &surface : region->slices())
             bbox.merge(get_extents(surface.expolygon));
     Point legend_size = export_surface_type_legend_to_svg_box_size();
@@ -1303,7 +1371,7 @@ void Layer::export_region_fill_surfaces_to_svg(const char *path) const
 
     SVG svg(path, bbox);
     const float transparency = 0.5f;
-    for (const LayerRegion *region : m_regions)
+    for (const LayerRegionUPtr &region : m_regions)
         for (const Surface &surface : region->slices())
             svg.draw(surface.expolygon, surface_type_to_color_name(surface.surface_type), transparency);
     export_surface_type_legend_to_svg(svg, legend_pos);
@@ -1317,39 +1385,48 @@ void Layer::export_region_fill_surfaces_to_svg_debug(const char *name) const
     this->export_region_fill_surfaces_to_svg(debug_out_path("Layer-fill_surfaces-%s-%d.svg", name, idx ++).c_str());
 }
 
-void SupportLayer::simplify_support_extrusion_path() {
-    const PrintConfig& print_config = this->object()->print()->config();
+void simplify_support_extrusion_path(Layer &layer) {
+    const PrintConfig& print_config = layer.object()->print()->config();
     const bool spiral_mode = print_config.spiral_vase;
     const bool enable_arc_fitting = print_config.arc_fitting != ArcFittingType::Disabled && !spiral_mode;
     coordf_t scaled_resolution = scale_d(print_config.resolution.value);
     if (enable_arc_fitting) {
-        scaled_resolution = scale_d(print_config.arc_fitting_resolution.get_abs_value(unscaled(scaled_resolution)));
+        scaled_resolution = scale_d(print_config.arc_fitting_resolution.get_effective_value(unscaled(scaled_resolution)));
     }
     if (scaled_resolution == 0) scaled_resolution = enable_arc_fitting ? SCALED_EPSILON * 2 : SCALED_EPSILON;
-    SimplifyVisitor visitor{ scaled_resolution , enable_arc_fitting ? print_config.arc_fitting : ArcFittingType::Disabled, &print_config.arc_fitting_tolerance, enable_arc_fitting ? SCALED_EPSILON * 2 : SCALED_EPSILON};
-    this->support_fills.visit(visitor);
-}
-
-BoundingBox get_extents(const LayerRegion &layer_region)
-{
-    BoundingBox bbox;
-    if (! layer_region.slices().empty()) {
-        bbox = get_extents(layer_region.slices().surfaces.front());
-        for (auto it = layer_region.slices().surfaces.cbegin() + 1; it != layer_region.slices().surfaces.cend(); ++ it)
-            bbox.merge(get_extents(*it));
+    SimplifyVisitor visitor{scaled_resolution,
+                            enable_arc_fitting ? print_config.arc_fitting : ArcFittingType::Disabled,
+                            false,
+                            &print_config.arc_fitting_tolerance,
+                            enable_arc_fitting ? SCALED_EPSILON * 2 : SCALED_EPSILON};
+    for (LayerSliceIsland &island : layer.islands()) {
+        for (LayerRegionIsland &region_island : island.regions_islands()) {
+            if (region_island.has_extrusion(LayerRegionIsland::SUPPORT)) {
+                visitor.traverse(region_island.mutable_extrusion(LayerRegionIsland::SUPPORT));
+            }
+            if (region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE)) {
+                visitor.traverse(region_island.mutable_extrusion(LayerRegionIsland::SUPPORT_INTERFACE));
+            }
+        }
     }
-    return bbox;
 }
 
-BoundingBox get_extents(const LayerRegionPtrs &layer_regions)
-{
-    BoundingBox bbox;
-    if (!layer_regions.empty()) {
-        bbox = get_extents(*layer_regions.front());
-        for (auto it = layer_regions.begin() + 1; it != layer_regions.end(); ++it)
-            bbox.merge(get_extents(**it));
+ExtrusionRole support_layer_role(const Layer &layer) {
+    // Track both buckets separately: SupportMaterialInterface already contains
+    // the SupportMaterial bit, so OR-ing the two roles would hide a layer that
+    // needs both the base and the interface extruder.
+    bool has_base = false;
+    bool has_interface = false;
+    for (const LayerSliceIsland &island : layer.islands()) {
+        for (const LayerRegionIsland &region_island : island.regions_islands()) {
+            has_base = has_base || region_island.has_extrusion(LayerRegionIsland::SUPPORT);
+            has_interface = has_interface || region_island.has_extrusion(LayerRegionIsland::SUPPORT_INTERFACE);
+        }
     }
-    return bbox;
+    if (has_base && has_interface)
+        return ExtrusionRole::Mixed;
+    if (has_base)
+        return ExtrusionRole::SupportMaterial;
+    return has_interface ? ExtrusionRole::SupportMaterialInterface : ExtrusionRole::None;
 }
-
 }
