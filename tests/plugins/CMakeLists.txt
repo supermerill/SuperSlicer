@@ -551,7 +551,14 @@ if (TARGET python_plugin_loader)
     # own package. Recreate that installed layout around the test executable so
     # tests exercise the same path instead of relying on scripts embedded in
     # the bridge package.
-    set(_python_test_runtime_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    # Match the test executable's default output directory without referring to
+    # the test target, which would make it depend on this runtime target.
+    get_property(_python_test_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if (_python_test_multi_config)
+        set(_python_test_runtime_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    else ()
+        set(_python_test_runtime_directory "${CMAKE_CURRENT_BINARY_DIR}")
+    endif ()
     set(_python_plugin_package_ids
         python.example.noop
         python.perimeter.post_process.hairy_object
