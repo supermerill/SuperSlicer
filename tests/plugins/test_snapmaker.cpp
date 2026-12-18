@@ -2557,9 +2557,9 @@ TEST_CASE("Snapmaker wraps commands, colors and optional PNG images", "[plugins]
     CHECK(output.find("; First\n; Second\n; G1 X99\n\n; external perimeter extrusion width = 0.40mm\n\n"
                       "; EXECUTABLE_BLOCK_START\nG1 X1\n; EXECUTABLE_BLOCK_END\n; total layers count = 7\n") != std::string::npos);
     const std::string merged = "#123456;#222222;#334455;#444444";
-    CHECK(output.find("\n; Slic3r_config = begin\n; extruder_colour = " + merged +
+    CHECK(output.find("\n; " SLIC3R_APP_NAME "_config = begin\n; extruder_colour = " + merged +
                       "\n; filament_colour = " + merged + "\n; filament_multi_colors = " + merged +
-                      "\n; Slic3r_config = end\n") != std::string::npos);
+                      "\n; " SLIC3R_APP_NAME "_config = end\n") != std::string::npos);
 
     if (scenario != 0) {
         CHECK(probe.renders == (scenario == 1 ? 2u : 0u));
@@ -2650,13 +2650,14 @@ TEST_CASE("Snapmaker refuses unsafe destinations and cleans an interrupted expor
 }
 
 namespace {
-// Return the Snapmaker staging file (.snapmaker-*) whose last line is "; Slic3r_config = end",
-// or an empty path if none has that line yet.
+// Return the Snapmaker staging file (".snapmaker-*") whose last line is
+// the configuration block footer ("; " SLIC3R_APP_NAME "_config = end"),
+// or an empty path if no such file exists yet.
 std::filesystem::path closed_snapmaker_sibling(const std::filesystem::path &directory);
 
 std::filesystem::path closed_snapmaker_sibling(const std::filesystem::path &directory)
 {
-    const std::string footer = "; Slic3r_config = end\n";
+    const std::string footer = "; " SLIC3R_APP_NAME "_config = end\n";
     for (const std::filesystem::directory_entry &entry : std::filesystem::directory_iterator(directory)) {
         if (entry.path().filename().u8string().find(".snapmaker-") != 0 ||
             entry.file_size() < footer.size())
@@ -3001,10 +3002,10 @@ TEST_CASE("Snapmaker slices and exports four colored tools", "[plugins][snapmake
         }
         const std::string tail = output.substr(exec_end);
         const std::string merged = "#C00000;#00A000;#0000C0;#A0A000";
-        CHECK(tail.find("\n; Slic3r_config = begin\n") != std::string::npos);
+        CHECK(tail.find("\n; " SLIC3R_APP_NAME "_config = begin\n") != std::string::npos);
         for (const std::string key : {"extruder_colour", "filament_colour", "filament_multi_colors"})
             CHECK(tail.find("\n; " + key + " = " + merged + "\n") != std::string::npos);
-        CHECK(tail.find("\n; Slic3r_config = end\n") != std::string::npos);
+        CHECK(tail.find("\n; " SLIC3R_APP_NAME "_config = end\n") != std::string::npos);
         CHECK(output.find("THUMBNAIL_BLOCK") == std::string::npos);
         if (test.name == "notes")
             CHECK(output.find("\n; Four-tool STL\n\n") != std::string::npos);
