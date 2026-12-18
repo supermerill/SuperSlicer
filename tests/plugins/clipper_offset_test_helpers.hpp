@@ -79,6 +79,14 @@ Slic3r::Polygon star_mm(double x,
 Slic3r::Polygon comb_mm(double tooth_width, size_t teeth, double tooth_height);
 Slic3r::ExPolygon with_holes(const Slic3r::Polygon &contour,
                              const Slic3r::Polygons &holes);
+// std::uniform_int_distribution and std::shuffle are implementation-defined, so the same seed
+// draws different values with MSVC and libstdc++. These helpers draw the same values everywhere.
+int portable_uniform_int(std::mt19937 &rng, int min, int max);
+template<typename T> void portable_shuffle(std::vector<T> &values, std::mt19937 &rng)
+{
+    for (size_t index = values.size(); index > 1; --index)
+        std::swap(values[index - 1], values[size_t(portable_uniform_int(rng, 0, int(index - 1)))]);
+}
 std::vector<Slic3r::ExPolygon> random_disjoint_holed_rectangles(std::mt19937 &rng);
 
 Slic3r::ClipperLib::JoinType legacy_join(clipper_join_type_t join);

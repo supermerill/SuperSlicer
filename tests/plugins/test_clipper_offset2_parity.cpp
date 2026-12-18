@@ -581,11 +581,10 @@ void run_random_case2()
     const unsigned int seed = 0x0ff5e72u;
     std::mt19937 rng(seed);
     const std::vector<Offset2Params> matrix = offset2_matrix({});
-    std::uniform_int_distribution<size_t> matrix_distribution(0, matrix.size() - 1);
 
     for (size_t iteration = 0; iteration < 300; ++iteration) {
         const std::vector<Slic3r::ExPolygon> inputs = random_disjoint_holed_rectangles(rng);
-        const Offset2Params params = matrix[matrix_distribution(rng)];
+        const Offset2Params params = matrix[size_t(portable_uniform_int(rng, 0, int(matrix.size()) - 1))];
         Slic3r::PluginStorage plugin_storage;
         storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
         const Slic3r::ExPolygons api = api_offset2_expolygons(storage, inputs, params);

@@ -1602,14 +1602,12 @@ TEST_CASE("Random disjoint holed rectangles", "[plugins][clipper][clipper-offset
          {0., CLIPPER_JOIN_MITER, 10.},
          {0., CLIPPER_JOIN_SQUARE, 3.},
          {0., CLIPPER_JOIN_ROUND, scale_d(0.005)}};
-    std::uniform_int_distribution<size_t> delta_index_distribution(0, deltas.size() - 1);
-    std::uniform_int_distribution<size_t> join_index_distribution(0, joins.size() - 1);
 
     for (int iteration = 0; iteration < 300; ++iteration) {
         const std::vector<Slic3r::ExPolygon> inputs = random_disjoint_holed_rectangles(rng);
 
-        const double delta_mm = deltas[delta_index_distribution(rng)];
-        OffsetParams params = joins[join_index_distribution(rng)];
+        const double delta_mm = deltas[size_t(portable_uniform_int(rng, 0, int(deltas.size()) - 1))];
+        OffsetParams params = joins[size_t(portable_uniform_int(rng, 0, int(joins.size()) - 1))];
         params.delta_mm = delta_mm;
         Slic3r::PluginStorage plugin_storage;
         storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);

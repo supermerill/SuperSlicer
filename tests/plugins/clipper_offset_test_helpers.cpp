@@ -333,27 +333,28 @@ Slic3r::ExPolygon with_holes(const Slic3r::Polygon &contour,
     return result;
 }
 
+int portable_uniform_int(std::mt19937 &rng, int min, int max)
+{
+    const uint64_t range = uint64_t(int64_t(max) - int64_t(min) + 1);
+    return int(int64_t(min) + int64_t((uint64_t(rng()) * range) >> 32));
+}
+
 std::vector<Slic3r::ExPolygon> random_disjoint_holed_rectangles(std::mt19937 &rng)
 {
-    std::uniform_int_distribution<int> rectangle_count_distribution(1, 3);
-    std::uniform_int_distribution<int> size_distribution(10, 30);
-    std::uniform_int_distribution<int> hole_count_distribution(0, 2);
-    const int rectangle_count = rectangle_count_distribution(rng);
+    const int rectangle_count = portable_uniform_int(rng, 1, 3);
     std::vector<int> cells{0, 1, 2};
-    std::shuffle(cells.begin(), cells.end(), rng);
+    portable_shuffle(cells, rng);
     std::vector<Slic3r::ExPolygon> inputs;
 
     for (int rectangle_index = 0; rectangle_index < rectangle_count; ++rectangle_index) {
-        const int width = size_distribution(rng);
-        const int height = size_distribution(rng);
-        std::uniform_int_distribution<int> x_offset_distribution(1, 39 - width);
-        std::uniform_int_distribution<int> y_offset_distribution(1, 39 - height);
-        const int min_x = cells[rectangle_index] * 40 + x_offset_distribution(rng);
-        const int min_y = y_offset_distribution(rng);
+        const int width = portable_uniform_int(rng, 10, 30);
+        const int height = portable_uniform_int(rng, 10, 30);
+        const int min_x = cells[rectangle_index] * 40 + portable_uniform_int(rng, 1, 39 - width);
+        const int min_y = portable_uniform_int(rng, 1, 39 - height);
         const int max_x = min_x + width;
         const int max_y = min_y + height;
         Slic3r::ExPolygon expolygon(rectangle_mm(min_x, min_y, max_x, max_y));
-        const int requested_holes = hole_count_distribution(rng);
+        const int requested_holes = portable_uniform_int(rng, 0, 2);
         const int max_hole_width = std::min(8, width - 2);
         const int max_hole_height = std::min(8, height - 2);
         std::vector<IntegerRect> hole_rectangles;
@@ -362,13 +363,10 @@ std::vector<Slic3r::ExPolygon> random_disjoint_holed_rectangles(std::mt19937 &rn
              ++hole_index) {
             bool placed = false;
             for (int attempt = 0; attempt < 100 && !placed; ++attempt) {
-                std::uniform_int_distribution<int> hole_width_distribution(2, max_hole_width);
-                std::uniform_int_distribution<int> hole_height_distribution(2, max_hole_height);
-                const int hole_width = hole_width_distribution(rng);
-                const int hole_height = hole_height_distribution(rng);
-                std::uniform_int_distribution<int> hole_x_distribution(min_x + 1, max_x - hole_width - 1);
-                std::uniform_int_distribution<int> hole_y_distribution(min_y + 1, max_y - hole_height - 1);
-                const IntegerRect candidate{hole_x_distribution(rng), hole_y_distribution(rng), 0, 0};
+                const int hole_width = portable_uniform_int(rng, 2, max_hole_width);
+                const int hole_height = portable_uniform_int(rng, 2, max_hole_height);
+                const IntegerRect candidate{portable_uniform_int(rng, min_x + 1, max_x - hole_width - 1),
+                                            portable_uniform_int(rng, min_y + 1, max_y - hole_height - 1), 0, 0};
                 IntegerRect actual = candidate;
                 actual.max_x = actual.min_x + hole_width;
                 actual.max_y = actual.min_y + hole_height;
@@ -386,7 +384,7 @@ std::vector<Slic3r::ExPolygon> random_disjoint_holed_rectangles(std::mt19937 &rn
         }
         inputs.push_back(std::move(expolygon));
     }
-    std::shuffle(inputs.begin(), inputs.end(), rng);
+    portable_shuffle(inputs, rng);
     return inputs;
 }
 
