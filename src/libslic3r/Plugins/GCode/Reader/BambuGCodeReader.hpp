@@ -50,11 +50,12 @@ with a strict integer parse:
     consume_text_command() first. Neutral forms such as `G29.2` and `M620.1`
     without X, Y or Z publish an unchanged state.
 
-The Reader reports UNSUPPORTED_STATE_EFFECT and invalidates state for `G29`
-(probing, final position unknown), `G29.1` (Z offset), and `M620.1` with an
-X, Y or Z parameter (toolhead path during an AMS filament change). Unrecognized
-commands such as `M1020` produce only a diagnostic. `T255`, `T1000` and `T65535`
-stay plain tool selections, as in the Marlin 2 Reader.
+The Reader invalidates the recorded state without a diagnostic for
+`G29` (probing, final position unknown), `G29.1` (Z offset), and `M620.1` with
+an X, Y, or Z parameter (toolhead path during an AMS filament change).
+Unrecognized commands such as `M1020` produce only an `UNKNOWN_COMMAND`
+diagnostic. `T255`, `T1000`, and `T65535` are plain tool selections, as in the
+Marlin 2 Reader.
 
 The detection probe returns 0 unless a comment line before the first
 executable command contains a marker only Bambu printers produce

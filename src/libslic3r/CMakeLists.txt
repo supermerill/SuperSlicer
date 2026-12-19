@@ -202,6 +202,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/gcode/GCodeTextEnvelope.hpp
 	Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.cpp
 	Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.hpp
+	Api/plugin/cpp/gcode/KlipperKnownCommands.hpp
 	Api/plugin/cpp/gcode/DefaultExtruder.cpp
 	Api/plugin/cpp/gcode/DefaultExtruder.hpp
 	Api/plugin/cpp/gcode/DefaultGCodeFirmwareSession.cpp

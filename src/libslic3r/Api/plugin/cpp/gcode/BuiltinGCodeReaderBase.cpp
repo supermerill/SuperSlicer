@@ -375,6 +375,20 @@ bool BuiltinGCodeReaderBase::has_unsupported_state_effect(char, uint32_t) const
     return false;
 }
 
+std::optional<KnownCommandEffect> BuiltinGCodeReaderBase::known_command_effect(std::string_view) const
+{
+    return std::nullopt;
+}
+
+std::optional<KnownCommandEffect> BuiltinGCodeReaderBase::find_known_command(const KnownCommand *table, size_t size,
+                                                                             std::string_view command)
+{
+    for (size_t index = 0; index < size; ++index)
+        if (table[index].command == command)
+            return table[index].effect;
+    return std::nullopt;
+}
+
 std::optional<raw_gcode_reader_marker_type>
 BuiltinGCodeReaderBase::marker_type(char, uint32_t) const
 {
@@ -496,6 +510,13 @@ void BuiltinGCodeReaderBase::publish_unknown(PluginCall run_context,
                                              raw_gcode_reader_diagnostic_type diagnostic) const
 {
     publish_diagnostic(run_context, context, state, diagnostic);
+    publish_state_invalidation(run_context, context, state);
+}
+
+void BuiltinGCodeReaderBase::publish_state_invalidation(PluginCall run_context,
+                                                        const run_ctx_gcode_reader &context,
+                                                        GCodeStateTracker &state) const
+{
     // A recognized command with unresolved effects may have changed any portable
     // or private value. Send an INVALIDATE item for each so downstream writers
     // re-establish state explicitly instead of continuing from stale data.
@@ -512,6 +533,34 @@ void BuiltinGCodeReaderBase::publish_unknown(PluginCall run_context,
             items.push_back(item);
     }
     publish_items(run_context, context, state, RAW_GCODE_READER_EVENT_INVALIDATE, items);
+}
+
+void BuiltinGCodeReaderBase::publish_position_invalidation(PluginCall run_context,
+                                                           const run_ctx_gcode_reader &context,
+                                                           GCodeStateTracker &state) const
+{
+    std::vector<raw_gcode_reader_event_item> items;
+    for (const uint32_t type : {uint32_t(RAW_GCODE_READER_ITEM_X), uint32_t(RAW_GCODE_READER_ITEM_Y),
+                                uint32_t(RAW_GCODE_READER_ITEM_Z)})
+        if (const std::optional<double> value = state.value(type))
+            items.push_back({type, 0, *value});
+    publish_items(run_context, context, state, RAW_GCODE_READER_EVENT_INVALIDATE, items);
+}
+
+bool BuiltinGCodeReaderBase::consume_known_command(PluginCall run_context,
+                                                   const run_ctx_gcode_reader &context,
+                                                   GCodeStateTracker &state,
+                                                   std::string_view command) const
+{
+    const std::optional<KnownCommandEffect> effect = known_command_effect(command);
+    if (!effect)
+        return false;
+    switch (*effect) {
+    case KnownCommandEffect::Neutral: publish_state_update(run_context, context, state); break;
+    case KnownCommandEffect::MovesHead: publish_position_invalidation(run_context, context, state); break;
+    case KnownCommandEffect::ResetsState: publish_state_invalidation(run_context, context, state); break;
+    }
+    return true;
 }
 
 void BuiltinGCodeReaderBase::process_G28(
@@ -791,9 +840,12 @@ void BuiltinGCodeReaderBase::consume_line(PluginCall run_context,
         if (command == "T-1")
             return publish_items(run_context, context, state, RAW_GCODE_READER_EVENT_INVALIDATE,
                                  {{RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0, 0.0}});
-        if (!number)
-            return publish_diagnostic(run_context, context, state,
-                                      RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
+        if (!number) {
+            if (!consume_known_command(run_context, context, state, command))
+                publish_diagnostic(run_context, context, state,
+                                   RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
+            return;
+        }
         if (consume_numeric_command(run_context, context, state, line,
                                     letter, *number))
             return;
@@ -802,21 +854,18 @@ void BuiltinGCodeReaderBase::consume_line(PluginCall run_context,
             publish_diagnostic(
                 run_context, context, state,
                 RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
-            return;
         } else if (is_neutral_command(letter, *number)) {
             // A neutral command is known not to change any modeled machine
             // state. Keep an event for its source line without warning.
+            publish_state_update(run_context, context, state);
         } else if (command_action) {
             publish_items(run_context, context, state,
                           RAW_GCODE_READER_EVENT_MARKER,
                           {{RAW_GCODE_READER_ITEM_MARKER, 0, double(*command_action)}});
-            return;
-        } else {
+        } else if (!consume_known_command(run_context, context, state, command)) {
             publish_diagnostic(run_context, context, state,
                                RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
-            return;
         }
-        publish_state_update(run_context, context, state);
     });
 }
 

@@ -1668,10 +1668,10 @@ TEST_CASE("Bambu G-code reader keeps state across Bambu-only commands",
         "M976 S1 P1\nM400 P100\nM991 S0 P1\nM106 P2 S178\nM106 P3 S153\n"
         "G29.2 S1\nM625\n"
         "G1 X40 Y10 E1\n";
-    // G90, M83, G1 and M106 are known to the Marlin 2 reader; the 13 other
-    // commands (M620, M620.1, M621, M624, M981, M1002, M622, M623, M976, M400,
-    // M991, G29.2 and M625) are Bambu-only and unknown to it.
-    constexpr size_t bambu_only_commands = 13;
+    // G90, M83, G1, M106 and M400 are known to the Marlin 2 reader; the 12 other
+    // commands (M620, M620.1, M621, M624, M981, M1002, M622, M623, M976, M991,
+    // G29.2 and M625) are Bambu-only and unknown to it.
+    constexpr size_t bambu_only_commands = 12;
 
     SECTION("the Bambu reader publishes no diagnostic and loses no segment") {
         ReaderProbe probe;
@@ -2068,9 +2068,9 @@ TEST_CASE("Bambu G-code reader treats the listed commands as neutral",
         check_same_machine_state(before, *probe.final_state);
     }
 
-    // Known commands that move the head or change the Z offset report a diagnostic and
-    // invalidate state. Unrecognized commands that resemble listed Bambu sub-codes
-    // report only an unknown-command diagnostic.
+    // Known commands that move the head or change the Z offset invalidate the recorded state
+    // without a diagnostic. Unrecognized commands that resemble listed Bambu sub-codes report only
+    // an unknown-command diagnostic.
     for (const char *command : {"G29", "G29.1 Z0.1", "M620.1 X54 Y0 F21000 P0",
                                 "M620.1 X54", "M620.1 Y0", "M620.1 Z2",
                                 "M620.12 A0", "M622.2 S1"}) {
@@ -2083,14 +2083,16 @@ TEST_CASE("Bambu G-code reader treats the listed commands as neutral",
         REQUIRE(probe.final_state);
         const bool invalidates = std::string_view(command) != "M620.12 A0" &&
                                  std::string_view(command) != "M622.2 S1";
-        REQUIRE(probe.observed.size() == (invalidates ? 2u : 1u));
-        CHECK(probe.observed[0].diagnostic ==
-              (invalidates ? RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT :
-                             RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND));
+        REQUIRE(probe.observed.size() == 1u);
         if (invalidates) {
-            CHECK(probe.observed[1].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+            CHECK(probe.observed[0].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+            CHECK_FALSE(probe.observed[0].diagnostic);
             CHECK_FALSE(probe.final_state->x());
+            CHECK_FALSE(probe.final_state->y());
+            CHECK_FALSE(probe.final_state->z());
+            CHECK_FALSE(probe.final_state->active_tool());
         } else {
+            CHECK(probe.observed[0].diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
             check_same_machine_state(before, *probe.final_state);
         }
     }
@@ -2322,14 +2324,15 @@ TEST_CASE("Klipper G-code reader resolves configured tool names conservatively",
     CHECK(invalid_parameters_probe.observed[0].diagnostic ==
           RAW_GCODE_READER_DIAGNOSTIC_INVALID_COMMAND_PARAMETERS);
 
-    ReaderProbe unsupported_effect_probe;
-    unsupported_effect_probe.chunks = {"M201 X1200\n"};
+    // Klipper does not document M201: the Reader reports it as unknown without changing state.
+    ReaderProbe machine_limit_probe;
+    machine_limit_probe.chunks = {"M201 X1200\n"};
     REQUIRE(execute_reader(
-        "gcode.reader.klipper", unsupported_effect_probe, initial, &print) ==
+        "gcode.reader.klipper", machine_limit_probe, initial, &print) ==
         RAW_PLUGIN_EXECUTION_SUCCESS);
-    REQUIRE(unsupported_effect_probe.observed.size() == 1);
-    CHECK(unsupported_effect_probe.observed[0].diagnostic ==
-          RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+    REQUIRE(machine_limit_probe.observed.size() == 1);
+    CHECK(machine_limit_probe.observed[0].diagnostic ==
+          RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
 }
 
 TEST_CASE("Klipper heater commands round-trip through named Reader events",
@@ -2572,6 +2575,87 @@ TEST_CASE("Dialect G-code readers preserve state across recognized control comma
     const slic3r_api::GCodeStateTracker unknown_marlin = read_gcode(
         orchestrator, nullptr, "gcode.reader.marlin2", initial, "M9999\n");
     check_same_machine_state(slic3r_api::GCodeStateTracker(initial), unknown_marlin);
+}
+
+// Each Reader follows the commands documented for its firmware. A documented command publishes no diagnostic and
+// invalidates only what it can change. An undocumented command is reported as unknown and changes no state.
+TEST_CASE("Dialect G-code readers follow the commands documented for their firmware",
+          "[plugins][gcode][reader][dialects]")
+{
+    ensure_plugin_test_runtime_initialized();
+    std::vector<raw_gcode_reader_event_item> initial_items;
+    const raw_gcode_reader_state initial = initial_state(initial_items);
+    std::vector<raw_gcode_reader_event_item> reprap_initial_items;
+    const raw_gcode_reader_state reprap_initial = initial_state(
+        reprap_initial_items, reprap_reader_state_id());
+
+    enum class Expected { Neutral, MovesHead, ResetsState, Unknown };
+    const auto check = [](const char *reader_id, const raw_gcode_reader_state &state,
+                          std::initializer_list<std::pair<const char *, Expected>> commands) {
+        for (const auto &[command, expected] : commands) {
+            CAPTURE(reader_id, command);
+            const std::string text = std::string(command) + "\n";
+            ReaderProbe probe;
+            probe.chunks = {text};
+            REQUIRE(execute_reader(reader_id, probe, state) == RAW_PLUGIN_EXECUTION_SUCCESS);
+            REQUIRE(probe.final_state);
+            REQUIRE(probe.observed.size() == 1);
+            const ObservedEvent &event = probe.observed.front();
+            const slic3r_api::GCodeStateTracker before(state);
+            switch (expected) {
+            case Expected::Neutral:
+                CHECK(event.kind == RAW_GCODE_READER_EVENT_STATE_UPDATE);
+                CHECK_FALSE(event.diagnostic);
+                check_same_machine_state(before, *probe.final_state);
+                break;
+            case Expected::MovesHead:
+                CHECK(event.kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+                CHECK_FALSE(event.diagnostic);
+                CHECK_FALSE(probe.final_state->x());
+                CHECK_FALSE(probe.final_state->y());
+                CHECK_FALSE(probe.final_state->z());
+                REQUIRE(probe.final_state->active_tool());
+                CHECK(*probe.final_state->active_tool() == *before.active_tool());
+                break;
+            case Expected::ResetsState:
+                CHECK(event.kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+                CHECK_FALSE(event.diagnostic);
+                CHECK_FALSE(probe.final_state->x());
+                CHECK_FALSE(probe.final_state->active_tool());
+                break;
+            case Expected::Unknown:
+                CHECK(event.diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
+                check_same_machine_state(before, *probe.final_state);
+                break;
+            }
+        }
+    };
+
+    using E = Expected;
+    check("gcode.reader.marlin2", initial,
+          {{"G10", E::Neutral}, {"G11", E::Neutral}, {"M73 P10 R5", E::Neutral}, {"M201 X1000 Y1000", E::Neutral},
+           {"M203 X300", E::Neutral}, {"M205 X8 Y8", E::Neutral}, {"M400", E::Neutral}, {"M593 F40", E::Neutral},
+           {"M900 K0.02", E::Neutral}, {"M906 E800", E::Neutral}, {"G29", E::MovesHead}, {"G27", E::MovesHead},
+           {"M303 E0 S200 C3", E::ResetsState}, {"M566 X600", E::Unknown}, {"M572 D0 S0.02", E::Unknown}});
+    check("gcode.reader.marlin1", initial,
+          {{"M73 P10", E::Neutral}, {"M201 X1000", E::Neutral}, {"M900 K0.02", E::Neutral}, {"G29", E::MovesHead},
+           {"M593 F40", E::Unknown}, {"M572 D0 S0.02", E::Unknown}});
+    check("gcode.reader.prusa", initial,
+          {{"M862.3 P \"MK3S\"", E::Neutral}, {"M73 Q10 S5", E::Neutral}, {"M900 K0", E::Neutral},
+           {"M572 S0.03", E::Neutral}, {"G10", E::Neutral}, {"G80", E::MovesHead}, {"P0", E::MovesHead},
+           {"M566 X600", E::Unknown}, {"G38.2 X10", E::Unknown}});
+    check("gcode.reader.sprinter", initial,
+          {{"M202 X200", E::Neutral}, {"M203 S1", E::Neutral}, {"M400", E::Neutral}, {"M206 X1", E::MovesHead},
+           {"G10", E::Unknown}, {"M900 K0.02", E::Unknown}, {"M73 P10", E::Unknown}});
+    check("gcode.reader.klipper", initial,
+          {{"G10", E::Neutral}, {"M73 P10", E::Neutral}, {"SET_VELOCITY_LIMIT ACCEL=500", E::Neutral},
+           {"SET_PRESSURE_ADVANCE ADVANCE=0.04", E::Neutral}, {"SET_PRINT_STATS_INFO CURRENT_LAYER=2", E::Neutral},
+           {"BED_MESH_CALIBRATE", E::MovesHead}, {"QUAD_GANTRY_LEVEL", E::MovesHead},
+           {"TURN_OFF_HEATERS", E::ResetsState}, {"M201 X1000", E::Unknown}, {"M900 K0.02", E::Unknown},
+           {"PRINT_START", E::Unknown}});
+    check("gcode.reader.reprap", reprap_initial,
+          {{"M906 E800", E::Neutral}, {"M73 P10", E::Neutral}, {"M290 S0.05", E::Neutral}, {"G29", E::MovesHead},
+           {"G30", E::MovesHead}, {"M900 K0.02", E::Unknown}});
 }
 
 TEST_CASE("G-code reader detection uses confidence priority and stable identifiers",

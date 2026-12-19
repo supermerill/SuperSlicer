@@ -56,9 +56,9 @@ protected:
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               const GCodeLineParser::GCodeLine &line) const = 0;
-    bool is_neutral_command(char letter, uint32_t number) const override;
-    bool has_unsupported_state_effect(char letter,
-                                      uint32_t number) const override;
+    // Return the effect of a Marlin G-code index command without a dedicated handler.
+    // When marlin2 is true, include commands introduced in Marlin 2.
+    static std::optional<KnownCommandEffect> marlin_command_effect(std::string_view command, bool marlin2);
     std::optional<raw_gcode_reader_marker_type> marker_type(
         char letter, uint32_t number) const override;
 };

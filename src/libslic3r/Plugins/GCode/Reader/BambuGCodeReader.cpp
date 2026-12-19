@@ -96,7 +96,7 @@ Representative direct calls (branches are not a timeline):
         |-- Marlin2GCodeReader::consume_text_command()
         |-- line.command()
         |-- line.has_parameter()
-        |-- publish_unknown(): warn and invalidate state for unmodeled moves
+        |-- publish_state_invalidation(): invalidate the recorded state without a diagnostic
         `-- publish_state_update()
 
     BambuGCodeReader::probe_impl()
@@ -199,14 +199,14 @@ bool BambuGCodeReader::consume_text_command(
         // Only the form with coordinates describes a toolhead path.
         if (line.has_parameter('X') || line.has_parameter('Y') ||
             line.has_parameter('Z'))
-            publish_unknown(run_context, context, state, RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+            publish_state_invalidation(run_context, context, state);
         else
             publish_state_update(run_context, context, state);
         return true;
     }
     // Probing and Z offset changes can leave the recorded coordinates stale.
     if (command == "G29" || command == "G29.1") {
-        publish_unknown(run_context, context, state, RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+        publish_state_invalidation(run_context, context, state);
         return true;
     }
     for (const std::string_view subcode : k_neutral_subcodes) {

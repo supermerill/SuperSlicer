@@ -20,6 +20,7 @@
 #include <fast_float/fast_float.h>
 
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
+#include "libslic3r/Api/plugin/cpp/gcode/KlipperKnownCommands.hpp"
 
 /*
 Read Snapmaker U1 G-code for the viewer and the firmware script interpreter.
@@ -59,9 +60,9 @@ state; recognized commands can invalidate state explicitly.
         |       `-- process_M204(): update shared acceleration
         `-- erase_object_registry(): end the lifetime of the tracker's name lookup
 
-    is_neutral_command() / has_unsupported_state_effect() / marker_type()
-        Classify borrowed command values so the common parser can preserve state,
-        report an unsupported effect or publish a pause or color-change marker.
+    known_command_effect() / marker_type()
+        Look up documented Klipper commands in the shared table and classify
+        pause or color-change markers.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Reader {
@@ -427,9 +428,7 @@ void SnapmakerGCodeReader::process_SET_PRESSURE_ADVANCE(
             return;
         }
     }
-    publish_diagnostic(
-        run_context, context, state,
-        RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+    publish_state_update(run_context, context, state);
 }
 
 void SnapmakerGCodeReader::publish_named_heater_event(
@@ -640,18 +639,9 @@ void SnapmakerGCodeReader::process_M106_M107(
     BuiltinGCodeReaderBase::process_M106_M107(run_context, context, state, line, number);
 }
 
-bool SnapmakerGCodeReader::is_neutral_command(char letter, uint32_t number) const
+std::optional<KnownCommandEffect> SnapmakerGCodeReader::known_command_effect(std::string_view command) const
 {
-    return (letter == 'G' && number == 4) || (letter == 'M' && (number == 73 || number == 400));
-}
-
-bool SnapmakerGCodeReader::has_unsupported_state_effect(
-    char letter, uint32_t number) const
-{
-    return (letter == 'G' && (number == 10 || number == 11)) ||
-           (letter == 'M' && (number == 201 || number == 203 || number == 205 ||
-                              number == 566 || number == 572 || number == 900 ||
-                              number == 906));
+    return find_known_command(klipper_known_commands::table, command);
 }
 
 std::optional<raw_gcode_reader_marker_type>

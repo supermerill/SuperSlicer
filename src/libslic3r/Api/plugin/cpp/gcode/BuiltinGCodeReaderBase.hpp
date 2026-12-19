@@ -25,33 +25,53 @@ its parent first, then handles only commands introduced at its own level:
 
     chunks -> complete physical line -> textual dialect hook
                                      -> T-1: invalidate active tool only
+                                     -> non-numeric command:
+                                          firmware table or diagnostic
                                      -> chained numeric dispatchers
                                           +-> common virtual process_*()
                                           `-> dialect virtual process_*()
-                                     -> marker/neutral classification
+                                     -> unsupported-effect / neutral / marker
+                                     -> firmware table
                                      -> unrecognized: diagnostic only
 
     Recognized commands can explicitly invalidate values they cannot resolve.
 
-The textual hook is for commands such as Klipper's NAME=value syntax. A numeric
-dispatcher returns true only after calling a process_*() handler. To add a new
-command, a subclass calls the parent dispatcher and examines the command only
-after a false result. To change a command already known by a parent, it
-overrides that command's virtual process_*() handler instead. The two predicates
-classify commands which either produce a timeline marker or are understood but
-have no portable Reader state item.
+The textual hook handles commands such as Klipper's NAME=value syntax. A numeric
+dispatcher returns true only after calling a process_*() handler. To add a
+command, a subclass calls the parent dispatcher and inspects the command only
+after a false result. To change a command handled by a parent, it overrides that
+command's virtual process_*() handler. The classification hooks identify
+unsupported state effects, neutral commands, and timeline markers. The firmware
+table (known_command_effect()) classifies remaining commands documented by the
+Reader's firmware without emitting a diagnostic.
 
-Returning true from a command hook means that the derived Reader has completely
-handled the command and published the required event. Returning false delegates
-to the next stage. Unrecognized commands emit a diagnostic but preserve
-recorded state, since their actual effects cannot be inferred. A recognized
-command with unresolved effects can explicitly invalidate recorded values.
+Returning true from a command hook means the derived Reader handled the command
+and published its event. Returning false delegates to the next stage.
+Unrecognized commands emit a diagnostic and preserve recorded state. A
+recognized command with unresolved effects can invalidate recorded values.
 
 Plugin instances contain no stream state. Each read creates its own tracker and
 line buffer, so immutable provider instances may be executed concurrently.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Reader {
+
+// Effect of a documented firmware command without a dedicated Reader handler.
+enum class KnownCommandEffect : uint8_t {
+    // Changes no tracked value.
+    Neutral,
+    // Invalidates known X, Y, and Z without a diagnostic.
+    MovesHead,
+    // Invalidates all known values except Reader identity and line number, without a diagnostic.
+    ResetsState
+};
+
+// One documented firmware command, written as its command word in G-code ("G29", "M862.3", "BED_MESH_CALIBRATE").
+struct KnownCommand
+{
+    std::string_view   command;
+    KnownCommandEffect effect;
+};
 
 class BuiltinGCodeReaderBase : public GCodeReaderPluginBase
 {
@@ -90,6 +110,10 @@ protected:
     // when normal command dispatch should continue.
     virtual std::optional<raw_gcode_reader_marker_type> marker_type(
         char letter, uint32_t number) const;
+    // Return the effect of a command documented by this Reader's firmware, or no value if undocumented.
+    // Only commands left unhandled by earlier stages reach this hook. A documented command emits no diagnostic.
+    // An undocumented command emits UNKNOWN_COMMAND. The default documents no command.
+    virtual std::optional<KnownCommandEffect> known_command_effect(std::string_view command) const;
     // Validate provider-private state at both boundaries of one read. The
     // generic base has no private schema; dialects use this hook to reject an
     // incomplete snapshot even when the input stream contains no command.
@@ -226,6 +250,20 @@ protected:
                          GCodeStateTracker &state,
                          raw_gcode_reader_diagnostic_type diagnostic =
                              RAW_GCODE_READER_DIAGNOSTIC_INVALID_COMMAND_PARAMETERS) const;
+    // Invalidate all known values except Reader identity and line number, without a diagnostic.
+    void publish_state_invalidation(PluginCall run_context,
+                                    const run_ctx_gcode_reader &context,
+                                    GCodeStateTracker &state) const;
+    // Invalidate the known X, Y and Z positions without a diagnostic.
+    void publish_position_invalidation(PluginCall run_context,
+                                       const run_ctx_gcode_reader &context,
+                                       GCodeStateTracker &state) const;
+    // Return the effect listed for command in a firmware table, or no value when the table does not list it.
+    static std::optional<KnownCommandEffect> find_known_command(const KnownCommand *table, size_t size,
+                                                                std::string_view command);
+    template<size_t N>
+    static std::optional<KnownCommandEffect> find_known_command(const KnownCommand (&table)[N], std::string_view command)
+    { return find_known_command(table, N, command); }
 
     // Shared parsing helpers are protected so a dialect can use exactly the
     // same strict command and parameter rules as the common parser.
@@ -258,6 +296,11 @@ private:
                       GCodeStateTracker &state,
                       std::string_view text,
                       std::optional<raw_gcode_reader_marker_type> &pending_action) const;
+    // Publish the event for a command in known_command_effect(). Return false if undocumented.
+    bool consume_known_command(PluginCall run_context,
+                               const run_ctx_gcode_reader &context,
+                               GCodeStateTracker &state,
+                               std::string_view command) const;
 };
 
 }}} // namespace slic3r_api::GCodeGeneration::Reader
