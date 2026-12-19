@@ -1911,7 +1911,14 @@ bool GUI_App::on_init_inner()
 
     if (is_editor()) {
         const Http::TlsInitializationResult &tls_initialization = Http::tls_global_init();
-        std::string msg = format_tls_initialization_message(tls_initialization);
+        // Use a detected fallback certificate store without prompting.
+        // Ask the user only when no store is found or curl initialization fails.
+        using CertificateStoreStatus = Http::TlsInitializationResult::CertificateStoreStatus;
+        if (tls_initialization.certificate_store_status == CertificateStoreStatus::FallbackStoreDetected)
+            BOOST_LOG_TRIVIAL(info) << "Using the system SSL certificate store " << tls_initialization.certificate_store_path;
+        const bool needs_consent = tls_initialization.certificate_store_status == CertificateStoreStatus::StoreNotDetected ||
+                                   !tls_initialization.curl_error.empty();
+        std::string msg = needs_consent ? format_tls_initialization_message(tls_initialization) : std::string();
         std::string ssl_cert_store = app_config->get("tls_accepted_cert_store_location");
         bool ssl_accept = app_config->get("tls_cert_store_accepted") == "yes" && ssl_cert_store == Http::tls_system_cert_store();
 

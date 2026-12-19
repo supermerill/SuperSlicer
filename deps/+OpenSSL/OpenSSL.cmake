@@ -25,6 +25,10 @@ ExternalProject_Add(dep_OpenSSL
     BUILD_IN_SOURCE ON
     CONFIGURE_COMMAND ${_conf_cmd} ${_cross_arch}
         "--prefix=${${PROJECT_NAME}_DEP_INSTALL_PREFIX}"
+        # Set OPENSSLDIR to a standard system path instead of the build prefix.
+        # This points OpenSSL's default CA paths to /etc/ssl/cert.pem and /etc/ssl/certs.
+        # It also avoids embedding the build machine path in the binary.
+        --openssldir=/etc/ssl
         ${_cross_comp_prefix_line}
         no-shared
         no-ssl3-method
