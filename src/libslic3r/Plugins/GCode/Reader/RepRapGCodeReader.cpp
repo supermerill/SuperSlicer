@@ -527,15 +527,54 @@ void RepRapGCodeReader::process_M572(
     publish_state_update(run_context, context, state);
 }
 
-bool RepRapGCodeReader::is_neutral_command(char letter, uint32_t number) const
-{
-    return letter == 'G' && number == 4;
-}
+namespace {
 
-bool RepRapGCodeReader::has_unsupported_state_effect(
-    char letter, uint32_t number) const
+constexpr KnownCommandEffect N  = KnownCommandEffect::Neutral;
+constexpr KnownCommandEffect MH = KnownCommandEffect::MovesHead;
+constexpr KnownCommandEffect RS = KnownCommandEffect::ResetsState;
+
+// Commands of the RepRapFirmware G-code dictionary (docs.duet3d.com/User_manual/Reference/Gcodes) without a dedicated
+// handler in this Reader. M98 and M121 can run or restore arbitrary state. M144 switches the bed to its standby
+// temperature.
+constexpr KnownCommand k_reprap_commands[] = {
+    {"G4", N}, {"G17", N}, {"G18", N}, {"G19", N}, {"G29", MH}, {"G30", MH}, {"G31", N}, {"G32", MH},
+    {"G38.2", MH}, {"G38.3", MH}, {"G38.4", MH}, {"G38.5", MH}, {"G53", MH}, {"G54", MH}, {"G55", MH},
+    {"G56", MH}, {"G57", MH}, {"G58", MH}, {"G59", MH}, {"G59.1", MH}, {"G59.2", MH}, {"G59.3", MH}, {"G60", N},
+    {"G68", N}, {"G69", N}, {"G93", N}, {"G94", N},
+    {"M1", N}, {"M2", N}, {"M3", N}, {"M4", N}, {"M5", N}, {"M20", N}, {"M21", N}, {"M22", N}, {"M23", N},
+    {"M24", N}, {"M25", N}, {"M25.1", N}, {"M26", N}, {"M27", N}, {"M28", N}, {"M29", N}, {"M30", N}, {"M32", N},
+    {"M36", N}, {"M36.1", N}, {"M36.2", N}, {"M37", N}, {"M38", N}, {"M39", N}, {"M42", N}, {"M73", N},
+    {"M80", N}, {"M81", N}, {"M92", N}, {"M98", RS}, {"M99", N}, {"M101", N}, {"M102", N}, {"M103", N},
+    {"M105", N}, {"M106.1", N}, {"M108", N}, {"M110", N}, {"M111", N}, {"M112", N}, {"M114", N}, {"M115", N},
+    {"M118", N}, {"M119", N}, {"M120", N}, {"M121", RS}, {"M122", N}, {"M135", N}, {"M143", N}, {"M144", RS},
+    {"M150", N}, {"M200", N}, {"M201.1", N}, {"M206", MH}, {"M207", N}, {"M208", N}, {"M260", N}, {"M260.1", N},
+    {"M260.2", N}, {"M260.3", N}, {"M260.4", N}, {"M261", N}, {"M261.1", N}, {"M261.2", N}, {"M280", N},
+    {"M290", N}, {"M291", N}, {"M292", N}, {"M300", N}, {"M301", N}, {"M302", N}, {"M303", RS}, {"M304", N},
+    {"M305", N}, {"M307", N}, {"M308", N}, {"M309", N}, {"M350", N}, {"M374", N}, {"M375", N}, {"M376", N},
+    {"M400", N}, {"M401", N}, {"M402", N}, {"M404", N}, {"M408", N}, {"M409", N}, {"M425", N}, {"M450", N},
+    {"M451", N}, {"M452", N}, {"M453", N}, {"M470", N}, {"M471", N}, {"M472", N}, {"M500", N}, {"M501", N},
+    {"M502", N}, {"M503", N}, {"M505", N}, {"M505.1", N}, {"M540", N}, {"M550", N}, {"M551", N}, {"M552", N},
+    {"M553", N}, {"M554", N}, {"M555", N}, {"M556", N}, {"M557", N}, {"M558", N}, {"M558.1", N}, {"M558.2", N},
+    {"M558.3", N}, {"M558.4", N}, {"M559", N}, {"M560", N}, {"M561", N}, {"M562", N}, {"M564", N}, {"M567", N},
+    {"M569", N}, {"M569.1", N}, {"M569.2", N}, {"M569.3", N}, {"M569.4", N}, {"M569.5", N}, {"M569.6", MH},
+    {"M569.7", N}, {"M569.8", N}, {"M569.9", N}, {"M570", N}, {"M571", N}, {"M573", N}, {"M574", N}, {"M575", N},
+    {"M576", N}, {"M576.1", N}, {"M576.2", N}, {"M577", N}, {"M578", N}, {"M579", N}, {"M581", N}, {"M581.1", N},
+    {"M582", N}, {"M584", N}, {"M585", MH}, {"M586", N}, {"M586.4", N}, {"M587", N}, {"M587.1", N}, {"M587.2", N},
+    {"M588", N}, {"M589", N}, {"M591", N}, {"M592", N}, {"M593", N}, {"M594", N}, {"M595", N}, {"M596", N},
+    {"M597", N}, {"M598", N}, {"M599", N}, {"M606", N}, {"M650", N}, {"M651", MH}, {"M655", N}, {"M665", N},
+    {"M666", N}, {"M667", N}, {"M669", N}, {"M670", N}, {"M671", N}, {"M672", N}, {"M673", MH}, {"M674", MH},
+    {"M675", MH}, {"M701", RS}, {"M702", RS}, {"M703", N}, {"M750", N}, {"M751", N}, {"M752", MH}, {"M753", N},
+    {"M754", MH}, {"M755", N}, {"M756", N}, {"M851", N}, {"M905", N}, {"M906", N}, {"M911", N}, {"M912", N},
+    {"M913", N}, {"M914", N}, {"M915", N}, {"M916", RS}, {"M917", N}, {"M918", N}, {"M929", N}, {"M950", N},
+    {"M951", N}, {"M952", N}, {"M953", N}, {"M954", N}, {"M955", N}, {"M956", N}, {"M957", N}, {"M959", N},
+    {"M970", N}, {"M970.1", N}, {"M970.2", N}, {"M970.3", N}, {"M997", N}, {"M998", N}, {"M999", RS},
+};
+
+} // namespace
+
+std::optional<KnownCommandEffect> RepRapGCodeReader::known_command_effect(std::string_view command) const
 {
-    return letter == 'M' && (number == 900 || number == 906);
+    return find_known_command(k_reprap_commands, command);
 }
 
 std::optional<raw_gcode_reader_marker_type>

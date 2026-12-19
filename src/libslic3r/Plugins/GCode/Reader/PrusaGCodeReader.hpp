@@ -11,10 +11,10 @@
 Prusa G-code reader
 ===================
 
-Prusa firmware currently uses Marlin 2 movement and state commands, including
-M204 P/T. Its distinct provider identity lets firmware selection and external
-file probing choose Prusa explicitly. M601 is already represented as a marker
-by the shared Marlin-family base.
+Prusa firmware uses Marlin 2 movement and state commands, including M204 P/T.
+Its distinct provider identity lets firmware selection and external file
+probing choose Prusa explicitly. M601 is handled as a pause marker by the
+shared Marlin-family base. Documented commands use a Prusa-specific table.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Reader {
@@ -23,6 +23,9 @@ class PrusaGCodeReader final : public Marlin2GCodeReader
 {
 public:
     explicit PrusaGCodeReader(orchestrator_handle *orchestrator);
+
+protected:
+    std::optional<KnownCommandEffect> known_command_effect(std::string_view command) const override;
 
 private:
     const char *id_impl() const noexcept override;

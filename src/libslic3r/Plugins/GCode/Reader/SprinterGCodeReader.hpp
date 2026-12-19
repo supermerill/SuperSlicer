@@ -11,9 +11,9 @@
 Sprinter G-code reader
 ======================
 
-Sprinter uses M204 P as one physical acceleration register. M572 is a known
-pressure-advance command without a portable state slot, so the Marlin-family
-base accepts it without discarding unrelated state.
+Sprinter uses M204 P as a single physical acceleration register. Documented
+commands follow the command list in Sprinter.pde. Commands not documented by
+Sprinter, such as G10, G11, M73, M572, and M900, are reported as unknown.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Reader {
@@ -28,6 +28,7 @@ protected:
                       const run_ctx_gcode_reader &context,
                       GCodeStateTracker &state,
                       const GCodeLineParser::GCodeLine &line) const override;
+    std::optional<KnownCommandEffect> known_command_effect(std::string_view command) const override;
 
 private:
     const char *id_impl() const noexcept override;

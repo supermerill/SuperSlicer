@@ -56,4 +56,27 @@ void SprinterGCodeReader::process_M204(
                   RAW_GCODE_READER_EVENT_STATE_UPDATE, items);
 }
 
+namespace {
+
+constexpr KnownCommandEffect N  = KnownCommandEffect::Neutral;
+constexpr KnownCommandEffect MH = KnownCommandEffect::MovesHead;
+constexpr KnownCommandEffect RS = KnownCommandEffect::ResetsState;
+
+// Commands listed in the header of Sprinter.pde without a dedicated handler in this Reader.
+// Sprinter's M202 sets the maximum feedrate and its M203 the temperature monitor.
+constexpr KnownCommand k_sprinter_commands[] = {
+    {"G4", N}, {"M20", N}, {"M21", N}, {"M22", N}, {"M23", N}, {"M24", N}, {"M25", N}, {"M26", N}, {"M27", N},
+    {"M28", N}, {"M29", N}, {"M42", N}, {"M80", N}, {"M81", N}, {"M85", N}, {"M92", N}, {"M93", N}, {"M105", N},
+    {"M114", N}, {"M115", N}, {"M119", N}, {"M201", N}, {"M202", N}, {"M203", N}, {"M205", N}, {"M206", MH},
+    {"M301", N}, {"M303", RS}, {"M400", N}, {"M500", N}, {"M501", N}, {"M502", N}, {"M503", N}, {"M602", N},
+    {"M603", N},
+};
+
+} // namespace
+
+std::optional<KnownCommandEffect> SprinterGCodeReader::known_command_effect(std::string_view command) const
+{
+    return find_known_command(k_sprinter_commands, command);
+}
+
 }}} // namespace slic3r_api::GCodeGeneration::Reader

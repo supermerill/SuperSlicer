@@ -1253,28 +1253,15 @@ TEST_CASE("Tool-change unretraction on two STL blocks",
             const bool same_semm_gcode = gcode == reference_gcode;
             CHECK(same_semm_gcode);
         }
-        const std::vector<std::string> lines = split_lines(gcode);
-        std::vector<std::string> expected_warnings;
-        // Allow this Marlin reader diagnostic only on G10/G11. Do not require it: a reader may
-        // model the firmware retraction of G10/G11.
+        // The Marlin readers treat firmware retraction (G10/G11) as neutral: no diagnostic, no warning.
         for (const GCodeProcessorResult::ReaderDiagnostic &diagnostic : result.reader_diagnostics) {
             CAPTURE(diagnostic.line, diagnostic.message);
-            REQUIRE(firmware);
-            REQUIRE(diagnostic.type == RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
-            REQUIRE(diagnostic.line < lines.size());
-            const std::string &line = lines[diagnostic.line];
-            REQUIRE((line == "G10" || line == "G11"));
-            expected_warnings.push_back("G-code Reader 'gcode.reader.marlin2', line " +
-                std::to_string(diagnostic.line + 1) + ": " + diagnostic.message);
+            FAIL_CHECK("unexpected G-code Reader diagnostic");
         }
         for (const slicing_step_t step : {STEP_LAYER_EXTRUSION_EDIT, STEP_GCODE, STEP_EXPORT})
             for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(step).warnings) {
                 INFO(warning.message);
-                if (warning.current) {
-                    REQUIRE(step == STEP_GCODE);
-                    CHECK(std::find(expected_warnings.begin(), expected_warnings.end(), warning.message) !=
-                          expected_warnings.end());
-                }
+                CHECK_FALSE(warning.current);
             }
 
         std::vector<Command> commands;

@@ -67,4 +67,9 @@ void Marlin2GCodeReader::process_M204(
                   RAW_GCODE_READER_EVENT_STATE_UPDATE, items);
 }
 
+std::optional<KnownCommandEffect> Marlin2GCodeReader::known_command_effect(std::string_view command) const
+{
+    return marlin_command_effect(command, true);
+}
+
 }}} // namespace slic3r_api::GCodeGeneration::Reader

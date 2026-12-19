@@ -114,11 +114,8 @@ protected:
                            GCodeStateTracker &state,
                            const GCodeLineParser::GCodeLine &line,
                            uint32_t number) const override;
-    // Recognize numeric commands that leave tracked machine state unchanged.
-    bool is_neutral_command(char letter, uint32_t number) const override;
-    // Identify numeric commands that may change untracked machine state.
-    bool has_unsupported_state_effect(char letter,
-                                      uint32_t number) const override;
+    // Return the effect of a documented Klipper command that this Reader does not handle itself.
+    std::optional<KnownCommandEffect> known_command_effect(std::string_view command) const override;
     // Identify numeric pause and color-change markers.
     std::optional<raw_gcode_reader_marker_type> marker_type(
         char letter, uint32_t number) const override;

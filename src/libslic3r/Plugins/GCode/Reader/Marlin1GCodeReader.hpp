@@ -29,6 +29,7 @@ protected:
                       const run_ctx_gcode_reader &context,
                       GCodeStateTracker &state,
                       const GCodeLineParser::GCodeLine &line) const override;
+    std::optional<KnownCommandEffect> known_command_effect(std::string_view command) const override;
 
 private:
     const char *id_impl() const noexcept override;

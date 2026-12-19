@@ -608,8 +608,21 @@ TEST_CASE("Snapmaker reader understands named Klipper commands and shared accele
     CHECK(probe.final_state->value(RAW_GCODE_READER_ITEM_ACCELERATION) == Approx(700.0));
     REQUIRE(probe.observed.size() == 7);
     CHECK(probe.observed[2].kind == RAW_GCODE_READER_EVENT_WAIT_TEMPERATURE);
-    CHECK(probe.observed[3].diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+    CHECK(probe.observed[3].kind == RAW_GCODE_READER_EVENT_STATE_UPDATE);
+    CHECK_FALSE(probe.observed[3].diagnostic);
     CHECK(probe.observed[6].marker == RAW_GCODE_READER_MARKER_PAUSE_PRINT);
+
+    // Commands of the Klipper G-Codes document publish no diagnostic. M201 is not one of them.
+    ReaderProbe documented;
+    documented.chunks = {"G10\nG11\nM73 P10\nM400\nSET_VELOCITY_LIMIT ACCEL=500\nM201 X1000\n"};
+    REQUIRE(execute_reader("gcode.reader.snapmaker", documented, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(documented.observed.size() == 6);
+    for (size_t index = 0; index < 5; ++index) {
+        CAPTURE(index);
+        CHECK(documented.observed[index].kind == RAW_GCODE_READER_EVENT_STATE_UPDATE);
+        CHECK_FALSE(documented.observed[index].diagnostic);
+    }
+    CHECK(documented.observed[5].diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
 }
 
 TEST_CASE("Snapmaker G-code reader preserves state across neutral and unknown U1 macros",
@@ -642,9 +655,20 @@ TEST_CASE("Snapmaker G-code reader preserves state across neutral and unknown U1
     }
     check_same_machine_state(before, *neutral.final_state);
 
+    // BED_MESH_CALIBRATE is a documented Klipper command: it invalidates the position without a diagnostic.
+    ReaderProbe mesh;
+    mesh.chunks = {"BED_MESH_CALIBRATE\n"};
+    REQUIRE(execute_reader("gcode.reader.snapmaker", mesh, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(mesh.final_state);
+    REQUIRE(mesh.observed.size() == 1);
+    CHECK(mesh.observed[0].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+    CHECK_FALSE(mesh.observed[0].diagnostic);
+    CHECK_FALSE(mesh.final_state->x());
+    REQUIRE(mesh.final_state->tool_temperature(0));
+    CHECK(*mesh.final_state->tool_temperature(0) == Approx(210.0));
+
     for (const char *command : {"PRINT_START", "MOVE_TO_DISCARD_FILAMENT_POSITION",
-                                "BED_MESH_CALIBRATE", "WAIT_CHAMBER_TEMP",
-                                "DEFECT_DETECT_NOODLE_FIRST"}) {
+                                "WAIT_CHAMBER_TEMP", "DEFECT_DETECT_NOODLE_FIRST"}) {
         CAPTURE(command);
         const std::string source = std::string(command) + "\n";
         ReaderProbe unknown;
