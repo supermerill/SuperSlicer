@@ -50,9 +50,9 @@ endif ()
 
 set(_patch_command "")
 if (UNIX AND NOT APPLE)
-  # On non-apple UNIX platforms, finding the location of OpenSSL certificates is necessary at runtime, as there is no standard location usable across platforms.
-  # The OPENSSL_CERT_OVERRIDE flag is understood by PrusaSlicer and will trigger the search of certificates at initial application launch. 
-  # Then ask the user for consent about the correctness of the found location.
+  # Non-Apple UNIX platforms have no single standard path for OpenSSL CA certificates.
+  # OPENSSL_CERT_OVERRIDE enables searching common distribution paths at startup.
+  # The application prompts the user only if no certificate store is found.
   set (_patch_command echo set_target_properties(CURL::libcurl PROPERTIES INTERFACE_COMPILE_DEFINITIONS OPENSSL_CERT_OVERRIDE) >> CMake/curl-config.cmake.in)
 endif ()
 
