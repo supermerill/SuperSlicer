@@ -124,6 +124,19 @@ if (APPLE)
     )
 endif ()
 
+# Rewrite build-machine path prefixes in __FILE__ and debug info for Release dependency builds.
+# Map the dependency build directory to deps-build/ and the install prefix to deps/.
+# This covers sources compiled inside dependency trees, such as wxWidgets.
+if (NOT MSVC)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-ffile-prefix-map=/a=b" DEP_HAS_FILE_PREFIX_MAP)
+    if (DEP_HAS_FILE_PREFIX_MAP)
+        set(_dep_prefix_map "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}/=deps-build/ -ffile-prefix-map=${${PROJECT_NAME}_DEP_INSTALL_PREFIX}/=deps/")
+        set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${_dep_prefix_map}")
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} ${_dep_prefix_map}")
+    endif ()
+endif ()
+
 list_projects(FOUND_PACKAGES ${CMAKE_CURRENT_LIST_DIR})
 
 dep_message(STATUS "Found external package definitions: ${FOUND_PACKAGES}")

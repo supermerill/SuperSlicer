@@ -366,6 +366,18 @@ if (NOT MSVC AND ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" OR "${CMAKE_CXX_COMP
         add_compile_options(-Wno-unknown-pragmas)
     endif()
 
+    # Rewrite build-machine path prefixes in __FILE__ and debug info in Release builds.
+    # Repo sources become relative paths and CMAKE_PREFIX_PATH entries map to deps/.
+    # Debug and RelWithDebInfo keep absolute paths for debuggers.
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-ffile-prefix-map=/a=b" SLIC3R_HAS_FILE_PREFIX_MAP)
+    if (SLIC3R_HAS_FILE_PREFIX_MAP)
+        add_compile_options("$<$<CONFIG:Release>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>")
+        foreach (_prefix IN LISTS CMAKE_PREFIX_PATH)
+            add_compile_options("$<$<CONFIG:Release>:-ffile-prefix-map=${_prefix}/=deps/>")
+        endforeach ()
+    endif ()
+
 endif()
 
 if (SLIC3R_ASAN)

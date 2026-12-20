@@ -152,6 +152,12 @@ if (NOT WIN32)
     else()
         set_target_properties(Slic3r PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     endif()
+    # Omit the build-tree RPATH so build-machine dependency paths are not embedded.
+    # Packaging copies the build-tree binary without running install.
+    # All dependency-prefix libraries are static, so no runtime path is needed.
+    if (SLIC3R_STATIC AND NOT APPLE)
+        set_target_properties(Slic3r PROPERTIES SKIP_BUILD_RPATH ON)
+    endif ()
 endif ()
 
 target_link_libraries(Slic3r PRIVATE libslic3r libcereal)
