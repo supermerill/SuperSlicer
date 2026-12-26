@@ -8402,10 +8402,10 @@ void GCodeGenerator::_extrude_line(std::string& gcode_str, const Line& line, con
     double extrusion_value = e_per_mm * unscaled_line_length;
     // small_area_infill_flow_compensation
     // this is only done in _extrude_line and not in _extrude_line_cut_corner because _extrude_line_cut_corner doesn't apply to solid infill, but only for external perimeters.
+    const ConfigOptionGraph *model = m_config.option<ConfigOptionGraph>("small_area_infill_flow_compensation_model");
     if (!this->on_first_layer() && (role == ExtrusionRole::SolidInfill || role == ExtrusionRole::TopSolidInfill) &&
-        m_config.small_area_infill_flow_compensation_model.is_enabled() &&
-        m_config.small_area_infill_flow_compensation_model.value.data_size() > 1) {
-        GraphData graph = m_config.small_area_infill_flow_compensation_model.value;
+        model != nullptr && model->is_enabled() && model->value.data_size() > 1) {
+        GraphData graph = model->value;
         assert(graph.begin_idx >= 0 && graph.begin_idx + 1 < graph.end_idx && graph.end_idx <= graph.graph_points.size());
         // ensure it start at length = 0, and ensure it ends with a compensation of 1.
         graph.graph_points[graph.begin_idx].x() = 0;

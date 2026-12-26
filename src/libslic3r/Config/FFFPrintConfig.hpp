@@ -500,7 +500,6 @@ PRINT_CONFIG_CLASS_DEFINE_WITH_SCOPE(
     ((ConfigOptionEnum<SeamScarfType>,  seam_slope_type))
     ((ConfigOptionFloatOrPercent,       seam_slope_min_height))
     ((ConfigOptionFloatOrPercent,       seam_slope_max_length))
-    ((ConfigOptionGraph,                small_area_infill_flow_compensation_model))
     ((ConfigOptionFloatOrPercent,       small_perimeter_speed))
     ((ConfigOptionFloatOrPercent,       small_perimeter_min_length))
     ((ConfigOptionFloatOrPercent,       small_perimeter_max_length))

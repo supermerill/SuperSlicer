@@ -1095,7 +1095,6 @@ void init_categories(PrintConfigDef &definition)
         "enforce_full_fill_volume",
         "external_infill_margin", "bridged_infill_margin",
         "internal_bridge_expansion",
-        "small_area_infill_flow_compensation_model",
         "first_layer_strong_start",
         // compensation
         "first_layer_size_compensation",
@@ -3383,36 +3382,8 @@ void init_fff_params(PrintConfigDef &definition)
     def->sidetext = L("%");
     def->set_default_value(new ConfigOptionPercent(10));
 
-    def = definition.add("small_area_infill_flow_compensation_model", coGraph, ptFFF);
-    def->label = L("Flow Compensation Model");
-    def->category = OptionCategory::infill;
-    def->invalidates_step = STEP_GCODE;
-    def->tooltip = L("Flow Compensation Model, used to adjust the flow for small solid infill "
-                     "lines. The model is a graph of flow correction factors (between 0 and 1) per extrusion length (in mm)."
-                     "\nThe first point length has to be 0mm. the last point need to have a flow correction of 1."
-                    "\nIt's always disabled on the first layer, to not compromise adhesion.");
-    def->mode = comExpert | comSuSi;
-    def->can_be_disabled = true;
-    def->set_default_value(disable_default_option(new ConfigOptionGraph(GraphData(0,10, GraphData::GraphType::SPLINE,
-        {{0,0},{0.2,0.44},{0.4,0.61},{0.6,0.7},{0.8,0.76},{1.5,0.86},{2,0.89},{3,0.92},{5,0.95},{10,1}}
-    ))));
-    def->graph_settings = std::make_shared<GraphSettings>();
-    def->graph_settings->title       = L("Flow Compensation Model");
-    def->graph_settings->description = def->tooltip;
-    def->graph_settings->x_label     = L("Length of an extrusion (mm)");
-    def->graph_settings->y_label     = L("Flow correction (ratio between 0 and 1)");
-    def->graph_settings->null_label  = L("No values");
-    def->graph_settings->label_min_x = "";
-    def->graph_settings->label_max_x = L("Maximum length");
-    def->graph_settings->label_min_y = L("Minimum ratio");
-    def->graph_settings->label_max_y = L("Maximum ratio");
-    def->graph_settings->min_x       = 0;
-    def->graph_settings->max_x       = 100;
-    def->graph_settings->step_x      = 0.1;
-    def->graph_settings->min_y       = 0;
-    def->graph_settings->max_y       = 1;
-    def->graph_settings->step_y      = 0.01;
-    def->graph_settings->allowed_types = {GraphData::GraphType::LINEAR, GraphData::GraphType::SPLINE, GraphData::GraphType::SQUARE};
+    // small_area_infill_flow_compensation_model is defined by the small area
+    // flow compensation plugin.
 
     def = definition.add("first_layer_acceleration_over_raft", coFloatOrPercent, ptFFF);
     def->label = L("First object layer over raft interface");

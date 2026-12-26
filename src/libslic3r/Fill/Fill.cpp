@@ -224,8 +224,7 @@ struct SurfaceFillParams : FillParams
             RETURN_COMPARE_NON_EQUAL_OPTION(gap_fill_speed);
             RETURN_COMPARE_NON_EQUAL(config->print_extrusion_multiplier);
             RETURN_COMPARE_NON_EQUAL(config->region_gcode.value)
-            RETURN_COMPARE_NON_EQUAL(config->small_area_infill_flow_compensation_model.is_enabled())
-            RETURN_COMPARE_NON_EQUAL(config->small_area_infill_flow_compensation_model.value);
+            RETURN_COMPARE_NON_EQUAL_OPTION(small_area_infill_flow_compensation_model);
             RETURN_COMPARE_NON_EQUAL(config->solid_infill_extruder);
             RETURN_COMPARE_NON_EQUAL(config->wipe_into_infill);
             // print modifier, because region are fused in gode wiew if not.
@@ -275,8 +274,7 @@ struct SurfaceFillParams : FillParams
             || !fill_config_option_equal(config, rhs.config, "gap_fill_speed")
             || config->print_extrusion_multiplier != rhs.config->print_extrusion_multiplier
             || config->region_gcode != rhs.config->region_gcode
-            || config->small_area_infill_flow_compensation_model.is_enabled() != rhs.config->small_area_infill_flow_compensation_model.is_enabled()
-            || config->small_area_infill_flow_compensation_model != rhs.config->small_area_infill_flow_compensation_model
+            || !fill_config_option_equal(config, rhs.config, "small_area_infill_flow_compensation_model")
             || config->solid_infill_extruder != rhs.config->solid_infill_extruder
             || config->wipe_into_infill != rhs.config->wipe_into_infill
             // print modifier, because region are fused in gode wiew if not.

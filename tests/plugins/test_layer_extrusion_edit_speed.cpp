@@ -16,9 +16,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -119,6 +121,11 @@ constexpr const char *DEFAULT_ENTRY_STATE_PLUGIN = "layer_extrusion_edit.entry_s
 constexpr const char *DEFAULT_TRANSITION_SCOPE_PLUGIN =
     "layer_extrusion_edit.transition_scope.default";
 constexpr const char *DEFAULT_TRAVEL_PLUGIN = "layer_extrusion_edit.travel.default";
+constexpr const char *SMALL_AREA_FLOW_PLUGIN = "layer_extrusion_edit.small_area_flow";
+constexpr const char *SMALL_AREA_MODEL_KEY = "small_area_infill_flow_compensation_model";
+// Enabled form of the default model, as profiles store it; a leading '!' disables it.
+constexpr const char *SMALL_AREA_DEFAULT_MODEL =
+    "0:10:2:0x0:0.2x0.44:0.4x0.61:0.6x0.7:0.8x0.76:1.5x0.86:2x0.89:3x0.92:5x0.95:10x1";
 
 struct ExtrusionSpec
 {
@@ -229,6 +236,14 @@ DynamicPrintConfig speed_config(std::initializer_list<ConfigBase::SetDeserialize
     return config;
 }
 
+// Return the default small area flow model: factor per extrusion length in mm.
+GraphData small_area_default_graph()
+{
+    return GraphData(0, 10, GraphData::GraphType::SPLINE,
+                     {{0., 0.}, {0.2, 0.44}, {0.4, 0.61}, {0.6, 0.7}, {0.8, 0.76},
+                      {1.5, 0.86}, {2., 0.89}, {3., 0.92}, {5., 0.95}, {10., 1.}});
+}
+
 std::unique_ptr<ExtrusionPath> make_path(const ExtrusionSpec &spec, const size_t path_idx)
 {
     ExtrusionAttributes attributes(spec.role, ExtrusionFlow(spec.mm3_per_mm, 0.4f, 0.2f));
@@ -313,7 +328,9 @@ void prepare_ordered_plan(PreparedSpeedPrint &prepared,
 
 // Build a model part with a centered parameter modifier. The auxiliary layer
 // receives the resulting region masks, while its test paths can either cross
-// base/modifier/base or remain wholly inside the modifier.
+// base/modifier/base or remain wholly inside the modifier. It copies the sliced
+// layer source_layer_idx, by default the first one. second_instance prints the
+// object at a second place too.
 void prepare_regional_process_plan(
     PreparedSpeedPrint &prepared,
     const DynamicPrintConfig &config,
@@ -321,7 +338,9 @@ void prepare_regional_process_plan(
     const char *region_setting_key,
     const std::vector<ExtrusionSpec> &specs,
     bool path_inside_modifier = false,
-    std::initializer_list<ConfigBase::SetDeserializeItem> part_overrides = {})
+    std::initializer_list<ConfigBase::SetDeserializeItem> part_overrides = {},
+    size_t source_layer_idx = 0,
+    bool second_instance = false)
 {
     ModelObject *model_object = prepared.model.add_object();
     model_object->name = "regional_process_parameter.stl";
@@ -343,6 +362,8 @@ void prepare_regional_process_plan(
     modifier->config.assign_config(modifier_config);
 
     model_object->add_instance();
+    if (second_instance)
+        model_object->add_instance()->set_offset(Vec3d(60., 0., 0.));
     prepared.model.center_instances_around_point({100., 100.});
     model_object->ensure_on_bed();
     prepared.print.auto_assign_extruders(model_object);
@@ -356,8 +377,8 @@ void prepare_regional_process_plan(
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
 
     PrintObject &print_object = prepared.print.object(0);
-    REQUIRE(print_object.layer_count() > 0);
-    const Layer &source_layer = print_object.layer(0);
+    REQUIRE(print_object.layer_count() > source_layer_idx);
+    const Layer &source_layer = print_object.layer(source_layer_idx);
     REQUIRE_FALSE(source_layer.lslices().empty());
 
     const ExPolygons subject = source_layer.lslices();
@@ -747,15 +768,24 @@ test follows the contract required by independent orchestrator instances.
 */
 constexpr const char *FIRST_LAYER_FLOW_PLUGIN = "layer_extrusion_edit.first_layer_flow";
 
-// One printed leaf of the plan with its effective flow and length in mm.
-// layer_idx counts the plan's layer groups from the bottom.
+// One printed leaf of the plan with its effective flow, its length in mm and its own
+// comment. layer_idx counts the plan's layer groups from the bottom.
 struct ObservedFlow
 {
     size_t layer_idx = 0;
     ExtrusionRole role = ExtrusionRole::None;
     double mm3_per_mm = 0.;
     double length = 0.;
+    std::string comment;
 };
+
+// Return the G-code comment stored directly on an entity, or an empty text.
+std::string direct_comment(const slic3r_api::ExtrusionEntity &entity)
+{
+    const slic3r_api::EPropertyCustomGcode *property = entity.get(slic3r_api::EPropertyCustomGcode::key);
+    return property != nullptr && property->kind == C_EXTRUSION_CUSTOM_GCODE_COMMENT ?
+        entity.stored_string(property->text_id) : std::string();
+}
 
 // Walk one cloned tree, passing the parent's attributes down to its children.
 void collect_flows(const ExtrusionEntity &entity,
@@ -773,7 +803,9 @@ void collect_flows(const ExtrusionEntity &entity,
     }
     if (attributes != nullptr && entity.has_polyline())
         out.push_back(ObservedFlow{ layer_idx, attributes->extrusion_role(), attributes->mm3_per_mm,
-                                    unscaled(entity.length()) });
+                                    unscaled(entity.length()),
+                                    direct_comment(slic3r_api::ExtrusionEntity(
+                                        reinterpret_cast<const extrusion_entity_handle *>(&entity))) });
 }
 
 // Collect the effective flow of every printed leaf of the plan.
@@ -4701,6 +4733,738 @@ TEST_CASE("First-layer flow feeds the volumetric speed limit",
         const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
         REQUIRE(leaves.size() == 1);
         CHECK(leaves.front().speed == Approx(60.f));
+    }
+}
+
+TEST_CASE("Small area flow plugin owns the compensation model and runs between first-layer flow and speed",
+          "[plugins][layer-extrusion-edit][small-area-flow][api]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &orchestrator = Orchestrator::instance();
+    Plugin *flow_plugin = orchestrator.get_plugin(SMALL_AREA_FLOW_PLUGIN);
+    Plugin *first_layer_plugin = orchestrator.get_plugin(FIRST_LAYER_FLOW_PLUGIN);
+    Plugin *speed_plugin = orchestrator.get_plugin(DEFAULT_SPEED_PLUGIN);
+    REQUIRE(flow_plugin != nullptr);
+    REQUIRE(first_layer_plugin != nullptr);
+    REQUIRE(speed_plugin != nullptr);
+    CHECK(flow_plugin->get_step() == STEP_LAYER_EXTRUSION_EDIT);
+    CHECK(flow_plugin->get_priority() > first_layer_plugin->get_priority());
+    // The speed plugin must see the final flow.
+    CHECK(flow_plugin->get_priority() < speed_plugin->get_priority());
+
+    std::vector<std::string> defined;
+    for (const Plugin::DefinedConfigKey &key : flow_plugin->get_defined_config_keys())
+        defined.push_back(key.key);
+    CHECK(defined == std::vector<std::string>{ SMALL_AREA_MODEL_KEY });
+    std::vector<std::string> used;
+    for (const Plugin::UsedConfigKey &key : flow_plugin->get_used_config_keys())
+        used.push_back(key.key);
+    CHECK(used == std::vector<std::string>{ SMALL_AREA_MODEL_KEY, "gcode_comments" });
+
+    // The test runtime has its own activation list, so read the shipped one.
+    std::ifstream activation(std::string(TEST_DATA_DIR) + "/../../src/plugins/default_activated.ini.in");
+    REQUIRE(activation.is_open());
+    const std::string ini{std::istreambuf_iterator<char>(activation), std::istreambuf_iterator<char>()};
+    CHECK(ini.find(std::string("\n") + SMALL_AREA_FLOW_PLUGIN + " = 1\n") != std::string::npos);
+}
+
+TEST_CASE("Small area flow model keeps its type, default and graph editor settings",
+          "[plugins][layer-extrusion-edit][small-area-flow][config]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const ConfigOptionDef *def = PrintConfigDef::instance().get(SMALL_AREA_MODEL_KEY);
+    REQUIRE(def != nullptr);
+    CHECK(def->type == coGraph);
+    CHECK(def->can_be_disabled);
+    CHECK(def->printer_technology == ptFFF);
+    CHECK(def->category == OptionCategory::infill);
+    CHECK(def->mode == (comExpert | comSuSi));
+    CHECK(def->label == "Flow Compensation Model");
+    CHECK(def->full_label.empty());
+    CHECK(def->tooltip ==
+          "Flow Compensation Model, used to adjust the flow for small solid infill lines. "
+          "The model is a graph of flow correction factors (between 0 and 1) per extrusion length (in mm)."
+          "\nThe first point length has to be 0mm. the last point need to have a flow correction of 1."
+          "\nIt's always disabled on the first layer, to not compromise adhesion.");
+
+    const ConfigOptionGraph *default_model = def->get_default_value<ConfigOptionGraph>();
+    REQUIRE(default_model != nullptr);
+    CHECK_FALSE(default_model->is_enabled());
+    CHECK(default_model->can_be_disabled());
+    CHECK(default_model->value == small_area_default_graph());
+    CHECK(default_model->serialize() == std::string("!") + SMALL_AREA_DEFAULT_MODEL);
+
+    REQUIRE(def->graph_settings != nullptr);
+    const GraphSettings &editor = *def->graph_settings;
+    CHECK(editor.title == "Flow Compensation Model");
+    CHECK(editor.description == def->tooltip);
+    CHECK(editor.x_label == "Length of an extrusion (mm)");
+    CHECK(editor.y_label == "Flow correction (ratio between 0 and 1)");
+    CHECK(editor.null_label == "No values");
+    CHECK(editor.label_min_x.empty());
+    CHECK(editor.label_max_x == "Maximum length");
+    CHECK(editor.label_min_y == "Minimum ratio");
+    CHECK(editor.label_max_y == "Maximum ratio");
+    CHECK(editor.min_x == 0.);
+    CHECK(editor.max_x == 100.);
+    CHECK(editor.step_x == 0.1);
+    CHECK(editor.min_y == 0.);
+    CHECK(editor.max_y == 1.);
+    CHECK(editor.step_y == 0.01);
+    CHECK(editor.allowed_types == std::vector<GraphData::GraphType>{
+        GraphData::GraphType::LINEAR, GraphData::GraphType::SPLINE, GraphData::GraphType::SQUARE});
+    CHECK_FALSE(editor.has_reset_vals);
+    CHECK(editor.enforced_values.empty());
+}
+
+TEST_CASE("Small area flow model is a regional print setting that replays the layer edit step",
+          "[plugins][layer-extrusion-edit][small-area-flow][config][regional]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const ConfigOptionDef *def = PrintConfigDef::instance().get(SMALL_AREA_MODEL_KEY);
+    REQUIRE(def != nullptr);
+    CHECK(def->container_type == ConfigOptionContainerType::Region);
+    CHECK(def->option_preset_type == RAW_PRESET_TYPE_FFF_PRINT);
+    CHECK(def->invalidates_step == STEP_LAYER_EXTRUSION_EDIT);
+    CHECK(PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_FFF_PRINT).count(SMALL_AREA_MODEL_KEY) == 1);
+
+    // The object, part and modifier menus list the keys of these two classes.
+    const t_config_option_keys region_keys = PrintRegionConfig().keys();
+    const t_config_option_keys object_keys = PrintObjectConfig().keys();
+    CHECK(std::count(region_keys.begin(), region_keys.end(), SMALL_AREA_MODEL_KEY) == 1);
+    CHECK(std::count(object_keys.begin(), object_keys.end(), SMALL_AREA_MODEL_KEY) == 0);
+
+    // A modifier override reaches the configuration of its own region only.
+    PreparedSpeedPrint prepared;
+    prepare_regional_process_plan(prepared, speed_config({}), {{SMALL_AREA_MODEL_KEY, SMALL_AREA_DEFAULT_MODEL}},
+                                  SMALL_AREA_MODEL_KEY, {ExtrusionSpec{ExtrusionRole::SolidInfill, 0.2}});
+    size_t enabled_regions = 0;
+    size_t disabled_regions = 0;
+    for (const LayerRegion &region : prepared.print.object(0).layer(0).regions()) {
+        const ConfigOption *model = region.region().config().option(SMALL_AREA_MODEL_KEY);
+        REQUIRE(model != nullptr);
+        ++(model->is_enabled() ? enabled_regions : disabled_regions);
+    }
+    CHECK(enabled_regions == 1);
+    CHECK(disabled_regions == 1);
+}
+
+TEST_CASE("Small area flow model loads from current and legacy profiles",
+          "[plugins][layer-extrusion-edit][small-area-flow][config][legacy]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const std::string model_line = std::string(SMALL_AREA_MODEL_KEY) + " = ";
+    const std::string enabled_model = model_line + SMALL_AREA_DEFAULT_MODEL + "\n";
+    const std::string disabled_model = model_line + "!" + SMALL_AREA_DEFAULT_MODEL + "\n";
+    // The old boolean switch had its own key, next to the model.
+    const std::string legacy_on = "small_area_infill_flow_compensation = 1\n";
+    const std::string legacy_off = "small_area_infill_flow_compensation = 0\n";
+
+    struct Profile { std::string text; bool enabled; };
+    for (const Profile &profile : std::vector<Profile>{
+             {disabled_model, false}, {enabled_model, true}, {legacy_on, true}, {legacy_off, false},
+             {enabled_model + legacy_off, false}, {disabled_model + legacy_on, true}}) {
+        CAPTURE(profile.text);
+        DynamicPrintConfig config = speed_config({});
+        config.load_from_ini_string(profile.text, ForwardCompatibilitySubstitutionRule::Disable);
+        const ConfigOptionGraph *model = config.option<ConfigOptionGraph>(SMALL_AREA_MODEL_KEY);
+        REQUIRE(model != nullptr);
+        CHECK(model->is_enabled() == profile.enabled);
+        CHECK(model->value == small_area_default_graph());
+        CHECK(model->serialize() == (profile.enabled ? "" : "!") + std::string(SMALL_AREA_DEFAULT_MODEL));
+    }
+}
+
+TEST_CASE("Small area flow leaves the plan untouched without a model to apply",
+          "[plugins][layer-extrusion-edit][small-area-flow]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // The default settings, a disabled model that would halve every flow, and a single point.
+    const std::string model = GENERATE(as<std::string>{}, "", "!0:3:1:0x0.5:50x0.5:60x1", "0:1:1:0x0.5");
+    CAPTURE(model);
+    // Verbose G-code must not add a property either.
+    DynamicPrintConfig config = speed_config({{"gcode_comments", "1"}});
+    if (!model.empty())
+        config.set_deserialize_strict(SMALL_AREA_MODEL_KEY, model);
+    PreparedSpeedPrint prepared;
+    ExtrusionSpec two_segments{ExtrusionRole::SolidInfill, 0.15};
+    two_segments.middle_point = true;
+    const std::vector<ExtrusionSpec> layer{ ExtrusionSpec{ExtrusionRole::SolidInfill, 0.1}, two_segments,
+                                            ExtrusionSpec{ExtrusionRole::TopSolidInfill, 0.2},
+                                            ExtrusionSpec{ExtrusionRole::Perimeter, 0.3} };
+    prepare_ordered_plan(prepared, config, {layer, layer});
+    const std::vector<ObservedFlow> flows_before = observed_plan_flows(prepared.print);
+    const std::vector<ObservedLeaf> leaves_before = observed_plan_leaves(prepared.print);
+    REQUIRE(flows_before.size() == 2 * layer.size());
+
+    run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+    const std::vector<ObservedFlow> flows_after = observed_plan_flows(prepared.print);
+    const std::vector<ObservedLeaf> leaves_after = observed_plan_leaves(prepared.print);
+    REQUIRE(flows_after.size() == flows_before.size());
+    REQUIRE(leaves_after.size() == leaves_before.size());
+    for (size_t idx = 0; idx < flows_before.size(); ++idx) {
+        CAPTURE(idx);
+        CHECK(flows_after[idx].layer_idx == flows_before[idx].layer_idx);
+        CHECK(flows_after[idx].role == flows_before[idx].role);
+        CHECK(flows_after[idx].mm3_per_mm == flows_before[idx].mm3_per_mm);
+        CHECK(flows_after[idx].length == flows_before[idx].length);
+        CHECK(leaves_after[idx].direct_property_count == leaves_before[idx].direct_property_count);
+    }
+}
+
+namespace {
+
+// Factor 0.5 at 0 mm, 0.625 at 1 mm, 0.75 at 2 mm; no change from 4 mm on.
+constexpr const char *SMALL_AREA_LINEAR_MODEL = "0:2:1:0x0.5:4x1";
+
+// One expected piece of a path: how many source segments it holds, its flow factor, and its comment.
+struct ExpectedPiece
+{
+    uint32_t segment_count = 0;
+    double factor = 1.;
+    std::string comment;
+};
+
+// Return the straight segments that join consecutive points, given in mm.
+std::vector<c_extrusion_segment> joined_segments(const std::vector<Vec2d> &points);
+// Run the plugin on one solid infill path made of these segments, printed above the first
+// layer. Check that its pieces hold the source segments in order, that a piece has its own
+// attributes only when its factor is not 1, and that only the flow of these differs.
+// gcode_comments is the value of that setting, the verbose G-code.
+void check_small_area_pieces(const std::string &model,
+                             const std::vector<c_extrusion_segment> &segments,
+                             const std::vector<ExpectedPiece> &expected,
+                             const char *gcode_comments = "0");
+
+std::vector<c_extrusion_segment> joined_segments(const std::vector<Vec2d> &points)
+{
+    std::vector<c_extrusion_segment> segments;
+    for (size_t idx = 1; idx < points.size(); ++idx) {
+        c_extrusion_segment segment = {};
+        segment.point_a = { scale_i(points[idx - 1].x()), scale_i(points[idx - 1].y()) };
+        segment.point_b = { scale_i(points[idx].x()), scale_i(points[idx].y()) };
+        segments.push_back(segment);
+    }
+    return segments;
+}
+
+void check_small_area_pieces(const std::string &model,
+                             const std::vector<c_extrusion_segment> &segments,
+                             const std::vector<ExpectedPiece> &expected,
+                             const char *gcode_comments)
+{
+    using slic3r_api::EPropertyAttributes;
+    ExtrusionSpec spec{ExtrusionRole::SolidInfill, 0.2};
+    spec.existing_speed = 42.f;
+    PreparedSpeedPrint prepared;
+    prepare_ordered_plan(prepared, speed_config({{SMALL_AREA_MODEL_KEY, model}, {"gcode_comments", gcode_comments}}),
+                         {{}, {spec}});
+    slic3r_api::MutableExtrusionEntity root(
+        reinterpret_cast<extrusion_entity_handle *>(&single_plan_root(prepared.print)));
+    REQUIRE(root.child_count() == 1);
+    slic3r_api::MutableExtrusionEntity path = root.child_mutable(0);
+    REQUIRE(path.set_segments(segments));
+    // Let the path inherit its attributes, so that any attributes found on it were written by the plugin.
+    REQUIRE(path.get(EPropertyAttributes::key) != nullptr);
+    root.get_or_add(EPropertyAttributes::key) = *path.get(EPropertyAttributes::key);
+    REQUIRE(path.remove(EPropertyAttributes::key));
+
+    run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+    const bool is_split = path.child_count() > 0;
+    REQUIRE((is_split ? path.child_count() : 1) == expected.size());
+    size_t source_idx = 0;
+    for (uint32_t piece_idx = 0; piece_idx < expected.size(); ++piece_idx) {
+        CAPTURE(piece_idx);
+        const slic3r_api::MutableExtrusionEntity piece = is_split ? path.child_mutable(piece_idx) : path;
+        REQUIRE(piece.segment_count() == expected[piece_idx].segment_count);
+        for (const c_extrusion_segment &segment : piece.segments()) {
+            CAPTURE(source_idx);
+            REQUIRE(source_idx < segments.size());
+            const c_extrusion_segment &source = segments[source_idx++];
+            CHECK(slic3r_api::points_equal(segment.point_a, source.point_a));
+            CHECK(slic3r_api::points_equal(segment.point_b, source.point_b));
+            CHECK(segment.radius == source.radius);
+            CHECK(segment.orientation == source.orientation);
+        }
+        CHECK((!is_split || piece.get(slic3r_api::EPropertySpeed::key) == nullptr));
+        CHECK(direct_comment(piece) == expected[piece_idx].comment);
+        const EPropertyAttributes *attributes = piece.get(EPropertyAttributes::key);
+        REQUIRE((attributes != nullptr) == (expected[piece_idx].factor != 1.));
+        if (attributes == nullptr)
+            continue;
+        CHECK(attributes->mm3_per_mm() == Approx(0.2 * expected[piece_idx].factor));
+        CHECK(attributes->extrusion_role() == RAW_EXTRUSION_ROLE_SOLID_INFILL);
+        CHECK(attributes->c_extrusion_property_attributes::width == 0.4f);
+        CHECK(attributes->c_extrusion_property_attributes::height == 0.2f);
+    }
+    CHECK(source_idx == segments.size());
+    CHECK((!is_split || direct_comment(path).empty()));
+    CHECK(root.get(EPropertyAttributes::key)->mm3_per_mm() == 0.2);
+    // The pieces inherit the other properties, here a speed, from the path they come from.
+    REQUIRE(path.get(slic3r_api::EPropertySpeed::key) != nullptr);
+    CHECK(path.get(slic3r_api::EPropertySpeed::key)->speed_mm_per_s == 42.f);
+}
+
+} // namespace
+
+TEST_CASE("Small area flow compensates solid and top solid infill only",
+          "[plugins][layer-extrusion-edit][small-area-flow]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // Paths are 18 mm long, which gives a factor of 0.75.
+    const DynamicPrintConfig config = speed_config({{SMALL_AREA_MODEL_KEY, "0:2:1:0x0.5:36x1"},
+                                                    {"gcode_comments", "1"}});
+    SECTION("Every role") {
+        ExtrusionSpec force_e{ExtrusionRole::SolidInfill, 0.05};
+        force_e.force_e_per_mm = true;
+        ExtrusionSpec explicit_move{ExtrusionRole::SolidInfill, 0.06};
+        explicit_move.zero_filament_command = true;
+        const std::vector<ExtrusionSpec> layer{
+            ExtrusionSpec{ExtrusionRole::SolidInfill}, ExtrusionSpec{ExtrusionRole::TopSolidInfill},
+            ExtrusionSpec{ExtrusionRole::BridgeInfill}, ExtrusionSpec{ExtrusionRole::InternalBridgeInfill},
+            ExtrusionSpec{ExtrusionRole::Ironing}, ExtrusionSpec{ExtrusionRole::InternalInfill},
+            ExtrusionSpec{ExtrusionRole::Perimeter}, ExtrusionSpec{ExtrusionRole::GapFill},
+            ExtrusionSpec{ExtrusionRole::Skirt}, ExtrusionSpec{ExtrusionRole::SupportMaterial},
+            force_e, explicit_move };
+        PreparedSpeedPrint prepared;
+        prepare_ordered_plan(prepared, config, {{}, layer});
+        run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+        const std::vector<ObservedFlow> flows = observed_plan_flows(prepared.print);
+        REQUIRE(flows.size() == layer.size());
+        size_t compensated = 0;
+        size_t direct_e = 0;
+        size_t commented = 0;
+        for (const ObservedFlow &leaf : flows) {
+            commented += leaf.comment.empty() ? 0 : 1;
+            INFO("role " << uint16_t(leaf.role()) << ", flow " << leaf.mm3_per_mm);
+            CHECK(leaf.length == Approx(18.));
+            if (leaf.mm3_per_mm < 0.1) {
+                ++direct_e;
+                CHECK((leaf.mm3_per_mm == 0.05 || leaf.mm3_per_mm == 0.06));
+            } else if (leaf.role == ExtrusionRole::SolidInfill || leaf.role == ExtrusionRole::TopSolidInfill) {
+                ++compensated;
+                CHECK(leaf.mm3_per_mm == Approx(0.2 * 0.75));
+                CHECK(leaf.comment == "Old Flow Value: 0.20000 Length: 18.00000");
+            } else
+                CHECK(leaf.mm3_per_mm == 0.2);
+        }
+        CHECK(compensated == 2);
+        CHECK(commented == 2);
+        CHECK(direct_e == 2);
+    }
+    SECTION("A deposit") {
+        PreparedSpeedPrint prepared;
+        prepare_ordered_plan(prepared, config, {{}, {ExtrusionSpec{ExtrusionRole::SolidInfill}}});
+        ExtrusionEntity &root = single_plan_root(prepared.print);
+        REQUIRE(root.child_count() == 1);
+        ExtrusionEntity &deposit = root.child(0);
+        const Point point = deposit.first_point();
+        deposit.polyline_ref() = ArcPolyline();
+        deposit.polyline_ref().append(point);
+        deposit.add_property(ExtrusionPropertySpecialCommand(
+            ExtrusionPropertySpecialCommand::Code::DEPOSIT, 0.5));
+        run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+        const std::vector<ObservedFlow> flows = observed_plan_flows(prepared.print);
+        REQUIRE(flows.size() == 1);
+        CHECK(flows.front().mm3_per_mm == 0.2);
+        CHECK(deposit.polyline_ref().size() == 1);
+    }
+}
+
+TEST_CASE("Small area flow gives each run of segments the factor of its length",
+          "[plugins][layer-extrusion-edit][small-area-flow]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const double factor_1mm = small_area_default_graph().interpolate(1.);
+    const double factor_2mm = small_area_default_graph().interpolate(2.);
+    REQUIRE(factor_1mm < factor_2mm);
+    REQUIRE(factor_2mm < 1.);
+    SECTION("A zig-zag has pieces for its connectors, and one piece for two equal neighbours") {
+        // Lines of 10 mm, connectors of 1 mm, then two segments of 2 mm.
+        check_small_area_pieces(SMALL_AREA_DEFAULT_MODEL,
+            joined_segments({{10., 10.}, {20., 10.}, {20., 11.}, {10., 11.},
+                             {10., 12.}, {12., 12.}, {12., 14.}, {22., 14.}}),
+            {{1, 1.}, {1, factor_1mm}, {1, 1.}, {1, factor_1mm}, {2, factor_2mm}, {1, 1.}});
+    }
+    SECTION("A path of equal short segments keeps one leaf") {
+        check_small_area_pieces(SMALL_AREA_DEFAULT_MODEL,
+            joined_segments({{10., 10.}, {11., 10.}, {11., 11.}, {12., 11.}}), {{3, factor_1mm}});
+    }
+    SECTION("A path of segments at least as long as the last point is not modified") {
+        check_small_area_pieces(SMALL_AREA_DEFAULT_MODEL,
+            joined_segments({{10., 10.}, {20., 10.}, {20., 21.}, {10., 21.}}), {{3, 1.}});
+    }
+    SECTION("An arc uses the length of the arc and stays an arc") {
+        std::vector<c_extrusion_segment> segments =
+            joined_segments({{10., 10.}, {20., 10.}, {21., 11.}, {21., 21.}});
+        segments[1].radius = float(scale_i(1.));
+        segments[1].orientation = RAW_EXTRUSION_ARC_ORIENTATION_CCW;
+        // A quarter of a circle of radius 1 mm: 1.571 mm, for a chord of 1.414 mm.
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL, segments, {{1, 1.}, {1, 0.5 + PI / 16.}, {1, 1.}});
+    }
+}
+
+TEST_CASE("Small area flow leaves a path with a tiny segment untouched",
+          "[plugins][layer-extrusion-edit][small-area-flow]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // 0.0001 mm is below SCALED_EPSILON, 0.000129 mm is just above.
+    SECTION("Between two segments that would be compensated") {
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL,
+            joined_segments({{10., 10.}, {11., 10.}, {11.0001, 10.}, {11.0001, 12.}}), {{3, 1.}});
+    }
+    SECTION("Alone, with a model that would reject its length") {
+        // The square curve gives 0 to every segment shorter than 50 mm.
+        check_small_area_pieces("0:2:0:0x0:50x1", joined_segments({{10., 10.}, {10.0001, 10.}}), {{1, 1.}});
+    }
+    SECTION("An almost closed arc, long but with end points as close as a tiny segment's") {
+        std::vector<c_extrusion_segment> segments =
+            joined_segments({{10., 10.}, {20., 10.}, {20., 20.}, {20.0001, 20.}, {20.0001, 21.}});
+        // A negative radius selects the long way round: 11.31 mm. The host drops an arc of this
+        // radius when it splits the path after it; rounding saves some others, such as 1 mm.
+        segments[2].radius = float(scale_i(-1.8));
+        segments[2].orientation = RAW_EXTRUSION_ARC_ORIENTATION_CCW;
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL, segments, {{4, 1.}});
+    }
+    SECTION("A segment just long enough is a piece like any other") {
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL,
+            joined_segments({{10., 10.}, {20., 10.}, {20., 10.000129}, {30., 10.000129}}),
+            {{1, 1.}, {1, 0.5 + 0.000129 / 8.}, {1, 1.}});
+    }
+}
+
+TEST_CASE("Small area flow rejects a model that gives no flow",
+          "[plugins][layer-extrusion-edit][small-area-flow][validation]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedSpeedPrint prepared;
+    // The square curve gives 0 to every segment shorter than 50 mm.
+    prepare_ordered_plan(prepared, speed_config({{SMALL_AREA_MODEL_KEY, "0:2:0:0x0:50x1"}}),
+                         {{}, {ExtrusionSpec{ExtrusionRole::SolidInfill}}});
+
+    ScopedActivePlugins active({SMALL_AREA_FLOW_PLUGIN});
+    Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
+    orchestrator.reset_plugin_cancel();
+    (void)orchestrator.consume_plugin_messages();
+    CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orchestrator, prepared.print), RuntimeError);
+    bool found_model_error = false;
+    for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages())
+        found_model_error = found_model_error || message.message.find(SMALL_AREA_MODEL_KEY) != std::string::npos;
+    CHECK(found_model_error);
+    CHECK(observed_plan_flows(prepared.print).front().mm3_per_mm == 0.2);
+    orchestrator.reset_plugin_cancel();
+}
+
+TEST_CASE("Small area flow does not cut a path that crosses a modifier",
+          "[plugins][layer-extrusion-edit][small-area-flow][regional]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // The 17 mm path crosses base / modifier / base; this model gives it a factor of 0.75.
+    const char *model = "0:2:1:0x0.5:34x1";
+    PreparedSpeedPrint prepared;
+    SECTION("Regions that differ by another setting share the model") {
+        prepare_regional_process_plan(prepared,
+                                      speed_config({{SMALL_AREA_MODEL_KEY, model}, {"perimeter_speed", "70"}}),
+                                      {{"perimeter_speed", "30"}}, "perimeter_speed",
+                                      {ExtrusionSpec{ExtrusionRole::SolidInfill}}, false, {}, 1);
+    }
+    SECTION("Only the modifier, at the middle of the path, has a model") {
+        prepare_regional_process_plan(prepared, speed_config({}), {{SMALL_AREA_MODEL_KEY, model}},
+                                      SMALL_AREA_MODEL_KEY, {ExtrusionSpec{ExtrusionRole::SolidInfill}}, false, {}, 1);
+    }
+    run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+    const std::vector<ObservedFlow> flows = observed_plan_flows(prepared.print);
+    REQUIRE(flows.size() == 1);
+    CHECK(flows.front().mm3_per_mm == Approx(0.2 * 0.75));
+    CHECK(flows.front().length == Approx(17.).margin(0.01));
+}
+
+namespace {
+
+// Two models that cross at 2.29 mm. The steep one gives 0.4 at 1 mm, 0.6 at 2 mm, 0.8 at 3 mm
+// and 1 from 4 mm on; the flat one gives 0.625, 0.65 and 0.675, then 0.75 at 6 mm.
+constexpr const char *SMALL_AREA_STEEP_MODEL = "0:2:1:0x0.2:4x1";
+constexpr const char *SMALL_AREA_FLAT_MODEL = "0:2:1:0x0.6:16x1";
+
+// Run the plugin on one solid infill path made of these segments, printed above the first layer
+// in a part with a modifier that has its own model. Points are in mm from the left end of the
+// fixture's path: the part spans x = -1.5 to 18.5 and y = -10 to 10, its modifier x = 6.5 to 10.5.
+// Return the pieces of the path in order, one instance after the other.
+std::vector<ObservedFlow> regional_small_area_pieces(const char *part_model,
+                                                     const char *modifier_model,
+                                                     const std::vector<c_extrusion_segment> &segments,
+                                                     const char *gcode_comments = "0",
+                                                     bool second_instance = false);
+// Check the length, in mm, and the flow factor of each piece of a path of 0.2 mm3/mm.
+void check_regional_pieces(const std::vector<ObservedFlow> &pieces,
+                           const std::vector<std::pair<double, double>> &expected_lengths_and_factors);
+// Return a path with segments in the part, across the first border, in the modifier (1 mm, then
+// 2 mm), across the second border, and in the part again.
+std::vector<c_extrusion_segment> path_across_modifier();
+
+std::vector<ObservedFlow> regional_small_area_pieces(const char *part_model,
+                                                     const char *modifier_model,
+                                                     const std::vector<c_extrusion_segment> &segments,
+                                                     const char *gcode_comments,
+                                                     bool second_instance)
+{
+    using slic3r_api::operator+;
+    PreparedSpeedPrint prepared;
+    prepare_regional_process_plan(prepared,
+                                  speed_config({{SMALL_AREA_MODEL_KEY, part_model}, {"gcode_comments", gcode_comments}}),
+                                  {{SMALL_AREA_MODEL_KEY, modifier_model}}, SMALL_AREA_MODEL_KEY,
+                                  {ExtrusionSpec{ExtrusionRole::SolidInfill, 0.2}}, false, {}, 1, second_instance);
+    size_t path_count = 0;
+    for (PrintingGroup &group : prepared.print.mutable_printing_plan().groups)
+        for (PrintingLayerGroup &layer : group.layers)
+            for (PrintingToolGroup &tool : layer.tool_groups)
+                for (PrintingExtrusion &extrusion : tool.extrusions) {
+                    slic3r_api::MutableExtrusionEntity root(
+                        reinterpret_cast<extrusion_entity_handle *>(extrusion.root.get()));
+                    REQUIRE(root.child_count() == 1);
+                    slic3r_api::MutableExtrusionEntity path = root.child_mutable(0);
+                    // Ordering may have reversed the path.
+                    const c_point origin = path.local_front().x < path.local_back().x ? path.local_front() :
+                                                                                        path.local_back();
+                    std::vector<c_extrusion_segment> placed = segments;
+                    for (c_extrusion_segment &segment : placed) {
+                        segment.point_a = segment.point_a + origin;
+                        segment.point_b = segment.point_b + origin;
+                    }
+                    REQUIRE(path.set_segments(placed));
+                    ++path_count;
+                }
+    REQUIRE(path_count == (second_instance ? 2 : 1));
+    run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+    return observed_plan_flows(prepared.print);
+}
+
+void check_regional_pieces(const std::vector<ObservedFlow> &pieces,
+                           const std::vector<std::pair<double, double>> &expected_lengths_and_factors)
+{
+    REQUIRE(pieces.size() == expected_lengths_and_factors.size());
+    for (size_t idx = 0; idx < pieces.size(); ++idx) {
+        CAPTURE(idx);
+        CHECK(pieces[idx].length == Approx(expected_lengths_and_factors[idx].first));
+        CHECK(pieces[idx].mm3_per_mm == Approx(0.2 * expected_lengths_and_factors[idx].second));
+    }
+}
+
+std::vector<c_extrusion_segment> path_across_modifier()
+{
+    return joined_segments({{2., 0.}, {5., 0.}, {8.2, 0.}, {8.2, 1.}, {10.2, 1.}, {11.2, 1.}, {11.2, 3.}});
+}
+
+} // namespace
+
+TEST_CASE("Small area flow gives a segment the lowest factor of its regions",
+          "[plugins][layer-extrusion-edit][small-area-flow][regional]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // The modifier gives the lowest factor across the first border (3.2 mm), the part across the
+    // second one (1 mm). The pieces are the source segments: none is cut at a border.
+    const std::vector<std::pair<double, double>> expected{ {3., 0.8}, {3.2, 0.68}, {1., 0.625},
+                                                           {2., 0.65}, {1., 0.4}, {2., 0.6} };
+    SECTION("One instance, with and without verbose G-code") {
+        const bool verbose = GENERATE(false, true);
+        CAPTURE(verbose);
+        const std::vector<ObservedFlow> pieces = regional_small_area_pieces(
+            SMALL_AREA_STEEP_MODEL, SMALL_AREA_FLAT_MODEL, path_across_modifier(), verbose ? "1" : "0");
+        check_regional_pieces(pieces, expected);
+        CHECK(pieces[1].comment == (verbose ? "Old Flow Value: 0.20000 Length: 3.20000" : ""));
+        CHECK(pieces[4].comment == (verbose ? "Old Flow Value: 0.20000 Length: 1.00000" : ""));
+    }
+    SECTION("Two instances") {
+        std::vector<std::pair<double, double>> expected_twice = expected;
+        expected_twice.insert(expected_twice.end(), expected.begin(), expected.end());
+        check_regional_pieces(regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, SMALL_AREA_FLAT_MODEL,
+                                                         path_across_modifier(), "0", true), expected_twice);
+    }
+}
+
+TEST_CASE("Small area flow ignores the regions without a model",
+          "[plugins][layer-extrusion-edit][small-area-flow][regional]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // Disabled, and much lower than the other model if it were used.
+    const char *disabled_model = "!0:2:1:0x0.1:50x1";
+    SECTION("In the part") {
+        check_regional_pieces(
+            regional_small_area_pieces(disabled_model, SMALL_AREA_FLAT_MODEL, path_across_modifier()),
+            {{3., 1.}, {3.2, 0.68}, {1., 0.625}, {2., 0.65}, {1., 0.625}, {2., 1.}});
+    }
+    SECTION("In the part, with the same curve as the modifier") {
+        const std::string disabled_flat_model = std::string("!") + SMALL_AREA_FLAT_MODEL;
+        check_regional_pieces(
+            regional_small_area_pieces(disabled_flat_model.c_str(), SMALL_AREA_FLAT_MODEL, path_across_modifier()),
+            {{3., 1.}, {3.2, 0.68}, {1., 0.625}, {2., 0.65}, {1., 0.625}, {2., 1.}});
+    }
+    SECTION("In the modifier, where the two segments keep their flow in one piece") {
+        check_regional_pieces(
+            regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, disabled_model, path_across_modifier()),
+            {{3., 0.8}, {3.2, 0.84}, {3., 1.}, {1., 0.4}, {2., 0.6}});
+    }
+    SECTION("The only model may raise the flow, as in legacy") {
+        check_regional_pieces(regional_small_area_pieces(disabled_model, "0:2:1:0x1.4:16x1",
+                                                         joined_segments({{5., 0.}, {8.2, 0.}})), {{3.2, 1.32}});
+    }
+}
+
+TEST_CASE("Small area flow finds the regions of a segment from its start, middle and end points",
+          "[plugins][layer-extrusion-edit][small-area-flow][regional]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    SECTION("The middle point alone selects the modifier; a crossing between the three points is not seen") {
+        // The flat model would give 0.875 to the last segment, whose middle point is at x = 6.
+        check_regional_pieces(
+            regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, SMALL_AREA_FLAT_MODEL,
+                                       joined_segments({{5.5, 0.}, {11.5, 0.}, {11.5, 2.}, {0.5, 2.}})),
+            {{6., 0.75}, {2., 0.6}, {11., 1.}});
+    }
+    SECTION("An arc uses its end points only") {
+        std::vector<c_extrusion_segment> segments = joined_segments({{5.5, 0.}, {11.5, 0.}, {11.5, 2.}});
+        segments[0].radius = float(scale_i(4.));
+        segments[0].orientation = RAW_EXTRUSION_ARC_ORIENTATION_CCW;
+        check_regional_pieces(
+            regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, SMALL_AREA_FLAT_MODEL, segments),
+            {{8. * std::asin(0.75), 1.}, {2., 0.6}});
+    }
+    // Without a model in the part, only a point found in the modifier changes the flow.
+    const char *disabled_model = "!0:2:1:0x0.1:50x1";
+    SECTION("The end point alone selects the modifier") {
+        // The middle point is at x = 4.5.
+        check_regional_pieces(
+            regional_small_area_pieces(disabled_model, SMALL_AREA_FLAT_MODEL, joined_segments({{2., 0.}, {7., 0.}})),
+            {{5., 0.725}});
+    }
+    SECTION("The end point of an arc alone selects the modifier") {
+        std::vector<c_extrusion_segment> segments = joined_segments({{2., 0.}, {7., 0.}});
+        segments[0].radius = float(scale_i(4.));
+        segments[0].orientation = RAW_EXTRUSION_ARC_ORIENTATION_CCW;
+        const double arc_length = 8. * std::asin(0.625);
+        check_regional_pieces(
+            regional_small_area_pieces(disabled_model, SMALL_AREA_FLAT_MODEL, segments),
+            {{arc_length, 0.6 + 0.4 * arc_length / 16.}});
+    }
+    SECTION("A segment outside every region keeps its flow") {
+        check_regional_pieces(
+            regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, SMALL_AREA_FLAT_MODEL,
+                                       joined_segments({{2., 12.}, {5., 12.}})), {{3., 1.}});
+    }
+}
+
+TEST_CASE("Small area flow rejects an invalid factor of any region of a segment",
+          "[plugins][layer-extrusion-edit][small-area-flow][regional][validation]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // The square curve gives 0 to every segment shorter than 50 mm.
+    const char *zero_model = "0:2:0:0x0:50x1";
+    // A segment in the part does not use the model of the modifier.
+    check_regional_pieces(regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, zero_model,
+                                                     joined_segments({{2., 0.}, {5., 0.}})), {{3., 0.8}});
+    Orchestrator &orchestrator = Orchestrator::instance();
+    (void)orchestrator.consume_plugin_messages();
+    CHECK_THROWS_AS(regional_small_area_pieces(SMALL_AREA_STEEP_MODEL, zero_model,
+                                               joined_segments({{5., 0.}, {8.2, 0.}})), RuntimeError);
+    bool found_model_error = false;
+    for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages())
+        found_model_error = found_model_error || message.message.find(SMALL_AREA_MODEL_KEY) != std::string::npos;
+    CHECK(found_model_error);
+    orchestrator.reset_plugin_cancel();
+}
+
+TEST_CASE("Small area flow changes nothing on a layer whose bottom is at Z = 0",
+          "[plugins][layer-extrusion-edit][small-area-flow]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // Two segments of 9 mm per layer, which gives a factor of 0.625.
+    ExtrusionSpec two_segments{ExtrusionRole::SolidInfill, 0.2};
+    two_segments.middle_point = true;
+    PreparedSpeedPrint prepared;
+    prepare_ordered_plan(prepared, speed_config({{SMALL_AREA_MODEL_KEY, "0:2:1:0x0.5:36x1"}, {"gcode_comments", "1"}}),
+                         {{two_segments}, {two_segments}});
+    REQUIRE(observed_plan_flows(prepared.print).size() == 2);
+    const size_t property_count = observed_plan_leaves(prepared.print).front().direct_property_count;
+
+    run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+    const std::vector<ObservedFlow> flows = observed_plan_flows(prepared.print);
+    REQUIRE(flows.size() == 3);
+    CHECK(flows[0].mm3_per_mm == 0.2);
+    CHECK(flows[0].length == Approx(18.));
+    CHECK(flows[0].comment.empty());
+    CHECK(observed_plan_leaves(prepared.print).front().direct_property_count == property_count);
+    for (size_t idx = 1; idx < flows.size(); ++idx) {
+        CAPTURE(idx);
+        CHECK(flows[idx].layer_idx > flows[0].layer_idx);
+        CHECK(flows[idx].mm3_per_mm == Approx(0.2 * 0.625));
+        CHECK(flows[idx].length == Approx(9.));
+        CHECK_FALSE(flows[idx].comment.empty());
+    }
+}
+
+TEST_CASE("Small area flow feeds the volumetric speed limit",
+          "[plugins][layer-extrusion-edit][small-area-flow][speed]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // 12 mm3/s over 0.2 mm3/mm gives 60 mm/s; 18 mm long paths get a factor of 0.75: 0.15 mm3/mm, 80 mm/s.
+    const DynamicPrintConfig config = speed_config({
+        {SMALL_AREA_MODEL_KEY, "0:2:1:0x0.5:36x1"}, {"solid_infill_speed", "100"},
+        {"max_print_speed", "0"}, {"max_volumetric_speed", "0"}, {"filament_max_speed", "0"},
+        {"filament_max_volumetric_speed", "12"}
+    });
+    PreparedSpeedPrint prepared;
+    prepare_ordered_plan(prepared, config, {{}, {ExtrusionSpec{ExtrusionRole::SolidInfill, 0.2}}});
+    float expected_speed = 0.f;
+    SECTION("A compensated segment gets the speed of its compensated flow") {
+        run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN, DEFAULT_SPEED_PLUGIN});
+        expected_speed = 80.f;
+    }
+    SECTION("The same segment is slower without the compensation") {
+        run_editors(prepared, {DEFAULT_SPEED_PLUGIN});
+        expected_speed = 60.f;
+    }
+    const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
+    REQUIRE(leaves.size() == 1);
+    CHECK(leaves.front().speed == Approx(expected_speed));
+}
+
+TEST_CASE("Small area flow comments each compensated segment in verbose G-code",
+          "[plugins][layer-extrusion-edit][small-area-flow][comment]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    SECTION("Equal neighbours are separate pieces, unchanged ones stay together") {
+        const std::string comment_1mm = "Old Flow Value: 0.20000 Length: 1.00000";
+        const std::string comment_2mm = "Old Flow Value: 0.20000 Length: 2.00000";
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL,
+            joined_segments({{10., 10.}, {20., 10.}, {20., 11.}, {10., 11.},
+                             {10., 12.}, {12., 12.}, {12., 14.}, {22., 14.}, {22., 24.}}),
+            {{1, 1.}, {1, 0.625, comment_1mm}, {1, 1.}, {1, 0.625, comment_1mm},
+             {1, 0.75, comment_2mm}, {1, 0.75, comment_2mm}, {2, 1.}}, "1");
+    }
+    SECTION("A path of one segment carries the comment itself") {
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL, joined_segments({{10., 10.}, {11.23456, 10.}}),
+            {{1, 0.65432, "Old Flow Value: 0.20000 Length: 1.23456"}}, "1");
+    }
+    SECTION("A path that is not modified has no comment") {
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL,
+            joined_segments({{10., 10.}, {20., 10.}, {20., 21.}}), {{2, 1.}}, "1");
+        check_small_area_pieces(SMALL_AREA_LINEAR_MODEL,
+            joined_segments({{10., 10.}, {11., 10.}, {11.0001, 10.}}), {{2, 1.}}, "1");
+    }
+    SECTION("A path keeps the custom G-code it already has") {
+        PreparedSpeedPrint prepared;
+        prepare_ordered_plan(prepared, speed_config({{SMALL_AREA_MODEL_KEY, "0:2:1:0x0.5:36x1"}, {"gcode_comments", "1"}}),
+                             {{}, {ExtrusionSpec{ExtrusionRole::SolidInfill, 0.2}}});
+        slic3r_api::MutableExtrusionEntity path = slic3r_api::MutableExtrusionEntity(
+            reinterpret_cast<extrusion_entity_handle *>(&single_plan_root(prepared.print))).child_mutable(0);
+        path.custom_gcode("M117 Solid infill");
+        run_editors(prepared, {SMALL_AREA_FLOW_PLUGIN});
+        const slic3r_api::EPropertyCustomGcode *property = path.get(slic3r_api::EPropertyCustomGcode::key);
+        REQUIRE(property != nullptr);
+        CHECK(property->kind == C_EXTRUSION_CUSTOM_GCODE_GCODE);
+        CHECK(path.stored_string(property->text_id) == "M117 Solid infill");
+        CHECK(observed_plan_flows(prepared.print).front().mm3_per_mm == Approx(0.2 * 0.75));
     }
 }
 

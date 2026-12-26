@@ -112,6 +112,7 @@ layer_extrusion_edit.lift.default = 1
 layer_extrusion_edit.toolchange_retract.default = 1
 layer_extrusion_edit.toolchange_lift.default = 1
 layer_extrusion_edit.first_layer_flow = 1
+layer_extrusion_edit.small_area_flow = 1
 layer_extrusion_edit.speed.default = 1
 layer_extrusion_edit.acceleration.default = 1
 layer_extrusion_edit.travel_deceleration.default = 1
