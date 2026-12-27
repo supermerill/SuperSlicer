@@ -480,6 +480,10 @@ set(SLIC3R_SOURCES
 	Plugins/LayerExtrusionEdit/RegionalProcessParameterHelpers.hpp
 	Plugins/LayerExtrusionEdit/SlowdownSolver.cpp
 	Plugins/LayerExtrusionEdit/SlowdownSolver.hpp
+	Plugins/LayerExtrusionEdit/SmallAreaFlow.cpp
+	Plugins/LayerExtrusionEdit/SmallAreaFlow.hpp
+	Plugins/LayerExtrusionEdit/SmallAreaFlowHelpers.cpp
+	Plugins/LayerExtrusionEdit/SmallAreaFlowHelpers.hpp
 	Plugins/LayerExtrusionEdit/ToolChangeRetract.cpp
 	Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp
 	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.cpp

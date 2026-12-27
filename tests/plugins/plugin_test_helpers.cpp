@@ -154,6 +154,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/LayerExtrusionEdit/CoolingSlowdown.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/DefaultTravelDeceleration.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FirstLayerFlow.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/SmallAreaFlow.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp"
 #include "libslic3r/Plugins/Ordering/DefaultOrdering.hpp"
 #include "libslic3r/Plugins/PluginLoader.hpp"
@@ -1119,6 +1120,8 @@ void ensure_plugin_test_runtime_initialized()
             register_advanced_travel_contributors(orchestrator_handle_value);
         slic3r_api::LayerExtrusionEdit::FirstLayerFlowPlugin::register_first_layer_flow_plugin(
             orchestrator_handle_value);
+        slic3r_api::LayerExtrusionEdit::SmallAreaFlowPlugin::register_small_area_flow_plugin(
+            orchestrator_handle_value);
         slic3r_api::LayerExtrusionEdit::DefaultSpeedPlugin::register_default_speed_plugin(
             orchestrator_handle_value);
         slic3r_api::LayerExtrusionEdit::DefaultAccelerationPlugin::register_default_acceleration_plugin(
@@ -1320,6 +1323,7 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.transition_scope.default");
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.entry_state.default");
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.first_layer_flow");
+        activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.small_area_flow");
         // Register the travel selector before typed configs cache its default; individual tests choose their editor chain.
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.travel.default");
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.travel.advanced");

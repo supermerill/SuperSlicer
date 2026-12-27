@@ -5,7 +5,8 @@ and the tool's `filament_first_layer_flow_ratio` before the default speed editor
 It edits deposited mm3/mm flow on source layers whose bottom is at Z zero.
 Volumetric speed limits then consume that final flow, without multiplying either
 ratio a second time. A non-positive ratio fails visibly rather than emitting
-zero-flow paths.
+zero-flow paths. Above the first layer, short solid infill lines may have a
+reduced flow, applied before the speed editor too (see small-area-flow.md).
 
 Ordinary paths crossing different regional ratios split at the regional border.
 Skirt, brim and support use their object's default region instead, even when all
